@@ -2258,17 +2258,19 @@ fn corner_coverage(radius: i32, border: i32, hollow: bool) -> std::rc::Rc<Vec<f3
     })
 }
 
+/// Corner-square pixels with their coverage, 0..1.
+type CornerCoverage = Vec<((i32, i32), f32)>;
+
 /// A rounded box as St paints it (`st_theme_node_paint_borders`): the
 /// spans it covers fully, and each pixel of its four r×r corner squares
 /// with the coverage of the matching quarter of the corner texture. A
 /// `hollow` box is only its `border` (no background).
-#[allow(clippy::type_complexity)]
 fn st_box(
     rect: Rectangle<i32, Logical>,
     radius: i32,
     border: i32,
     hollow: bool,
-) -> (Vec<Rectangle<i32, Logical>>, Vec<((i32, i32), f32)>) {
+) -> (Vec<Rectangle<i32, Logical>>, CornerCoverage) {
     let Rectangle { loc, size } = rect;
     // st_theme_node_reduce_border_radius: corners never overlap.
     let r = radius.min(size.w / 2).min(size.h / 2).max(0);

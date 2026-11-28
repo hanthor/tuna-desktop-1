@@ -225,7 +225,7 @@ does on vkms, for a locked session; see `docs/brightness-contract.md`.
 State `16b-workspace-insertion-placeholder` compares GNOME 51’s native
 insertion handler with an actual held Tuna Desktop preview drag. Both place the
 marker at `[619,102,18,26]` and shift later thumbnails to x=643 and x=692.
-The strip crop `530,96,220,30` has mean channel difference 1.41 and 1.8%
+The strip crop `530,96,220,30` has mean channel difference 0.95 and 0.8%
 of pixels above the usual 24-level threshold (2.41 and 3.6% before the
 antialiasing work below). The marker crop `619,102,18,24` has mean
 difference 0.65 and 0.0% above threshold; its bottom two pixels are
@@ -240,24 +240,23 @@ Two causes made Tuna Desktop's strip visibly less antialiased than GNOME's:
   cairo 1.18 does (arc splitting, 0.1px flattening in 24.8 fixed point,
   non-zero fill over 15 sub-rows), within one level of pycairo. The active
   thumbnail with its ring (`567,99,49,32`) went from 7.11 / 10.7% to
-  3.57 / 6.1%; `thumbnail_corners_antialias_as_gnome_51` pins GNOME's
+  2.51 / 3.5%; `thumbnail_corners_antialias_as_gnome_51` pins GNOME's
   corner pixels within two levels.
 - Window clones were snapped to whole pixels and sampled with plain linear
   filtering. Mutter places them fractionally and, below half size, samples
-  a mipmap (`meta-texture-mipmap.c`). `crates/compositor/src/scaled_surface.rs`
-  draws the pixels GL would cover with the matching buffer crop, from a
-  half-size copy with a generated chain kept per surface commit
-  (Smithay `MIPMAP-MINIFY-PATCH.diff`). Thumbnail clones use GNOME's
+  a half-size copy and its mipmap chain (`meta-texture-mipmap.c`) with
+  `GL_LINEAR_MIPMAP_NEAREST`, to which Cogl adds a −0.5 LOD bias
+  (`_cogl_texture_min_filter_get_lod_bias`): the level below the one GL
+  would round to. `crates/compositor/src/scaled_surface.rs` draws the pixels
+  GL would cover with the matching buffer crop, from a half-size copy kept
+  per surface commit; Smithay (`MIPMAP-MINIFY-PATCH.diff`) pins the biased
+  level, since OpenGL ES has no LOD bias. Thumbnail clones use GNOME's
   separate horizontal and vertical scale. The inactive thumbnail with a
-  window (`643,102,43,26`) went from 9.72 / 14.8% to 7.29 / 10.0%.
-
-GNOME's clones still look one mip level sharper than this host's llvmpipe
-picks for the same 0.034 scale. A direct GL probe
-(`GL_LINEAR_MIPMAP_NEAREST`, λ 3.9) picks level 4 on both Mesa 25.2.8 and
-the reference's Mesa 26.2.8, so the cause is not the sampler. It stays open.
+  window (`643,102,43,26`) went from 9.72 / 14.8% to 6.02 / 7.8%.
 
 [Recorded source and metrics](../tests/gnome-reference/workspace-insertion-comparison.json)
 and the [three-row comparison image](../tests/gnome-reference/workspace-insertion-strip.png)
+(before and after at 4x: [workspace-insertion-aa-before-after.png](../tests/gnome-reference/workspace-insertion-aa-before-after.png))
 retain this evidence, captured with `scripts/tuna-parity-capture` against
 `scripts/tuna-gnome-reference`. `--workspace-insertion-only` gives a
 different window arrangement from the full capture, so the numbers above

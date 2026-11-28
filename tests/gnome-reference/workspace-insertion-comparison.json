@@ -23,8 +23,8 @@
         220,
         30
       ],
-      "mean": 1.41,
-      "off_percent": 1.8,
+      "mean": 0.95,
+      "off_percent": 0.8,
       "before": {
         "mean": 2.41,
         "off_percent": 3.6
@@ -53,8 +53,8 @@
         32
       ],
       "what": "active thumbnail and indicator ring",
-      "mean": 3.57,
-      "off_percent": 6.1,
+      "mean": 2.51,
+      "off_percent": 3.5,
       "before": {
         "mean": 7.11,
         "off_percent": 10.7
@@ -68,8 +68,8 @@
         26
       ],
       "what": "inactive thumbnail with a window",
-      "mean": 7.29,
-      "off_percent": 10.0,
+      "mean": 6.02,
+      "off_percent": 7.8,
       "before": {
         "mean": 9.72,
         "off_percent": 14.8
