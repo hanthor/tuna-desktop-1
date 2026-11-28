@@ -9,8 +9,7 @@ RUN pacman -S --needed --noconfirm python-gobject python-pillow dbus pipewire wi
     && test -s /usr/share/tuna-colour/source.json \
     && test -x /usr/libexec/tuna-colour/unit \
     && test -x /usr/libexec/tuna-colour/pixel \
-    && test -x /usr/libexec/tuna-colour/yuv \
     && test -x /usr/libexec/tuna-colour/cast \
     && test -x /usr/libexec/tuna-vm-colour
 LABEL org.opencontainers.image.title="marlin-tuna-native-colour-fixture" \
-      org.opencontainers.image.description="Required same-source DEV native all-format YUV and screenshot/cast consumers; no physical-HDR or signed-release claim"
+      org.opencontainers.image.description="Required same-source DEV native virgl GL colour and screenshot/cast consumers; no physical-HDR or signed-release claim"

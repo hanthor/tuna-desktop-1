@@ -3,6 +3,11 @@
 
 The worker owns all long consumer work; QGA actions only observe/start/ACK it.
 Original native session and other VMs are never modified or signalled.
+Cases are what virgl can prove: the production FP16/PQ GL ES colour path on
+the virgl context, and supervised capture of a nested compositor on this
+virgl guest. Foreign system DMA-heap YUV import runs in drm-smoke:
+virtgpu_gem_prime_import refuses foreign dma-bufs under virgl 3D (its
+sg-table import returns -ENODEV).
 """
 import base64
 import fcntl
@@ -24,9 +29,7 @@ import traceback
 ROOT = Path('/run/tuna-colour-proof')
 PAYLOAD = Path('/usr/share/tuna-colour')
 ELF = Path('/usr/libexec/tuna-colour')
-COEFFICIENTS = ('identity-full', 'identity-limited', 'bt601-full', 'bt601-limited',
-                'bt709-full', 'bt709-limited', 'bt2020-full', 'bt2020-limited', 'unset')
-CASES = ('unit', 'pixel') + tuple(f'{fmt}-{coeff}' for fmt in ('nv12', 'p010') for coeff in COEFFICIENTS)
+CASES = ('unit', 'pixel')
 SCHEMAS = {'init': {'nonce', 'pid', 'start_ticks', 'uid', 'sha256'},
            'start': {'nonce', 'case'}, 'state': {'nonce'}, 'finish': {'nonce'},
            'cleanup': {'nonce'}, 'ack': {'nonce', 'case', 'attempt', 'sha256'},
@@ -153,7 +156,7 @@ def initialize(value, directory):
         json.dumps(source['files'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if source_files_sha256 != source['source_files_sha256']:
         raise RuntimeError('source inventory digest differs from native builder receipt')
-    for name in ('unit', 'pixel', 'yuv', 'cast'):
+    for name in ('unit', 'pixel', 'cast'):
         if digest(ELF / name) != source['elf_sha256'][name]:
             raise RuntimeError('ELF differs from same-source build receipt')
     owner = process(value['pid'])
@@ -163,8 +166,8 @@ def initialize(value, directory):
     environment = dict(part.split(b'=', 1) for part in Path('/proc', str(owner['pid']), 'environ').read_bytes().split(b'\0') if b'=' in part)
     sockets = host_sockets(owner['pid'], runtime)
     nodes = list(Path('/dev/dri').glob('renderD*'))
-    if len(sockets) != 1 or len(nodes) != 1 or not Path('/dev/dma_heap/system').is_char_device():
-        raise RuntimeError('one real host Wayland socket/render node and actual system DMA heap required')
+    if len(sockets) != 1 or len(nodes) != 1:
+        raise RuntimeError('one real host Wayland socket and render node required')
     if any(key in environment for key in (b'LIBGL_ALWAYS_SOFTWARE', b'GALLIUM_DRIVER',
             b'MESA_LOADER_DRIVER_OVERRIDE', b'GBM_BACKEND', b'DRI_PRIME', b'LD_PRELOAD')):
         raise RuntimeError('native host driver overrides are forbidden')
@@ -218,22 +221,18 @@ def worker(directory, case, attempt, gate, ready):
             'DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'LIBGL_ALWAYS_SOFTWARE',
             'GALLIUM_DRIVER', 'MESA_LOADER_DRIVER_OVERRIDE', 'GBM_BACKEND', 'DRI_PRIME',
             'LD_PRELOAD', 'LD_LIBRARY_PATH'}}
-        env.update(TUNA_REQUIRE_COLOR_GL='1', TUNA_COLOR_DMABUF_HEAP='/dev/dma_heap/system',
-                   TUNA_COLOR_DRM_RENDER_NODE=state['render_node'])
+        env.update(TUNA_REQUIRE_COLOR_GL='1')
         if case == 'unit':
+            # Mesa's surfaceless platform takes the one render node: virgl.
             argv = [str(ELF / 'unit'), '--exact',
-                    'color_render::raw_tests::real_dmabuf_identity_component_import_qualification', '--nocapture']
+                    'color_output::tests::fp16_blend_then_ten_bit_pq_preserves_hdr_and_sdr_reference_white',
+                    '--nocapture']
         else:
             argv = ['/usr/bin/python3', str(PAYLOAD / 'scripts/tuna-color-capture-proof'),
-                    '--compositor', '/usr/bin/tuna-compositor', '--color-client',
-                    str(ELF / ('pixel' if case == 'pixel' else 'yuv')),
+                    '--compositor', '/usr/bin/tuna-compositor', '--color-client', str(ELF / 'pixel'),
                     '--cast-consumer', str(ELF / 'cast'),
                     '--artifacts', str(target / 'capture'), '--source-receipt', str(PAYLOAD / 'source.json'),
                     '--host-wayland-socket', state['host_socket']]
-            if case != 'pixel':
-                fmt, coeff = case.split('-', 1)
-                argv += ['--mode', 'external-yuv', '--client-arg=--format', '--client-arg=' + fmt,
-                         '--client-arg=--coeff', '--client-arg=' + coeff]
         with (target / 'consumer.log').open('xb') as log:
             child = subprocess.Popen(argv, env=env, stdout=log, stderr=log, start_new_session=True)
             child_fd = os.pidfd_open(child.pid)
@@ -251,7 +250,7 @@ def worker(directory, case, attempt, gate, ready):
                 raise RuntimeError('actual required unit did not execute')
             result['evidence_sha256'] = digest(target / 'consumer.log')
             log_text = (target / 'consumer.log').read_text()
-            result['gl_identity'] = dict(re.findall(r'^YUV-QUAL GL (vendor|renderer|version)=(.+)$',
+            result['gl_identity'] = dict(re.findall(r'^COLOR-GL (vendor|renderer|version)=(.+)$',
                                                     log_text, re.MULTILINE))
             if set(result['gl_identity']) != {'vendor', 'renderer', 'version'}:
                 raise RuntimeError('actual unit EGL context identity missing')

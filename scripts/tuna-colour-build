@@ -84,10 +84,9 @@ units = [row for row in map(json.loads, raw.splitlines())
 if len(units) != 1:
     raise RuntimeError('one exact compositor unit ELF required')
 features = sorted(units[0]['features'])
-examples = build(['--example', 'tuna-color-pixel-client', '--example', 'tuna-color-yuv-client',
-                  '--example', 'tuna-color-cast-client'])
+examples = build(['--example', 'tuna-color-pixel-client', '--example', 'tuna-color-cast-client'])
 executables = {'unit': units[0]['executable']}
-for name in ('pixel', 'yuv', 'cast'):
+for name in ('pixel', 'cast'):
     matches = [row for row in examples if row.get('reason') == 'compiler-artifact'
                and row.get('executable') and row['target']['name'] == f'tuna-color-{name}-client']
     if len(matches) != 1 or sorted(matches[0]['features']) != features:

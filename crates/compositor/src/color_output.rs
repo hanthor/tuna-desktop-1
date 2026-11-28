@@ -197,6 +197,24 @@ mod tests {
             unavailable("surfaceless EGL renderer");
             return;
         };
+        // The native DEV virgl colour profile admits only the context it
+        // names: Mesa's surfaceless platform takes the first render node.
+        renderer
+            .with_context(|gl| {
+                use smithay::backend::renderer::gles::ffi;
+                for (name, token) in [
+                    ("vendor", ffi::VENDOR),
+                    ("renderer", ffi::RENDERER),
+                    ("version", ffi::VERSION),
+                ] {
+                    let value = unsafe { gl.GetString(token) };
+                    if !value.is_null() {
+                        let value = unsafe { std::ffi::CStr::from_ptr(value.cast()) };
+                        eprintln!("COLOR-GL {name}={}", value.to_string_lossy());
+                    }
+                }
+            })
+            .unwrap();
         let mut hdr = match HdrBuffer::new(&mut renderer, (3, 1).into()) {
             Ok(buffer) => buffer,
             Err(error) => {

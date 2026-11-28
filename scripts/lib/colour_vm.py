@@ -1,7 +1,11 @@
 """Required DEV virgl colour proof on the existing admitted native VM.
 
-The unchanged YUV positives migrate from the classified VKMS imported-GEM
-fixture; ordinary software DRM/calibration and both normal GPU rows remain.
+It proves what virgl can: the production FP16/PQ GL ES colour path on the
+virgl context, and supervised PQ/SDR/unmanaged screenshot/PipeWire capture
+of a nested compositor on the virgl guest.
+Foreign system DMA-heap YUV import (D-COLOR-YUV, D-COLOR-YUV-CAPTURE) runs in
+drm-smoke (scripts/tuna-color-yuv-proof): virtio-gpu with virgl 3D refuses
+foreign dma-bufs. Ordinary software DRM/calibration and both GPU rows remain.
 """
 import base64
 import hashlib
@@ -13,9 +17,7 @@ import subprocess
 import tarfile
 import time
 
-COEFFICIENTS = ('identity-full', 'identity-limited', 'bt601-full', 'bt601-limited',
-                'bt709-full', 'bt709-limited', 'bt2020-full', 'bt2020-limited', 'unset')
-CASES = ('unit', 'pixel') + tuple(f'{fmt}-{coeff}' for fmt in ('nv12', 'p010') for coeff in COEFFICIENTS)
+CASES = ('unit', 'pixel')
 
 def source_files(root):
     """One exact source inventory shared by native staging and host admission."""
@@ -44,7 +46,7 @@ def run(qmp, agent_factory, out, image, inventory, vm):
     members = image['member_sha256']
     names = ['/usr/bin/tuna-compositor', '/usr/libexec/tuna-vm-colour',
              '/usr/share/tuna-colour/source.json'] + ['/usr/libexec/tuna-colour/' + name
-                                                      for name in ('unit', 'pixel', 'yuv', 'cast')]
+                                                      for name in ('unit', 'pixel', 'cast')]
     if any(re.fullmatch('[0-9a-f]{64}', members.get(name, '')) is None for name in names):
         raise RuntimeError('final post-overlay image admission lacks exact colour payload members')
     owners = [p for p in inventory['processes'] if p['executable'] == 'tuna-compositor'
@@ -63,7 +65,7 @@ def run(qmp, agent_factory, out, image, inventory, vm):
     # colour/native-colour-capture/), which nothing else creates.
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     nonce = secrets.token_hex(16)
-    receipt = {'schema': 1, 'scope': 'additional DEV native Arch/virgl colour import and production capture consumers',
+    receipt = {'schema': 1, 'scope': 'additional DEV native Arch/virgl GL colour path and production capture consumers',
                'nonce': nonce, 'image_admission': image, 'session_owner': owner,
                'installed_signed_release_qualified': False, 'physical_gpu_qualified': False,
                'nested_renderer_identity': {
@@ -125,7 +127,7 @@ def run(qmp, agent_factory, out, image, inventory, vm):
                     or not tool['package'].startswith(tool['owner'] + ' ')
                     or re.fullmatch('[0-9a-f]{64}', tool['sha256']) is None):
                 raise RuntimeError('actual primary compiler/Cargo/standard-library package identity absent')
-        for name in ('unit', 'pixel', 'yuv', 'cast'):
+        for name in ('unit', 'pixel', 'cast'):
             if state['source']['elf_sha256'][name] != members['/usr/libexec/tuna-colour/' + name]:
                 raise RuntimeError('actual ELF differs from final image same-source payload')
         if not state['source']['compiler'] or not state['kernel'] or not state['render_node'].startswith('/dev/dri/renderD'):
@@ -167,14 +169,14 @@ def run(qmp, agent_factory, out, image, inventory, vm):
                 raise RuntimeError('host ACK differs from retained actual consumer evidence')
             if case == 'unit':
                 if 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in raw.decode():
-                    raise RuntimeError('all-format real unit did not run')
+                    raise RuntimeError('virgl FP16/PQ colour unit did not run')
                 gl = row['gl_identity']
                 if set(gl) != {'vendor', 'renderer', 'version'} or 'virgl' not in gl['renderer'].lower():
                     raise RuntimeError('actual unit did not use virgl context')
                 receipt['actual_unit_gl_identity'] = gl
             else:
                 evidence = json.loads(raw)
-                required = {'pq', 'sdr', 'unmanaged'} if case == 'pixel' else {'external-yuv'}
+                required = {'pq', 'sdr', 'unmanaged'}
                 if (not evidence['passed'] or set(evidence['cases']) != required
                         or evidence['host_fixture']['kind'] != 'actual-host-wayland-not-Xvfb'
                         or not evidence['cleanup']['owned_processes_exited']
@@ -248,6 +250,5 @@ def run(qmp, agent_factory, out, image, inventory, vm):
             (destination / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
             if receipt['complete']:
                 (destination / 'assertions.txt').write_text(
-                    'D-COLOR-YUV pass REQUIRED DEV virgl: unchanged all-format native DMA-heap import, identity full/limited, alpha/layout pixel boundaries and negative controls\n'
-                    'D-COLOR-YUV-CAPTURE pass REQUIRED DEV virgl: all NV12/P010 identity, BT.601/709/2020 full/limited and unset live screenshot/PipeWire consumers\n'
+                    'D-COLOR-VIRGL pass REQUIRED DEV virgl: production FP16 blending and ten-bit PQ readback on the virgl GL ES context\n'
                     'D-COLOR-CAPTURE pass REQUIRED DEV virgl: supervised PQ/SDR/unmanaged input screenshots and negotiated SDR PipeWire frames; not HDR output or signed-release qualification\n')

@@ -106,7 +106,7 @@ class Tests(unittest.TestCase):
                 expected[installed] = hashlib.sha256(path.read_bytes()).hexdigest()
             receipt = {'revision': commit, 'installed_signed_release_qualified': False,
                        'elf_sha256': {name: expected['/usr/libexec/tuna-colour/' + name]
-                                      for name in ('unit', 'pixel', 'yuv', 'cast')}}
+                                      for name in ('unit', 'pixel', 'cast')}}
             source_receipt = root / sources['/usr/share/tuna-colour/source.json']
             source_receipt.parent.mkdir(parents=True)
             source_receipt.write_text(json.dumps(receipt))

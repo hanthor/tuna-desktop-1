@@ -25,7 +25,7 @@ def fixture_members(fixture):
                    '/usr/share/tuna-colour/source.json': 'native-colour-overlay/usr/share/tuna-colour/source.json'}
         members.update({'/usr/libexec/tuna-colour/' + name:
                         'native-colour-overlay/usr/libexec/tuna-colour/' + name
-                        for name in ('unit', 'pixel', 'yuv', 'cast')})
+                        for name in ('unit', 'pixel', 'cast')})
         return members
     raise ValueError('unknown native image fixture')
 
@@ -158,7 +158,7 @@ def admission(package, observed, root, commit, image_id, base_image, *, fixture=
         if receipt.get('revision') != commit or receipt.get('installed_signed_release_qualified') is not False:
             raise ValueError('native colour build receipt differs from exact source')
         if receipt.get('elf_sha256') != {name: expected['/usr/libexec/tuna-colour/' + name]
-                                         for name in ('unit', 'pixel', 'yuv', 'cast')}:
+                                         for name in ('unit', 'pixel', 'cast')}:
             raise ValueError('native colour original ELF receipt differs from overlay bytes')
     if observed.get('member_sha256') != expected:
         raise ValueError('final image installed executables differ from package/source bytes')

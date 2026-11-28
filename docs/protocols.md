@@ -272,18 +272,41 @@ explicitly reject imported objects in the generic GEM dumb-map helper.
 This establishes the local importer/kernel mapping blocker, not a compositor
 lifetime defect or universal R8/YUV incapability. The CI crash is consistent
 with that source path but its original receipt did not trace the ioctl.
-The imported positive remains failed, not qualified. Following review of that
-independent causal evidence, its unchanged all-format YUV and live-capture
-positive gates move to the additional **required** native DEV virgl colour
-profile whenever the colour/DRM lane is selected. Missing formats, samples,
-readbacks, captures or source/package/ELF admission are fatal in the normal
-aggregate; a component compile or renderer name cannot qualify that route.
+The imported positive remains failed, not qualified. Missing formats,
+samples, readbacks, captures or source/package/ELF admission are fatal in the
+normal aggregate; a component compile or renderer name cannot qualify a route.
 Ordinary software DRM presentation, colord and calibration remain required,
 and the two normal Tuna GPU rows are unchanged.
 [`fixture-incompatibility.json`](../tests/color-dmabuf/fixture-incompatibility.json)
 preserves the original fatal assertion and source/log/artifact identities as
 a classified imported-GEM/MAP_DUMB fixture incompatibility, never as a pass,
 generic unsupported-R8 verdict, production blacklist or capture fallback.
+
+Each colour claim runs where the platform can prove it:
+
+| Claim | Lane | Buffers |
+|---|---|---|
+| `D-COLOR-YUV`: all eleven formats as raw component views, identity full/limited, alpha/layout boundaries, NV12 sampling and negative controls | `drm-smoke`, [`tuna-color-yuv-proof`](../scripts/tuna-color-yuv-proof) | actual system DMA-heap dma-bufs on the runner's surfaceless llvmpipe |
+| `D-COLOR-YUV-CAPTURE`: NV12/P010 × identity, BT.601/709/2020 full/limited and unset through live screenshot/PipeWire consumers | `drm-smoke`, same script | DMA-heap client buffers committed to the production compositor on Xvfb/EGL llvmpipe |
+| `D-COLOR-VIRGL`: production FP16 blending and ten-bit PQ readback on the virgl GL ES context | `native-colour` (`marlin-vm` colour profile) | GPU-owned textures |
+| `D-COLOR-CAPTURE` (virgl): supervised PQ/SDR/unmanaged screenshots and negotiated PipeWire frames of a nested compositor | `native-colour` | SHM client buffers composited on the virgl guest; the nested renderer's identity is not observed |
+
+The runner has no render node, so Mesa's surfaceless and X11 platforms run
+llvmpipe, which maps an imported dma-buf itself instead of going through KMS
+swrast's dumb map; `TUNA_COLOR_EGL_SURFACELESS=1` selects that display for
+the unit, and the receipt names the GL context, kernel and Mesa packages.
+virgl cannot import DMA-heap buffers: Linux's
+[`virtgpu_gem_prime_import`](https://github.com/torvalds/linux/blob/1e3b08de63274d0b009e99ef51cd6a9c0c6bf08c/drivers/gpu/drm/virtio/virtgpu_prime.c#L352-L353)
+imports a foreign dma-buf only when `has_resource_blob && !has_virgl_3d`;
+under virgl 3D it falls to
+[`virtgpu_gem_prime_import_sg_table`](https://github.com/torvalds/linux/blob/1e3b08de63274d0b009e99ef51cd6a9c0c6bf08c/drivers/gpu/drm/virtio/virtgpu_prime.c#L383-L388),
+which returns `-ENODEV` (run `46185190868`: "Failed to convert between dmabuf
+and EGLImage" at the first NV12 import). Nor can a virgl GPU allocation stand
+in for a multi-plane YUV buffer: for a classic, non-blob resource Mesa's
+[`virgl_resource_from_handle`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.0.0/src/gallium/drivers/virgl/virgl_resource.c#L851-L856)
+discards the imported plane offset and stride, so a chroma plane at an offset
+would sample the luma plane. The YUV claims therefore stay on the DMA-heap
+lane and are not claimed for virgl.
 
 The isolated `colour` guest route uses the shared VM producer and a dedicated
 virgl device profile, not a second producer or a normal release-admission override.
@@ -292,9 +315,9 @@ finite cases; artifact export cannot select arbitrary guest paths or commands.
 The payload binds the original native Arch package to the same primary build
 environment, source, unit/example ELFs and observed final image members.
 `installed_signed_release_qualified=false` describes scope, not an admission
-shortcut. The existing all-format unit and NV12/P010 coefficient capture matrix
-remain required. Observed unit GL identity is separate from unobserved nested
-context identity; a successful probe must not invent a different process's renderer.
+shortcut. Its `unit` case must name a virgl GL context; that observed unit GL
+identity is separate from unobserved nested context identity, and a
+successful probe must not invent a different process's renderer.
 
 Capture's explicit `--host-wayland-socket` selects an actual Wayland host only
 for compositor launch; proof clients still use their new private socket.

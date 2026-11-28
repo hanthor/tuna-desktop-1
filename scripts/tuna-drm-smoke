@@ -114,8 +114,9 @@
 #              uinput keyboard), with no further input: the slowed exit
 #              draws its own frames past the input's linger, settles and
 #              stops repainting, and the scanout is the settled desktop
-# All-format DMA-BUF YUV sampling and live capture are required in the
-# native DEV virgl colour profile, not this incompatible imported-GEM fixture.
+# All-format DMA-BUF YUV sampling and live capture run after this script in
+# scripts/tuna-color-yuv-proof (surfaceless/Xvfb llvmpipe maps the DMA-heap
+# dma-bufs itself), not through this incompatible imported-GEM fixture.
 # This ordinary DRM path also captures scanout with ffmpeg kmsgrab.
 # Needs root (sudo) for modprobe, seatd and uinput. Exits nonzero on any failure.
 set -eu
@@ -351,8 +352,10 @@ pass D-COLOR-HDR "emulated EGL GPU: production FP16 blending and ten-bit PQ read
 # controls and the driver's actual ioctl trace establish this fixture cause;
 # they do not establish a YUV pass or a generic R8 limitation.
 # The unchanged all-format import and live NV12/P010 capture positives run
-# in the additional REQUIRED native DEV virgl profile. Ordinary software
-# DRM presentation, colord and calibration below remain required here.
+# in scripts/tuna-color-yuv-proof, a later drm-smoke step whose llvmpipe
+# (no render node) maps the dma-buf itself instead of through MAP_DUMB.
+# Ordinary software DRM presentation, colord and calibration below remain
+# required here.
 cp "$ROOT/tests/color-dmabuf/fixture-incompatibility.json" \
     "$ARTIFACTS/color-yuv-fixture-incompatibility.json"
 

@@ -78,6 +78,9 @@ fn sample_control(
 }
 
 fn nv12_sampling_controls(renderer: &mut GlesRenderer, raw: &RawPlanes, input: [u8; 4]) {
+    // NV12 carries no alpha: its fixture drops input[3], so every control
+    // expects opaque output, as the all-format loop does.
+    let input = [input[0], input[1], input[2], 255];
     let size = (SIDE, SIDE).into();
     let rgba = [37, 89, 163, 255];
     let memory = rgba.repeat((SIDE * SIDE) as usize);
@@ -362,18 +365,9 @@ fn dma_fixture(heap: &std::fs::File, format: Fourcc, input: [u8; 4]) -> Dmabuf {
 #[test]
 fn real_dmabuf_identity_component_import_qualification() {
     let Some(heap) = std::env::var_os("TUNA_COLOR_DMABUF_HEAP") else {
-        eprintln!("real dmabuf qualification skipped: set TUNA_COLOR_DMABUF_HEAP and TUNA_COLOR_DRM_RENDER_NODE");
+        eprintln!("real dmabuf qualification skipped: set TUNA_COLOR_DMABUF_HEAP and TUNA_COLOR_DRM_RENDER_NODE or TUNA_COLOR_EGL_SURFACELESS=1");
         return;
     };
-    let node =
-        std::env::var_os("TUNA_COLOR_DRM_RENDER_NODE").expect("explicit DRM render node required");
-    eprintln!("YUV-QUAL stage=device-open begin node={node:?}");
-    let node = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&node)
-        .unwrap();
-    eprintln!("YUV-QUAL stage=device-open end node={node:?}");
     for name in [
         "GBM_BACKEND",
         "LIBGL_ALWAYS_SOFTWARE",
@@ -383,11 +377,42 @@ fn real_dmabuf_identity_component_import_qualification() {
     ] {
         eprintln!("YUV-QUAL environment {name}={:?}", std::env::var_os(name));
     }
-    eprintln!("YUV-QUAL stage=gbm-create begin");
-    let gbm = smithay::backend::allocator::gbm::GbmDevice::new(node).unwrap();
-    eprintln!("YUV-QUAL stage=gbm-create end");
-    eprintln!("YUV-QUAL stage=egl-display-create begin");
-    let display = unsafe { smithay::backend::egl::EGLDisplay::new(gbm) }.unwrap();
+    // A DMA-heap buffer is foreign to every GPU: it imports only where the
+    // EGL driver can reach its pages. Either a render node whose kernel
+    // driver imports foreign dma-bufs (not virtio-gpu with virgl 3D, whose
+    // virtgpu_gem_prime_import hands them to an sg-table import that
+    // returns -ENODEV), or Mesa's surfaceless platform on a host without a
+    // render node, where llvmpipe maps the dma-buf itself.
+    let display = match std::env::var_os("TUNA_COLOR_DRM_RENDER_NODE") {
+        Some(node) => {
+            eprintln!("YUV-QUAL stage=device-open begin node={node:?}");
+            let node = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&node)
+                .unwrap();
+            eprintln!("YUV-QUAL stage=device-open end node={node:?}");
+            eprintln!("YUV-QUAL stage=gbm-create begin");
+            let gbm = smithay::backend::allocator::gbm::GbmDevice::new(node).unwrap();
+            eprintln!("YUV-QUAL stage=gbm-create end");
+            eprintln!("YUV-QUAL stage=egl-display-create begin platform=gbm");
+            unsafe { smithay::backend::egl::EGLDisplay::new(gbm) }.unwrap()
+        }
+        None => {
+            assert_eq!(
+                std::env::var("TUNA_COLOR_EGL_SURFACELESS").as_deref(),
+                Ok("1"),
+                "explicit DRM render node or TUNA_COLOR_EGL_SURFACELESS=1 required"
+            );
+            eprintln!("YUV-QUAL stage=egl-display-create begin platform=surfaceless");
+            unsafe {
+                smithay::backend::egl::EGLDisplay::new(
+                    smithay::backend::egl::native::EGLSurfacelessDisplay,
+                )
+            }
+            .unwrap()
+        }
+    };
     eprintln!("YUV-QUAL stage=egl-display-create end");
     eprintln!("YUV-QUAL stage=egl-context-create begin");
     let context = smithay::backend::egl::EGLContext::new(&display).unwrap();

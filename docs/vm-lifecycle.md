@@ -151,7 +151,8 @@ Whenever `marlin-vm` is selected, its additional `native-colour` matrix member
 builds the opted-in overlay in the **same primary Arch makepkg stage**, retaining
 that build's exact source, native compiler, features, package and ELF receipts.
 The final image admission checks the original package, fixed guest helper,
-four native proof ELFs and source receipt after overlay installation.
+three native proof ELFs (unit, pixel and cast) and source receipt after
+overlay installation.
 
 `--profile colour --require-kvm --strip-image ...` uses a separate pristine
 boot with virtio-vga-gl and an owned Xvfb/llvmpipe launcher. Ordinary rows keep
@@ -171,12 +172,21 @@ lit mode to be 1280x800 here). Every screendump and frame of the profile
 still taken on the host after presentation. A screen of another size is
 refused rather than resampled.
 
-The real unit/pixel and all 18 NV12/P010 coefficient capture cases remain
-mandatory, including all-format YUV positives, screenshot/PipeWire consumers
-and strict cleanup. `drm-smoke` selection also requires this native row; its
-ordinary software DRM and SDR/calibration checks remain required. Failure or
-missing evidence fails the matrix, parity ledger and aggregate gate. These
-are DEV virgl receipts, not physical-HDR or signed-release qualification.
+Both cases are mandatory: `unit` runs the production FP16 blending and ten-bit
+PQ readback test on Mesa's surfaceless platform, which takes the guest's one
+render node, and must name a virgl GL context (`D-COLOR-VIRGL`); `pixel` runs
+the PQ/SDR/unmanaged screenshot/PipeWire consumers against a nested
+compositor with strict cleanup (`D-COLOR-CAPTURE`). Foreign system DMA-heap
+YUV import is not proven here: virtio-gpu with virgl 3D refuses foreign
+dma-bufs, so the all-format unit and the 18 NV12/P010 coefficient capture
+cases (`D-COLOR-YUV`, `D-COLOR-YUV-CAPTURE`) run in `drm-smoke` through
+`scripts/tuna-color-yuv-proof`; see the
+[colour contract](protocols.md#colour-output-and-capture-contract) for the
+split and its sources. `drm-smoke` selection also requires this native row;
+its ordinary software DRM and SDR/calibration checks remain required.
+Failure or missing evidence fails the matrix, parity ledger and aggregate
+gate. These are DEV virgl receipts, not physical-HDR or signed-release
+qualification.
 
 ## Pristine release-disk qualification is separate
 

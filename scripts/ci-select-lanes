@@ -246,6 +246,7 @@ OWNED = [
     ("scripts/tuna-color-gnome-reference-ci", ["drm-smoke"]),
     ("scripts/tuna-color-capture-proof", ["drm-smoke", "gtk-shell", "marlin-vm"]),
     ("scripts/lib/tuna-color-capture-shell.py", ["drm-smoke", "gtk-shell", "marlin-vm"]),
+    ("scripts/tuna-color-yuv-proof", ["drm-smoke"]),
     ("tests/color-hdr-vkms/*", ["drm-smoke"]),
     ("tests/color-dmabuf/*", ["drm-smoke"]),
     ("scripts/tuna-colour-build", ["marlin-vm"]),

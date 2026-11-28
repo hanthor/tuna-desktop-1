@@ -231,9 +231,10 @@ Limited identity expands each distinct raw Y/U/V channel independently as
 GPU regressions in color_render/raw_tests.rs cover every sampling layout,
 distinct out-of-neutral channels, full/limited boundaries and transparent
 AYUV. An opt-in real dma-buf qualification test uses Linux DMA-heap
-allocation plus DMA_BUF_IOCTL_SYNC and hardware GBM/EGL imports:
-set TUNA_COLOR_DMABUF_HEAP to an accessible DMA heap and
-TUNA_COLOR_DRM_RENDER_NODE to the intended DRM render node, then run
+allocation plus DMA_BUF_IOCTL_SYNC and EGL imports: set
+TUNA_COLOR_DMABUF_HEAP to an accessible DMA heap and either
+TUNA_COLOR_DRM_RENDER_NODE to the intended DRM device (GBM/EGL) or
+TUNA_COLOR_EGL_SURFACELESS=1 (Mesa's surfaceless platform), then run
 real_dmabuf_identity_component_import_qualification with the drm feature.
 Explicit qualification fails if any required raw view cannot be imported;
 without those environment variables it reports a skip, not qualification.
@@ -251,11 +252,16 @@ consume it as --color-client target/debug/examples/tuna-color-yuv-client;
 select formats/coefficients through TUNA_COLOR_YUV_FORMAT and
 TUNA_COLOR_YUV_COEFFICIENTS (or the example's --format/--coeff options).
 
-A concrete headless positive-qualification invocation is:
-`TUNA_COLOR_DMABUF_HEAP=/dev/dma_heap/system TUNA_COLOR_DRM_RENDER_NODE=/dev/dri/renderD128 cargo test -p tuna-compositor --features drm real_dmabuf_identity_component_import_qualification -- --nocapture`.
-The selected GBM device needs no connected monitor. A primary card such as
+A concrete headless positive-qualification invocation, as CI's drm-smoke
+runs it through scripts/tuna-color-yuv-proof on a host without a render node
+(where llvmpipe maps the foreign dma-buf itself), is:
+`TUNA_COLOR_DMABUF_HEAP=/dev/dma_heap/system TUNA_COLOR_EGL_SURFACELESS=1 cargo test -p tuna-compositor --features drm real_dmabuf_identity_component_import_qualification -- --nocapture`.
+With TUNA_COLOR_DRM_RENDER_NODE instead, the selected GBM device needs no
+connected monitor. virtio-gpu with virgl 3D cannot import a DMA-heap buffer
+at all (its sg-table PRIME import returns -ENODEV).
+A primary card such as
 /dev/dri/card0 can be supplied instead of a render node; the code does not
-require a DRM render-node type. However vkms/swrast alone does not establish
+require a DRM render-node type. However vkms/KMS swrast alone does not establish
 positive YUV capability: the active EGL driver must advertise and accept
 the original YUV format and its non-external RGB component views, and the
 kernel must expose an accessible real DMA heap. Missing capabilities are

@@ -47,7 +47,7 @@
     "linux_7_0_imported_gem_rejection": "https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/drm_gem.c#L453-L457"
   },
   "owner_approved_gate_migration": {
-    "positive_required_route": "additional required native DEV virgl colour profile",
+    "positive_required_route": "drm-smoke scripts/tuna-color-yuv-proof: render-node-less surfaceless/Xvfb llvmpipe maps the DMA-heap dma-buf itself; virtio-gpu with virgl 3D refuses foreign dma-bufs (virtgpu_prime.c), so the native DEV virgl profile proves only its GL ES colour and capture claims",
     "unchanged_unit": "color_render::raw_tests::real_dmabuf_identity_component_import_qualification",
     "unit_formats": ["Nv12", "Nv21", "Yuv420", "Yvu420", "P010", "P012", "P016", "P210", "Ayuv", "Yuyv", "Uyvy"],
     "unchanged_live_capture_formats": ["nv12", "p010"],
