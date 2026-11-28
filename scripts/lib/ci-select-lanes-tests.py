@@ -323,7 +323,9 @@ class Selection(unittest.TestCase):
 
     def test_tooling_of_other_workflows_runs_no_lane(self):
         for path in ("justfile", "scripts/tuna-corral-journey", "scripts/lib/corral_raw.py",
-                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py"):
+                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py",
+                     "scripts/tuna-site", "scripts/lib/tuna-site-tests.py", "site/style.css",
+                     "site/site.js", ".github/workflows/pages.yml"):
             self.assertEqual(pr(path, "docs/x.md", run=3), [], path)
         # Control: a script that is not listed still rotates lanes.
         self.assertIn("gtk-shell", pr("scripts/tuna-journey-helper", run=3))
