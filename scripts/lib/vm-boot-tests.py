@@ -5409,6 +5409,106 @@ class InventoryProcessRaces(unittest.TestCase):
                 self.assertEqual(self.transport(output, action="tour-public-ui")[0], generic)
 
 
+COLOUR_HELPER = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/tuna-vm-colour"
+
+
+class ColourHelper(unittest.TestCase):
+    """tuna-vm-colour's host-socket discovery and its bounded failure record."""
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("tuna_vm_colour", str(COLOUR_HELPER))
+        self.helper = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(self.helper)
+
+    def listen(self, path):
+        import socket
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(path))
+        listener.listen()
+        return listener
+
+    def test_host_socket_is_the_compositors_own_not_pipewires(self):
+        # Run 46168714592: PipeWire locks pipewire-0 and pipewire-0-manager
+        # with `.lock` siblings too, so `.lock` alone found three sockets.
+        runtime = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, runtime)
+        self.listen(runtime / "tuna-nested-1775")
+        (runtime / "tuna-nested-1775.lock").touch()
+        self.listen(runtime / "bus")  # Listening, but not a Wayland socket.
+        pipewire = subprocess.Popen(
+            [sys.executable, "-c", "import pathlib, socket, sys\n"
+             "runtime = pathlib.Path(sys.argv[1])\n"
+             "listeners = []\n"
+             "for name in ('pipewire-0', 'pipewire-0-manager'):\n"
+             "    listener = socket.socket(socket.AF_UNIX)\n"
+             "    listener.bind(str(runtime / name))\n"
+             "    listener.listen()\n"
+             "    (runtime / (name + '.lock')).touch()\n"
+             "    listeners.append(listener)\n"
+             "print('ready', flush=True)\n"
+             "sys.stdin.read()\n", str(runtime)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(pipewire.wait, 5)
+        self.addCleanup(pipewire.stdin.close)
+        self.assertEqual(pipewire.stdout.readline(), "ready\n")
+        pipewire.stdout.close()
+        self.assertEqual(self.helper.host_sockets(os.getpid(), runtime), [runtime / "tuna-nested-1775"])
+        self.assertEqual(sorted(self.helper.host_sockets(pipewire.pid, runtime)),
+                         [runtime / "pipewire-0", runtime / "pipewire-0-manager"])
+
+    def transport(self, output):
+        import contextlib
+        actor = lane.guest_agent.GuestAgent.__new__(lane.guest_agent.GuestAgent)
+        failure = {"exited": True, "exitcode": 1, "out-data": base64.b64encode(output.encode()).decode()}
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), patch.object(actor, "command", side_effect=[{"pid": 10}, failure]):
+            with self.assertRaises(RuntimeError) as caught:
+                actor.run("colour", "init", "{}")
+        return str(caught.exception), log.getvalue()
+
+    def test_failure_record_names_the_failing_check_and_the_host_logs_it(self):
+        try:
+            self.helper.parse("init", json.dumps({"nonce": "private"}))
+        except ValueError as error:
+            record = self.helper.failure_record("init", error)
+        self.assertEqual(set(record), {"operation", "exception_type", "frames"})
+        self.assertEqual((record["operation"], record["exception_type"]), ("init", "ValueError"))
+        self.assertEqual([name for name, _ in record["frames"]], ["parse"])
+        lines = COLOUR_HELPER.read_text().splitlines()
+        self.assertIn("exact action schema required", lines[record["frames"][0][1] - 1])
+        self.assertNotIn("private", json.dumps(record))
+        self.assertTrue(lane.guest_agent.valid_colour_error(record))
+        message, log = self.transport(json.dumps({"colour_error": record}))
+        self.assertEqual(message, "guest lifecycle colour failed (exit=1): " + json.dumps(record))
+        self.assertEqual(log, "tuna-vm-lane: colour failure " + json.dumps(record) + "\n")
+
+    def test_failed_helper_prints_only_its_record(self):
+        result = subprocess.run([sys.executable, str(COLOUR_HELPER), "init"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        record = json.loads(result.stdout)["colour_error"]
+        self.assertEqual((record["operation"], record["exception_type"]), ("init", "RuntimeError"))
+        self.assertEqual([name for name, _ in record["frames"]], ["main"])
+        self.assertEqual(json.loads(result.stdout), {"colour_error": record})
+
+    def test_host_rejects_unknown_textual_or_unbounded_records(self):
+        record = {"operation": "init", "exception_type": "FileNotFoundError", "errno": 2,
+                  "frames": [["main", 480], ["initialize", 160]]}
+        self.assertTrue(lane.guest_agent.valid_colour_error(record))
+        generic = "guest lifecycle colour failed (exit=1)"
+        invalid = [None, [], {}, {**record, "message": "private"}, {**record, "operation": "private"},
+                   {**record, "exception_type": "private"}, {**record, "errno": -1}, {**record, "errno": True},
+                   {**{k: v for k, v in record.items() if k != "errno"}, "exception_type": "RuntimeError", "errno": 2},
+                   {k: v for k, v in record.items() if k != "frames"}, {**record, "frames": "private"},
+                   {**record, "frames": [["private text", 1]]}, {**record, "frames": [["main", 0]]},
+                   {**record, "frames": [["main", 1]] * 17}]
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertEqual(self.transport(json.dumps({"colour_error": value}))[0], generic)
+        self.assertEqual(self.transport(json.dumps({"colour_error": record, "extra": "private"}))[0], generic)
+
+
 class OrcaLogoutRetirement(unittest.TestCase):
     """#836: the compositor's session-end receipt for its own Orca group."""
     RECEIPT = ("tuna-compositor: screen reader retired pid=21699 terminated=true "

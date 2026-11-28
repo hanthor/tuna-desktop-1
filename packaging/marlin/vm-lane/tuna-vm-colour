@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import tarfile
+import traceback
 
 ROOT = Path('/run/tuna-colour-proof')
 PAYLOAD = Path('/usr/share/tuna-colour')
@@ -450,12 +451,42 @@ def dispatch(action, value):
     finally:
         os.close(fd)
 
+ERROR_TYPES = {'OSError', 'FileNotFoundError', 'FileExistsError', 'PermissionError',
+               'ProcessLookupError', 'NotADirectoryError', 'IsADirectoryError', 'BlockingIOError',
+               'TimeoutError', 'InterruptedError', 'RuntimeError', 'ValueError', 'TypeError',
+               'KeyError', 'IndexError', 'AttributeError', 'StopIteration', 'JSONDecodeError',
+               'UnicodeDecodeError', 'CalledProcessError', 'TimeoutExpired'}
+
+def failure_record(action, error):
+    """Fixed operation and exception type plus this helper's own frame
+    locations; never exception text, arguments, paths or output."""
+    kind = type(error).__name__
+    record = {'operation': action if action in SCHEMAS else 'unknown',
+              'exception_type': kind if kind in ERROR_TYPES else 'OtherError'}
+    number = getattr(error, 'errno', None)
+    if isinstance(error, OSError) and kind in ERROR_TYPES and type(number) is int and 0 <= number <= 4095:
+        record['errno'] = number
+    source = failure_record.__code__.co_filename
+    record['frames'] = [[frame.name, frame.lineno]
+                        for frame in traceback.extract_tb(error.__traceback__)
+                        if frame.filename == source and type(frame.lineno) is int
+                        and 0 < frame.lineno <= 1000000 and len(frame.name) <= 64
+                        and frame.name.isascii() and frame.name.isidentifier()][-16:]
+    return record
+
 def main():
-    if os.geteuid() != 0 or len(sys.argv) != 3:
-        raise RuntimeError('fixed root typed operation and bounded JSON required')
-    os.umask(0o077)
-    action, raw = sys.argv[1:]
-    print(json.dumps(dispatch(action, parse(action, raw))))
+    action = sys.argv[1] if len(sys.argv) > 1 else None
+    try:
+        if os.geteuid() != 0 or len(sys.argv) != 3:
+            raise RuntimeError('fixed root typed operation and bounded JSON required')
+        os.umask(0o077)
+        action, raw = sys.argv[1:]
+        result = dispatch(action, parse(action, raw))
+    except Exception as error:
+        # The whole stdout of a failure: the lane admits only this record.
+        print(json.dumps({'colour_error': failure_record(action, error)}))
+        raise SystemExit(1) from None
+    print(json.dumps(result))
 
 if __name__ == '__main__':
     main()
