@@ -179,7 +179,7 @@ def initialize(value, directory):
                          'rustflags', 'encoded_rustflags', 'rustdocflags', 'encoded_rustdocflags',
                          'build_target', 'primary_compositor_build_sha256', 'tuna_version',
                          'rustup_toolchain', 'cargo_home', 'cargo_target_dir', 'cargo_profile',
-                         'features', 'build_os', 'elf_sha256')},
+                         'features', 'build_os', 'native_toolchain', 'elf_sha256')},
              'source_receipt_sha256': digest(PAYLOAD / 'source.json'),
              'source_files_sha256': source_files_sha256,
              'guest_helper_sha256': digest(__file__), 'cases': {}, 'active': None,
