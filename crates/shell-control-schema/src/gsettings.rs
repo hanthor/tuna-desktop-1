@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// The schemas [`input_settings`] reads, in the order of its slice.
-pub const INPUT_SCHEMAS: [&str; 13] = [
+pub const INPUT_SCHEMAS: [&str; 14] = [
     "org.gnome.desktop.input-sources",
     "org.gnome.desktop.peripherals.keyboard",
     "org.gnome.desktop.peripherals.touchpad",
@@ -25,11 +25,14 @@ pub const INPUT_SCHEMAS: [&str; 13] = [
     MOUSE_A11Y_SCHEMA,
     "org.gnome.desktop.peripherals.trackball",
     "org.gnome.desktop.peripherals.pointingstick",
+    TOUCHSCREEN_SCHEMA,
 ];
 /// GNOME's keyboard accessibility schema.
 pub const KEYBOARD_A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.keyboard";
 /// GNOME's pointer accessibility schema.
 pub const MOUSE_A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.mouse";
+/// gnome-settings-daemon's touchscreen schema (orientation lock).
+pub const TOUCHSCREEN_SCHEMA: &str = "org.gnome.settings-daemon.peripherals.touchscreen";
 
 /// `schema`'s settings, when the schema is installed.
 pub fn settings(schema: &str) -> Option<gio::Settings> {
@@ -218,7 +221,18 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
     }
     out.keyboard_aids = keyboard_aids(get(9));
     out.pointer_aids = pointer_aids(get(10));
+    out.orientation_lock = orientation_lock(get(13));
     out
+}
+
+/// Mutter 51's orientation lock (`meta-orientation-manager.c` reads
+/// `orientation-lock` from gnome-settings-daemon's touchscreen schema),
+/// published to the compositor as `InputSettings.orientation_lock`.
+/// Without the schema or the key the panel is unlocked, the default.
+pub fn orientation_lock(touchscreen: Option<&gio::Settings>) -> bool {
+    touchscreen.is_some_and(|settings| {
+        has(settings, "orientation-lock") && settings.boolean("orientation-lock")
+    })
 }
 
 /// GNOME's keyboard accessibility settings, flattened for the compositor.
