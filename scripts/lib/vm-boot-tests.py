@@ -633,136 +633,37 @@ class OrcaFixturePackages(unittest.TestCase):
         self.assertIn("-G wheel", creations[0])
         # Image recipe policy only, not a guest group-membership proof.
 
-    def run_builder_admission(self, upgraded="2.58.9", failed=False):
-        source = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/orca51/build"
+    def run_orca_admission(self, orca, atspi):
+        # Execute the VM layer's actual Orca/AT-SPI version admission with
+        # stub package queries; a missing package prints nothing.
+        source = (Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/Containerfile").read_text()
+        checks = [line.strip().removeprefix("&& ").removesuffix(" \\") for line in source.splitlines()
+                  if "vercmp" in line]
+        self.assertEqual(len(checks), 2)
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = root / "bin"
-            binary.mkdir()
-            stub = """#!/usr/bin/env python3
-import json,os,pathlib,sys
-name=pathlib.Path(sys.argv[0]).name
-args=sys.argv[1:]
-with open(os.environ['CALLS'],'a') as stream: stream.write(json.dumps([name,*args])+'\\n')
-if name=='pacman':
- if args and args[0]=='-Syu':
-  if os.environ['FAIL_UPGRADE']=='true': sys.exit(7)
-  pathlib.Path(os.environ['UPGRADED']).touch()
- elif args==['-Q','at-spi2-core']:
-  print('at-spi2-core '+(os.environ['NEW_ATSPI'] if pathlib.Path(os.environ['UPGRADED']).exists() else '2.58.5'))
- elif args==['-Q','orca']: print('orca 50.3')
-elif name=='vercmp':
- assert args==[os.environ['NEW_ATSPI'],'2.58.6']
- print(-1 if tuple(map(int,args[0].split('.'))) < (2,58,6) else 0)
-"""
-            for name in ("pacman", "useradd", "install", "chown", "runuser", "cp", "vercmp"):
-                command = binary / name
-                command.write_text(stub)
-                command.chmod(0o755)
-            # Execute the unchanged production admission/decision block. Only its
-            # fixed artifact root is relocated; every mutating command is a stub.
-            body = source.read_text().split("# A sufficiently new", 1)[0]
-            body = body.replace("/orca51-artifacts", str(root / "artifacts"))
-            result = subprocess.run(["bash", "-c", body], env={**os.environ,
-                "PATH": str(binary) + os.pathsep + os.environ["PATH"], "CALLS": str(root / "calls"),
-                "UPGRADED": str(root / "upgraded"), "NEW_ATSPI": upgraded,
-                "FAIL_UPGRADE": "true" if failed else "false"}, capture_output=True, text=True, timeout=10)
-            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-            receipts = {p.name: p.read_text().strip() for p in (root / "artifacts").iterdir()}
-            return result, calls, receipts
+            binary = Path(temporary)
+            (binary / "pacman").write_text("#!/bin/sh\n"
+                f"case \"$2\" in orca) {'echo orca ' + orca if orca else 'exit 1'};; "
+                f"at-spi2-core) echo at-spi2-core {atspi};; esac\n")
+            (binary / "vercmp").write_text("#!/usr/bin/env python3\nimport sys\n"
+                "key=lambda v:[int(p) for p in v.split('-')[0].split('.')] if v else [-1]\n"
+                "a,b=key(sys.argv[1]),key(sys.argv[2]); print((a>b)-(a<b))\n")
+            for name in ("pacman", "vercmp"):
+                (binary / name).chmod(0o755)
+            return subprocess.run(["sh", "-c", " && ".join(checks)], capture_output=True, text=True, timeout=10,
+                                  env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]}).returncode
 
-    def test_builder_decides_atspi_after_coherent_upgrade_and_never_downgrades(self):
-        result, calls, receipts = self.run_builder_admission()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        upgrades = [call for call in calls if call[:2] == ["pacman", "-Syu"]]
-        self.assertEqual(len(upgrades), 1)
-        self.assertFalse(any(call[:2] == ["pacman", "-Sy"] for call in calls))
-        self.assertEqual(receipts["base-atspi.txt"], "at-spi2-core 2.58.5")
-        self.assertEqual(receipts["coherent-atspi.txt"], "at-spi2-core 2.58.9")
-        self.assertIn(["vercmp", "2.58.9", "2.58.6"], calls)
-        self.assertFalse(any(call[0] == "runuser" for call in calls))
-        self.assertFalse(any(call[:2] == ["pacman", "-U"] for call in calls))
-        result, calls, _ = self.run_builder_admission("2.58.5")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(call[0] == "runuser" for call in calls))
-        self.assertTrue(any(call[:2] == ["pacman", "-U"] for call in calls))
-
-    def test_failed_coherent_upgrade_stops_before_fresh_decision_or_package_build(self):
-        result, calls, receipts = self.run_builder_admission(failed=True)
-        self.assertEqual(result.returncode, 7)
-        self.assertEqual(sum(call == ["pacman", "-Q", "at-spi2-core"] for call in calls), 1)
-        self.assertNotIn("coherent-atspi.txt", receipts)
-        self.assertFalse(any(call[0] in ("useradd", "runuser", "vercmp") for call in calls))
-
-    def run_runtime_admission(self, upgraded="2.60.0", failed=False, query_failed=False):
-        source = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/orca51/Containerfile"
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            binary = root / "bin"
-            binary.mkdir()
-            stub = """#!/usr/bin/env python3
-import json,os,pathlib,sys
-name=pathlib.Path(sys.argv[0]).name
-args=sys.argv[1:]
-with open(os.environ['CALLS'],'a') as stream: stream.write(json.dumps([name,*args])+'\\n')
-if name=='pacman':
- if args and args[0]=='-Syu':
-  if os.environ['FAIL_UPGRADE']=='true': sys.exit(7)
-  pathlib.Path(os.environ['UPGRADED']).touch()
- elif args==['-Q','at-spi2-core']:
-  if os.environ.get('FAIL_QUERY')=='true': sys.exit(9)
-  print('at-spi2-core '+(os.environ['NEW_ATSPI'] if pathlib.Path(os.environ['UPGRADED']).exists() else '2.58.5'))
- elif args==['-Q','orca']: print('orca 50.3')
-elif name=='vercmp':
- assert args==[os.environ['NEW_ATSPI'],'2.58.6']
- print(-1 if tuple(map(int,args[0].split('.'))) < (2,58,6) else 0)
-"""
-            for name in ("pacman", "vercmp", "tuna-image-kernels"):
-                command = binary / name
-                command.write_text(stub)
-                command.chmod(0o755)
-            # Execute the actual final-stage transaction through kernel validation.
-            # Mutators are stubs; fixed paths are only inert package arguments.
-            body = source.read_text().split("RUN set -eu;", 1)[1].split("&& pacman -Qi", 1)[0]
-            body = body.replace("\\\n", " ").strip()
-            body = body.replace("/usr/libexec/tuna-image-kernels", str(binary / "tuna-image-kernels"))
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", body], env={**os.environ,
-                "PATH": str(binary) + os.pathsep + os.environ["PATH"], "CALLS": str(root / "calls"),
-                "UPGRADED": str(root / "upgraded"), "NEW_ATSPI": upgraded,
-                "FAIL_UPGRADE": "true" if failed else "false", "FAIL_QUERY": "true" if query_failed else "false"}, capture_output=True, text=True, timeout=10)
-            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-            return result, calls
-
-    def test_actual_runtime_transaction_does_not_downgrade_sufficient_atspi(self):
-        result, calls = self.run_runtime_admission()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        install = next(call for call in calls if call[:2] == ["pacman", "-U"])
-        self.assertEqual(len(install), 4)
-        self.assertTrue(install[-1].endswith("/orca-*.pkg.tar.zst"))
-        self.assertEqual(calls[-1], ["tuna-image-kernels", "vm"])
-        result, calls = self.run_runtime_admission("2.58.5")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        install = next(call for call in calls if call[:2] == ["pacman", "-U"])
-        self.assertEqual(len(install), 5)
-        self.assertTrue(install[-1].endswith("/at-spi2-core-*.pkg.tar.zst"))
-        result, calls = self.run_runtime_admission(failed=True)
-        self.assertEqual(result.returncode, 7)
-        self.assertFalse(any(call[:2] == ["pacman", "-U"] or call[0] == "tuna-image-kernels" for call in calls))
-        result, calls = self.run_runtime_admission(query_failed=True)
-        self.assertEqual(result.returncode, 9)
-        self.assertFalse(any(call[:2] == ["pacman", "-U"] or call[0] == "tuna-image-kernels" for call in calls))
-        # Source execution with stubs, not an actual dependency/kernel qualification.
-
-    def test_separate_runtime_upgrade_and_package_install_precede_kernel_validation(self):
-        source = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/orca51/Containerfile"
-        self.assertIn('SHELL ["/bin/bash", "-o", "pipefail", "-c"]', source.read_text())
-        body = source.read_text().split("RUN set -eu; pacman -Syu", 1)[1]
-        self.assertLess(body.index("pacman -U"), body.index("tuna-image-kernels vm"))
-        self.assertLess(body.index("tuna-image-kernels vm"), body.index("pacman -Qi orca"))
-        helper = (source.parents[2] / "tuna-image-kernels").read_text()
-        self.assertIn('case "$stage" in preview|vm)', helper)
-        self.assertNotIn("pacman -Sy --", source.read_text())
-        # Source ordering only; actual package graph/kernel proof remains CI/VM.
+    def test_vm_layer_requires_distribution_orca_51_and_sufficient_atspi(self):
+        self.assertEqual(self.run_orca_admission("51.2-1", "2.62.2-1"), 0)
+        self.assertEqual(self.run_orca_admission("51.0-1", "2.58.6-1"), 0)
+        self.assertNotEqual(self.run_orca_admission("50.3-1", "2.62.2-1"), 0)
+        self.assertNotEqual(self.run_orca_admission("", "2.62.2-1"), 0)
+        self.assertNotEqual(self.run_orca_admission("51.2-1", "2.58.5-1"), 0)
+        source = (Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/Containerfile").read_text()
+        body = source.split("RUN mkdir -p /usr/share/tuna-vm", 1)[1]
+        self.assertLess(body.index("pacman -Syu"), body.index("vercmp"))
+        self.assertIn('assert Atspi.Accessible.__hash__.__module__ == "gi.overrides.Atspi"', body)
+        # Recipe execution with stubs only; the booted lane proves the reader.
 
 
 class OrcaStagedDiagnostic(unittest.TestCase):
@@ -2178,7 +2079,7 @@ class OrcaLifecycleAuthority(unittest.TestCase):
                       and node.name == "speech_selection")
         reader = {"ready": True, "state": "active", "pid": 7274, "start_ticks": 22069,
                   "owner": ":1.724", "uid": 1000, "bus_pid": 7274, "bus_uid": 1000,
-                  "version": ["s", "51.0"], "display": ["tuna-nested-872"],
+                  "version": ["s", "51.2 (rev 41ae4a543)"], "display": ["tuna-nested-872"],
                   "parent_pid": 872, "compositor_pid": 872, "bus_name": "org.gnome.Orca1.Service"}
         calls = []
         properties = {"CurrentServer": 's "Speech Dispatcher"', "CurrentSynthesizer": 's "espeak-ng"'}
@@ -2557,7 +2458,7 @@ class RepeatedCoverage(unittest.TestCase):
 
         args = SimpleNamespace(out=str(root), boots=5, disk="disk.raw", timeout=30,
                                tour=True, published=False, require_kvm=False,
-                               meta=[], orca_contract="distribution")
+                               meta=[])
         with patch.object(lane.subprocess, "run", side_effect=boot):
             lane.repeat_boots(args)
 
