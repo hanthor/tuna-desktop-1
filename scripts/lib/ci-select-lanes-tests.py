@@ -54,10 +54,18 @@ class Selection(unittest.TestCase):
 
     def test_shared_inputs_run_every_lane(self):
         for path in (".github/workflows/ci.yml", "Cargo.lock", "Cargo.toml",
-                     "third-party/smithay/src/lib.rs", "scripts/ci-select-lanes",
+                     "third-party/smithay/src/lib.rs", "scripts/ci-prepare-artifacts",
                      "scripts/tuna-nested", ".github/actions/ci-tool/action.yml",
                      "scripts/lib/tuna-proof-session", "scripts/lib/tuna-proof-preflight"):
             self.assertEqual(pr("docs/x.md", path), m.LANES, path)
+
+    def test_a_selector_edit_selects_no_lane_of_its_own(self):
+        # check runs these tests on every pull request; every lane runs on
+        # main. The selector's own edit must not cost a full PR run, and the
+        # other files of the change still select their lanes.
+        self.assertEqual(pr("scripts/ci-select-lanes", "scripts/lib/ci-select-lanes-tests.py"), [])
+        self.assertEqual(pr("scripts/ci-select-lanes", "scripts/tuna-app-content"), ["desktop-proofs"])
+        self.assertEqual(pr("scripts/ci-select-lanes", "Cargo.lock"), m.LANES)
 
     def test_docs_only_runs_no_lane(self):
         self.assertEqual(pr("README.md", "docs/perf/x.md", ".github/workflows/fuzz.yml",
