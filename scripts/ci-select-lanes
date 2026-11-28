@@ -18,20 +18,26 @@ group becomes. A pull_request runs
 what its changed files (`git diff --name-only HEAD^1 HEAD` on the merge
 commit, or --changed) can affect:
 
-- shared CI inputs (this script, the Cargo workspace manifests, vendored
-  third-party crates, the nested-session launcher, the proof session
-  helper and its preflight, and a ci.yml edit
-  outside the lane jobs or to a job that is not a lane) run every lane,
-  gtk-shell-smoke included, so a change to the queue's battery is proven
-  before it reaches the queue; with --base a ci.yml edit to lane jobs runs
-  only those lanes;
+- shared CI inputs (the Cargo workspace manifests, vendored third-party
+  crates, the nested-session launcher, the proof session helper and its
+  preflight, the other scripts/ci-* helpers, and a ci.yml edit outside the
+  lane jobs or to a job that is not a lane) run every lane, gtk-shell-smoke
+  included, so a change to the queue's battery is proven before it reaches
+  the queue; with --base a ci.yml edit to lane jobs runs only those lanes;
+- this script itself adds no lane: check runs its unit tests on every pull
+  request, the merge queue runs the battery it selects, and every lane runs
+  on the push to main (a selector edit used to run every lane, ~2 h of VM
+  and shell lanes for a one-line NO_LANE addition);
 - docs and other non-runtime files (including tooling of other workflows,
   see NO_LANE) add no lane;
 - a lane's own proof script, fixtures or packaging runs that lane, and a
-  packaged conffile (share/pam.d/) runs journey's lifecycle and every
-  package consumer; so does a scripts/tests/ file that the lane's job runs
-  (OWNED below; WorkflowSync.test_lane_run_tests_select_their_lane keeps it
-  complete). Tests only the check job runs add no lane;
+  packaged conffile (share/pam.d/) or the login screen's packaged unit and
+  drop-in (share/systemd/user/tuna-greeter.service, share/greeter/) runs
+  journey's lifecycle, the core lanes and every package consumer; so does a
+  scripts/tests/ file that the lane's job runs (OWNED below;
+  WorkflowSync.test_lane_run_tests_select_their_lane keeps it complete), and
+  a scripts/lib/*-tests.py suite the journey job runs. Tests only the check
+  job runs add no lane;
 - anything else (crates, share/, other scripts) runs CORE plus a
   round-robin slice of ROTATION: K lanes starting at
   (run_number * K) mod len(ROTATION), K from --size, $CI_ROUND_ROBIN_SIZE
@@ -145,6 +151,10 @@ FULL = [
     "scripts/lib/tuna-proof-preflight",
 ]
 
+# This script: check runs its tests (scripts/lib/ci-select-lanes-tests.py),
+# so an edit to it selects no lane of its own.
+SELF = "scripts/ci-select-lanes"
+
 PACKAGE_CONSUMERS = ["arch-package", "portal-security", "remote-security",
                      "niri-parity", "marlin-image", "marlin-vm"]
 
@@ -162,11 +172,11 @@ OWNED = [
     ("scripts/lib/tuna-osk-pro*.py", ["gtk-shell"]),
     # The login screen (#1164): tuna-compositor --greeter and tuna-greeter
     # against a GDM 51 and AccountsService mock, with GDM's own
-    # org.gnome.login-screen schema.
-    ("scripts/tuna-greeter-proof", ["gtk-shell"]),
-    ("scripts/lib/tuna-gdm-mock.py", ["gtk-shell"]),
-
-    ("scripts/lib/org.gnome.login-screen.gschema.xml", ["gtk-shell"]),
+    # org.gnome.login-screen schema, from the source build (gtk-shell) and
+    # from the installed .deb (journey).
+    ("scripts/tuna-greeter-proof", ["gtk-shell", "journey"]),
+    ("scripts/lib/tuna-gdm-mock.py", ["gtk-shell", "journey"]),
+    ("scripts/lib/org.gnome.login-screen.gschema.xml", ["gtk-shell", "journey"]),
     # Window motion paired with GNOME 51 (#493-#498): the gtk-shell job runs
     # these proofs on its frozen minimize build, against the distilled
     # capture.
@@ -212,8 +222,10 @@ OWNED = [
     ("scripts/tuna-release", ["journey"]),
     ("scripts/check-release-package", ["journey"]),
     ("scripts/check-deb-clean-install", ["journey"]),
-    ("scripts/lib/installed-deb-proof.py", ["journey"]),
-    ("scripts/lib/release-deb-ownership.py", ["journey"]),
+    # Suites only the journey job runs (WorkflowSync keeps this complete).
+    ("scripts/lib/deb-clean-install-tests.py", ["journey"]),
+    ("scripts/lib/installed-deb-proof*", ["journey"]),
+    ("scripts/lib/release-deb-ownership*", ["journey"]),
     ("scripts/lib/transition-package-policy*", ["journey"]),
     ("scripts/lib/legacy-upgrade-*", ["journey"]),
     ("share/compat/*", ["journey", *PACKAGE_CONSUMERS]),
@@ -221,6 +233,10 @@ OWNED = [
     # file: journey's Debian lifecycle prompts on any byte change (#899), the
     # images ship it, and the lock screen authenticates through it.
     ("share/pam.d/*", ["journey", *CORE, *PACKAGE_CONSUMERS]),
+    # The login screen's user unit and its inactive gnome-login drop-in ship
+    # in both packages and the images; journey checks the installed layout.
+    ("share/systemd/user/tuna-greeter.service", ["journey", *CORE, *PACKAGE_CONSUMERS]),
+    ("share/greeter/*", ["journey", *CORE, *PACKAGE_CONSUMERS]),
     ("scripts/tuna-app-content", ["desktop-proofs"]),
     ("scripts/tuna-scroll-proof", ["desktop-proofs"]),
     ("scripts/tuna-drm-smoke", ["drm-smoke"]),
@@ -234,6 +250,12 @@ OWNED = [
     ("crates/shell-gtk/src/screenshot_ui.rs", [*CORE, "drm-smoke"]),
     ("crates/shell-gtk/src/screenshot_screens.rs", [*CORE, "drm-smoke"]),
     ("scripts/lib/colord-startup.sh", ["drm-smoke"]),
+    # D-TOUCH, D-ORIENT and G-AUTOROTATE's emulated touchscreen, GTK touch
+    # client, mock iio-sensor-proxy and GNOME touchscreen schema (P-DS-04).
+    ("scripts/lib/tuna-uinput-touchscreen.py", ["drm-smoke"]),
+    ("scripts/lib/tuna-touch-client.py", ["drm-smoke"]),
+    ("scripts/lib/tuna-mock-sensor-proxy.py", ["drm-smoke"]),
+    ("tests/settings/gnome51-peripherals-touchscreen.gschema.xml", ["drm-smoke"]),
     # Sourced by the GTK shell (and journey's installed run), DRM and Orca proofs.
     ("scripts/lib/tuna-state-snapshot.sh", ["gtk-shell", "journey", "drm-smoke", "orca-speech"]),
     # The uinput keyboard, touchpad and tablet emulators tuna-drm-smoke drives.
@@ -264,6 +286,8 @@ OWNED = [
     ("scripts/tuna-vm-lane", ["marlin-vm"]),
     ("scripts/lib/vm_unlock_wake.py", ["marlin-vm"]),
     ("scripts/lib/vm_guest_agent.py", ["marlin-vm"]),
+    # The fresh-accounts journey (tuna-vm-lane --fresh-accounts).
+    ("scripts/lib/fresh_accounts.py", ["marlin-vm"]),
     # The native-desktop driver: marlin-vm's autotz profile drives it (#1013).
     ("scripts/lib/vm_native_desktop.py", ["marlin-vm"]),
     ("scripts/lib/vm_gnome_reference.py", ["marlin-vm"]),
@@ -271,6 +295,9 @@ OWNED = [
     ("scripts/lib/vm_app_integration.py", ["marlin-vm"]),
     ("scripts/lib/vm_desktop_gates.py", ["marlin-vm"]),
     ("scripts/lib/vm_wm_gates.py", ["marlin-vm"]),
+    ("scripts/lib/vm_shell_gates.py", ["marlin-vm"]),
+    # The nested AT-SPI goldens are also V-A11Y-TREE's baseline on the installed image.
+    ("tests/a11y/*.txt", [*CORE, "marlin-vm"]),
     # The nested tray proof's stub, also V-TRAY's fixture in the VM images.
     ("scripts/lib/tuna-tray-item-stub.py", ["gtk-shell", "journey", "marlin-vm"]),
     # Both marlin images ship it as /usr/libexec/tuna-datetime-proof; the
@@ -301,9 +328,10 @@ NO_LANE = [
     # Products and workflows of their own, never run by a ci.yml lane
     # (WorkflowSync.test_no_lane_scripts_are_not_run_by_a_lane keeps this
     # true): corral installed-image tooling, variant qualification, hero
-    # media, the stress, coverage and VM-release workflows, and the
+    # media, the stress, coverage and VM-release workflows, the GitHub
+    # Pages site generator and its assets (pages.yml runs its tests), and the
     # contributor-facing try script and justfile. Each is covered by the
-    # always-on check job and by its own workflow's path filter.
+    # always-on check job or by its own workflow's path filter.
     "justfile",
     "scripts/try-tuna-desktop*",
     "scripts/tuna-corral-*",
@@ -314,6 +342,8 @@ NO_LANE = [
     "scripts/tuna-stress",
     "scripts/lib/vm_release*",
     "scripts/lib/vm_firstboot_diagnosis.py",
+    "scripts/tuna-site",
+    "site/*",
 ]
 
 
@@ -445,6 +475,9 @@ def select(event, run_number, size, changed, wf_lanes=None):
         if path == WORKFLOW and wf_lanes is not None:
             chosen.update(wf_lanes)
             reasons.append(f"{path} edits only the {', '.join(sorted(wf_lanes)) or 'check/gate'} job(s)")
+            continue
+        if path == SELF:
+            reasons.append(f"{path}: selector edit; check runs its tests, main runs every lane")
             continue
         if matches(path, FULL):
             return list(LANES), f"{path} is shared CI input: every lane"

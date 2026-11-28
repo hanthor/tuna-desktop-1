@@ -50,10 +50,18 @@ class Selection(unittest.TestCase):
 
     def test_shared_inputs_run_every_lane(self):
         for path in (".github/workflows/ci.yml", "Cargo.lock", "Cargo.toml",
-                     "third-party/smithay/src/lib.rs", "scripts/ci-select-lanes",
+                     "third-party/smithay/src/lib.rs", "scripts/ci-prepare-artifacts",
                      "scripts/tuna-nested", ".github/actions/ci-tool/action.yml",
                      "scripts/lib/tuna-proof-session", "scripts/lib/tuna-proof-preflight"):
             self.assertEqual(pr("docs/x.md", path), m.LANES, path)
+
+    def test_a_selector_edit_selects_no_lane_of_its_own(self):
+        # check runs these tests on every pull request; every lane runs on
+        # main. The selector's own edit must not cost a full PR run, and the
+        # other files of the change still select their lanes.
+        self.assertEqual(pr("scripts/ci-select-lanes", "scripts/lib/ci-select-lanes-tests.py"), [])
+        self.assertEqual(pr("scripts/ci-select-lanes", "scripts/tuna-app-content"), ["desktop-proofs"])
+        self.assertEqual(pr("scripts/ci-select-lanes", "Cargo.lock"), m.LANES)
 
     def test_docs_only_runs_no_lane(self):
         self.assertEqual(pr("README.md", "docs/perf/x.md", ".github/workflows/fuzz.yml",
@@ -99,9 +107,9 @@ class Selection(unittest.TestCase):
                 with self.subTest(path=path, run=run):
                     self.assertEqual(pr(path, run=run), ["drm-smoke"])
         self.assertEqual(pr("docs/walkthrough.tsv"), ["gtk-shell"])
-        self.assertEqual(pr("scripts/tuna-greeter-proof"), ["gtk-shell"])
-        self.assertEqual(pr("scripts/lib/tuna-gdm-mock.py"), ["gtk-shell"])
-        self.assertEqual(pr("scripts/lib/org.gnome.login-screen.gschema.xml"), ["gtk-shell"])
+        self.assertEqual(pr("scripts/tuna-greeter-proof"), ["journey", "gtk-shell"])
+        self.assertEqual(pr("scripts/lib/tuna-gdm-mock.py"), ["journey", "gtk-shell"])
+        self.assertEqual(pr("scripts/lib/org.gnome.login-screen.gschema.xml"), ["journey", "gtk-shell"])
         # The greeter's unit tests run in check; its proof in gtk-shell.
         self.assertIn("gtk-shell", pr("crates/greeter/src/main.rs"))
         self.assertEqual(pr("packaging/marlin/vm-lane/Containerfile"),
@@ -142,8 +150,17 @@ class Selection(unittest.TestCase):
         self.assertEqual(pr("scripts/lib/vm_wm_gates.py"), ["arch-package", "marlin-vm"])
         self.assertEqual(pr("packaging/marlin/vm-lane/tuna-vm-wm-gates"),
                          ["arch-package", "marlin-image", "marlin-vm"])
+        self.assertEqual(pr("scripts/lib/vm_shell_gates.py"), ["arch-package", "marlin-vm"])
         self.assertEqual(pr("scripts/lib/tuna-tray-item-stub.py"),
                          ["journey", "gtk-shell", "arch-package", "marlin-vm"])
+        # The goldens the nested gtk-shell proof checks are the installed V-A11Y-TREE's
+        # baseline, so editing one runs both (and the core proofs a code change runs).
+        for golden in ("panel", "overview", "quick-settings", "calendar"):
+            lanes = pr(f"tests/a11y/{golden}.txt", size=0)
+            self.assertEqual(lanes, ["desktop-proofs", "gtk-shell", "arch-package", "marlin-vm"],
+                             golden)
+        self.assertEqual(pr("packaging/marlin/vm-lane/tuna-vm-desktop-gates", size=0),
+                         ["arch-package", "marlin-image", "marlin-vm"])
         # The GTK proof sources the top bar and dash slice; only gtk-shell
         # runs its checker (#1198, #1199).
         self.assertEqual(pr("scripts/lib/tuna-panel-dash-proof.sh"), ["journey", "gtk-shell"])
@@ -174,6 +191,15 @@ class Selection(unittest.TestCase):
         self.assertNotIn("hotplug", pr("crates/compositor/src/lib.rs", run=0))
         self.assertIn("hotplug", m.ROTATION)
 
+    def test_touch_fixtures_run_drm_smoke_without_rotation(self):
+        # P-DS-04's emulated devices and settings are D-TOUCH/D-ORIENT's
+        # alone: an edit runs that lane, not gtk-shell plus a rotation.
+        for path in ("scripts/lib/tuna-uinput-touchscreen.py", "scripts/lib/tuna-touch-client.py",
+                     "scripts/lib/tuna-mock-sensor-proxy.py",
+                     "tests/settings/gnome51-peripherals-touchscreen.gschema.xml"):
+            for run in range(len(m.ROTATION)):
+                self.assertEqual(pr(path, run=run), ["drm-smoke"], (path, run))
+
     def test_protocol_gate_inputs_run_the_gtk_shell_proof(self):
         # The Mutter 51 protocol gates (--protocols-only) and G-WAYLAND-INFO
         # run in the gtk-shell job: their client and references select it.
@@ -183,6 +209,17 @@ class Selection(unittest.TestCase):
                          "tests/protocols/marlin-gnome51-globals.tsv"):
                 self.assertIn("gtk-shell", pr(path, run=run), (path, run))
         self.assertEqual(pr("scripts/tuna-wayland-info-compare"), ["gtk-shell"])
+
+    def test_input_panel_gate_inputs_run_the_gtk_shell_proof(self):
+        # G-OSK-INPUT-PANEL (--protocols-only) drives text-input v3 version
+        # 2 into the shell's keyboard: the compositor's tracking, the wire,
+        # the shell's keyboard and Smithay's text-input select gtk-shell.
+        for run in range(len(m.ROTATION)):
+            for path in ("crates/compositor/src/osk.rs",
+                         "crates/shell-control-schema/src/lib.rs",
+                         "crates/shell-gtk/src/osk_model.rs",
+                         "third-party/smithay/src/wayland/text_input/text_input_handle.rs"):
+                self.assertIn("gtk-shell", pr(path, run=run), (path, run))
 
     def test_vm_legs_follow_the_event_and_the_ledger(self):
         def legs(event, lanes):
@@ -252,9 +289,43 @@ class Selection(unittest.TestCase):
         # Control: other shipped runtime data still rotates journey.
         self.assertNotIn('journey', pr("share/applications/tuna-settings.desktop", run=1))
 
+    def test_shipped_login_screen_always_runs_journey_and_package_consumers(self):
+        # #1164: both packages and the images ship the greeter's user unit
+        # and its inactive gnome-login drop-in; journey checks the installed
+        # layout, the images copy the drop-in into place.
+        for path in ("share/systemd/user/tuna-greeter.service",
+                     "share/greeter/gnome-login.session.conf"):
+            for run in range(len(m.ROTATION)):
+                with self.subTest(path=path, run=run):
+                    self.assertEqual(pr(path, run=run), [
+                        'journey', 'desktop-proofs', 'gtk-shell',
+                        'portal-security', 'remote-security', 'niri-parity', 'arch-package',
+                        'marlin-image', 'marlin-vm'])
+        # Control: the session target beside it still rotates journey.
+        self.assertNotIn('journey', pr("share/systemd/user/tuna-session.target", run=1))
+
+    def test_package_suites_the_journey_job_runs_select_journey(self):
+        for path in ("scripts/lib/installed-deb-proof-tests.py",
+                     "scripts/lib/deb-clean-install-tests.py",
+                     "scripts/lib/release-deb-ownership-tests.py"):
+            for run in (0, 4, 19):
+                with self.subTest(path=path, run=run):
+                    self.assertEqual(pr(path, run=run), ['journey'])
+
+    def test_fresh_accounts_journey_runs_the_vm_lane(self):
+        # tuna-vm-lane --fresh-accounts imports it; its unit suite stays a
+        # check-job test.
+        for run in (0, 4, 19):
+            with self.subTest(run=run):
+                self.assertEqual(pr("scripts/lib/fresh_accounts.py", run=run),
+                                 ["arch-package", "marlin-vm"])
+        self.assertEqual(pr("scripts/tests/test_fresh_accounts.py"), [])
+
     def test_tooling_of_other_workflows_runs_no_lane(self):
         for path in ("justfile", "scripts/tuna-corral-journey", "scripts/lib/corral_raw.py",
-                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py"):
+                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py",
+                     "scripts/tuna-site", "scripts/lib/tuna-site-tests.py", "site/style.css",
+                     "site/site.js", ".github/workflows/pages.yml"):
             self.assertEqual(pr(path, "docs/x.md", run=3), [], path)
         # Control: a script that is not listed still rotates lanes.
         self.assertIn("gtk-shell", pr("scripts/tuna-journey-helper", run=3))
@@ -488,6 +559,46 @@ class WorkflowSync(unittest.TestCase):
         self.assertIn('python3 scripts/lib/transition-package-policy-tests.py', commands)
         installs = [command for command in commands if 'apt-get install' in command]
         self.assertTrue(any('build-essential' in command and 'desktop-file-utils' in command for command in installs))
+
+    def test_journey_run_lib_suites_select_journey(self):
+        # A scripts/lib/*-tests.py suite the journey job runs must select
+        # journey when edited, or it first runs after merge.
+        tracked = subprocess.run(["git", "ls-files", "scripts/lib/*-tests.py"], cwd=ROOT, check=True,
+                                 capture_output=True, text=True).stdout.split()
+        commands = [step.get('run', '') for step in self.jobs['journey']['steps']]
+        run = [path for path in tracked if f'python3 {path}' in commands]
+        self.assertIn('scripts/lib/deb-clean-install-tests.py', run)
+        for path in run:
+            with self.subTest(test=path):
+                self.assertEqual(pr(path, size=0), ['journey'])
+
+    def test_journey_proves_the_installed_greeter(self):
+        # The login screen from the installed .deb's own binaries, after
+        # the install step, gating even when an earlier proof failed.
+        steps = self.jobs['journey']['steps']
+        names = [step.get('name', '') for step in steps]
+        install = names.index('Install exact Debian-format candidate and isolated companion fixtures')
+        greeter = next(i for i, step in enumerate(steps)
+                       if 'scripts/tuna-greeter-proof' in step.get('run', ''))
+        self.assertGreater(greeter, install)
+        step = steps[greeter]
+        self.assertEqual(step['env']['TUNA_PROOF_BIN_DIR'], '/usr/bin')
+        self.assertEqual(step['if'], '${{ !cancelled() }}')
+        self.assertEqual(step['timeout-minutes'], 10)
+        self.assertIn('scripts/tuna-greeter-proof --artifacts journey-artifacts/greeter', step['run'])
+        self.assertIn('dpkg-query -S /usr/bin/tuna-compositor /usr/bin/tuna-greeter', step['run'])
+        ledger = ' '.join(step.get('run', '') for step in self.jobs['parity-ledger']['steps'])
+        self.assertIn('--assertions ledger-in/journey/greeter/assertions.txt', ledger)
+        downloads = [step.get('with', {}) for step in self.jobs['parity-ledger']['steps']]
+        self.assertIn({'name': 'journey-shots', 'path': 'ledger-in/journey'}, downloads)
+
+    def test_arch_package_smoke_runs_the_installed_greeter(self):
+        smoke = next(step['run'] for step in self.jobs['arch-package']['steps']
+                     if 'pacman -U' in step.get('run', ''))
+        self.assertIn('tuna-greeter; do "$bin" --version; done', smoke)
+        self.assertIn('test -f /usr/lib/systemd/user/tuna-greeter.service', smoke)
+        self.assertIn('test -f /usr/share/tuna-desktop/greeter/gnome-login.session.conf', smoke)
+        self.assertIn('test ! -e /etc/systemd/user/gnome-session@gnome-login.target.d', smoke)
 
     def test_gate_waits_for_every_job(self):
         gate = self.jobs["ci-gate"]

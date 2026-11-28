@@ -170,6 +170,13 @@ pub enum Handled {
         show: bool,
         touch_auto: bool,
     },
+    /// The touchscreen bottom-edge OSK drag (0.61): gnome-shell's
+    /// `KeyboardManager` bottom drag gesture progress, end or cancel.
+    OskGesture(tuna_shell_control::OskGesturePhase),
+    /// The focused text input asked to hide the input panel (0.62,
+    /// mutter's input-panel OFF); follows the `OnScreenKeyboard` update it
+    /// belongs to.
+    HideInputPanel,
     /// A pointer accessibility timeout started or stopped (pie timer).
     PointerTimeout {
         kind: tuna_shell_control::PointerTimeoutKind,
@@ -1325,6 +1332,7 @@ impl ControlClient {
             Message::PadOsdInput { pad, event } => Ok(Handled::PadOsdInput { pad, event }),
             Message::ClosePadOsd { pad } => Ok(Handled::ClosePadOsd { pad }),
             Message::SeatTouchMode { touch_mode } => Ok(Handled::SeatTouchMode(touch_mode)),
+            Message::OskGesture { phase } => Ok(Handled::OskGesture(phase)),
             Message::OverviewSwipe { state, settle_us } => {
                 Ok(Handled::OverviewSwipe { state, settle_us })
             }
@@ -1364,6 +1372,7 @@ impl ControlClient {
                 show,
                 touch_auto,
             }),
+            Message::HideInputPanel => Ok(Handled::HideInputPanel),
             Message::PointerTimeout {
                 kind,
                 duration_ms,
@@ -1672,6 +1681,7 @@ fn message_label(msg: &Message) -> &'static str {
         Message::KeyboardAidToggled { .. } => "KeyboardAidToggled",
         Message::DwellClickType { .. } => "DwellClickType",
         Message::OnScreenKeyboard { .. } => "OnScreenKeyboard",
+        Message::HideInputPanel => "HideInputPanel",
         Message::PointerTimeout { .. } => "PointerTimeout",
         Message::ShowOsd { .. } => "ShowOsd",
         Message::ShowPadOsd(..) => "ShowPadOsd",
@@ -1679,6 +1689,7 @@ fn message_label(msg: &Message) -> &'static str {
         Message::PadOsdInput { .. } => "PadOsdInput",
         Message::ClosePadOsd { .. } => "ClosePadOsd",
         Message::SeatTouchMode { .. } => "SeatTouchMode",
+        Message::OskGesture { .. } => "OskGesture",
         Message::OverviewSwipe { .. } => "OverviewSwipe",
         Message::ShowCloseDialog { .. } => "ShowCloseDialog",
         Message::HideCloseDialog { .. } => "HideCloseDialog",
@@ -2217,11 +2228,49 @@ mod tests {
                     settle_us: Some(180_000),
                 },
             ),
+            (
+                Message::OskGesture {
+                    phase: tuna_shell_control::OskGesturePhase::Progress { distance: 12.0 },
+                },
+                Handled::OskGesture(tuna_shell_control::OskGesturePhase::Progress {
+                    distance: 12.0,
+                }),
+            ),
         ];
         for (message, expected) in cases {
             server_write(&mut peer, &message);
             assert_eq!(client.poll().expect("poll"), expected);
         }
+        assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
+    }
+
+    #[test]
+    fn input_panel_off_follows_its_keyboard_update() {
+        let (mut client, mut peer) = handshook();
+        server_write(&mut peer, &snapshot_rev7());
+        client.poll().expect("snapshot");
+        let focus = Some(tuna_shell_control::TextFieldFocus {
+            purpose: 0,
+            hints: 0,
+        });
+        server_write(
+            &mut peer,
+            &Message::OnScreenKeyboard {
+                focus,
+                show: false,
+                touch_auto: false,
+            },
+        );
+        server_write(&mut peer, &Message::HideInputPanel);
+        assert_eq!(
+            client.poll().expect("update"),
+            Handled::OnScreenKeyboard {
+                focus,
+                show: false,
+                touch_auto: false,
+            }
+        );
+        assert_eq!(client.poll().expect("hide"), Handled::HideInputPanel);
         assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
     }
 

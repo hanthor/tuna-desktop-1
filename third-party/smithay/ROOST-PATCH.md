@@ -224,6 +224,21 @@ drm-smoke's D-LEASE leases the vkms connector through it with a real
 client. The isolated diff is retained in DRM-LEASE-PATCH.diff; the pinned
 version stays 0.7.0.
 
+Issue #345 additionally changes src/input/touch/grab.rs,
+src/input/touch/mod.rs and src/wayland/selection/data_device/device.rs
+so a touch drag-and-drop can start from any finger, as in Mutter
+(meta_wayland_seat_get_grab_info looks through every touch sequence).
+Upstream accepts only the serial of the touch grab itself, i.e. the first
+finger. TouchGrab gains sequence_start_data(serial), defaulting to None,
+and TouchHandle::sequence_start_data matches the grab's own serial or asks
+the grab; wl_data_device.start_drag uses it and starts the touch DnD from
+that sequence's slot, focus and location. Upstream's touch cancel also
+skipped every sequence whose events had been framed, so a cancel after
+wl_touch.frame (always the case with hardware) reached no client; it now
+cancels every focused sequence, still once per wl_touch for one cancel
+(meta_wayland_touch_cancel). The isolated diff is retained in
+TOUCH-SEQUENCE-API-PATCH.diff; the pinned version stays 0.7.0.
+
 Issue #495 adds `_NET_WM_ICON_GEOMETRY` to src/xwayland/xwm/mod.rs and
 surface.rs. X11Surface reads it at map and on PropertyNotify (reported as
 the new WmWindowProperty::IconGeometry) and exposes it as
@@ -490,6 +505,26 @@ release and parent teardown cannot unset the compositor owner. The returned-
 key consumer exercises this race with actual standard requests and verifies
 continued physical-key delivery to the compositor grab.
 
+Issue #364 additionally changes src/wayland/text_input/mod.rs and
+text_input_handle.rs: zwp_text_input_manager_v3 is created at version 2, as
+Mutter 51 advertises it (META_ZWP_TEXT_INPUT_V3_VERSION), and text inputs
+take that version from their manager. Upstream reached unreachable!() on the
+three version 2 requests. set_available_actions is now checked before the
+focus and input-method gates, as Mutter's text_input_set_available_actions
+does: a none action, an unknown one or one listed twice posts
+invalid_action with Mutter's message. show_input_panel, hide_input_panel
+and a valid action set are accepted and go no further, since
+input-method-v2 carries neither; Roost reads the panel requests before
+Smithay dispatches them and sends input-panel ON or OFF to the shell's
+keyboard at commit (meta-wayland-text-input.c text_input_commit_state).
+Smithay never sends the version 2 action, language or preedit_hint events:
+Mutter sends no language, sends action only from an input method's
+trigger_action (which no GNOME Shell 51 code calls), and preedit hints only
+from IBus preedit attributes, which input-method-v2 cannot carry.
+Real-client tests in crates/compositor/tests/protocol_gaps.rs bind versions
+2 and 1. The isolated diff is retained in TEXT-INPUT-V3-V2-PATCH.diff; the
+pinned version stays 0.7.0.
+
 Issue #1088 changes src/wayland/shell/xdg/handlers/surface/toplevel.rs:
 the xdg_toplevel's destructor now also drops the xdg_dialog_v1 handle its
 user data keeps, as it already drops the decoration's. The dialog object's
@@ -557,6 +592,24 @@ already visible to the Xwayland client only); Roost overrides its grab
 handler. The real Xwayland test in crates/compositor/src/xwayland_grab.rs
 sends the message from an X11 client. The isolated diff is retained in
 XWAYLAND-MAY-GRAB-PATCH.diff; the pinned version stays 0.7.0.
+
+Issues #364 and #588 additionally change
+src/wayland/selection/data_device/mod.rs and dnd_grab.rs for
+xdg_toplevel_drag_v1, which Roost implements outside Smithay
+(crates/compositor/src/toplevel_drag.rs). Mutter's drag_grab_release
+(meta-wayland-data-device.c) reports dnd_drop_performed to the source of a
+drag that moves a toplevel before it resolves the drop, then cancels the
+source as usual when no target accepted; upstream reports dnd_drop_performed
+only after an accepted drop. The additive
+ClientDndGrabHandler::drop_performed_without_target hook, asked once on a
+release that was not cancelled while the source lives, lets the handler opt a
+drag in: the source then hears dnd_drop_performed before the target's drop,
+exactly once, and cancelled afterwards if nothing accepted. The default
+returns false, keeping upstream behaviour for every other drag; Escape
+cancellation never reports a drop. Real socketpair tests in
+crates/compositor/tests/protocol_gaps.rs cover an unaccepted and an accepted
+toplevel drag drop. The isolated diff is retained in
+XDG-TOPLEVEL-DRAG-PATCH.diff; the pinned version stays 0.7.0.
 
 Issue #503 additionally changes the instanced draws of GlesFrame
 (draw_solid, render_texture, and the custom-program solid draw) in

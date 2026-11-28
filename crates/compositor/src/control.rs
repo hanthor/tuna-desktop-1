@@ -44,6 +44,7 @@ use tuna_shell_control::{
 };
 
 use crate::lockdown::{LockdownPolicy, RestrictedAction};
+use crate::osk::InputPanel;
 use crate::state::{StateChange, StateModel, TokenPolicy, TokenStore, WindowEntry};
 
 /// How soon the hub wants another [`ControlHub::poll`] while a handshake
@@ -638,7 +639,8 @@ impl<'a> Session<'a> {
     /// Peers older than 0.42 cannot decode `ConfirmDisplayChange`, nor
     /// older than 0.45 the tablet OSD messages, nor older than 0.48
     /// `WorkspaceProgress`, nor older than 0.49 `OverviewSwipe`, nor older
-    /// than 0.50 the close-dialog messages, and receive nothing.
+    /// than 0.50 the close-dialog messages, nor older than 0.61
+    /// `OskGesture`, and receive nothing.
     pub fn send_window_menu(&mut self, menu: &Message) -> Result<(), ControlError> {
         if matches!(menu, Message::ConfirmDisplayChange { .. }) && self.peer_minor < 42 {
             return Ok(());
@@ -665,6 +667,9 @@ impl<'a> Session<'a> {
                 | Message::ClosePadOsd { .. }
         );
         if tablet && self.peer_minor < 45 {
+            return Ok(());
+        }
+        if matches!(menu, Message::OskGesture { .. }) && self.peer_minor < 61 {
             return Ok(());
         }
         self.conn.write_frame(menu)
@@ -703,16 +708,22 @@ impl<'a> Session<'a> {
     }
 
     /// Send what GNOME's on-screen keyboard follows (#349). Peers older
-    /// than 0.43 cannot decode it and receive nothing.
+    /// than 0.43 cannot decode it and receive nothing; an input-panel OFF
+    /// request follows the update as `HideInputPanel`, only to peers of
+    /// 0.62 and newer.
     pub fn send_on_screen_keyboard(&mut self, osk: OskBroadcast) -> Result<(), ControlError> {
         if self.peer_minor < 43 {
             return Ok(());
         }
         self.conn.write_frame(&Message::OnScreenKeyboard {
             focus: osk.focus,
-            show: osk.show,
+            show: osk.panel == Some(InputPanel::On),
             touch_auto: osk.touch_auto,
-        })
+        })?;
+        if osk.panel == Some(InputPanel::Off) && self.peer_minor >= 62 {
+            self.conn.write_frame(&Message::HideInputPanel)?;
+        }
+        Ok(())
     }
 
     /// Send mutter's seat touch-mode (#502), which picks the unlock
@@ -1489,6 +1500,7 @@ impl<'a> Session<'a> {
             | Message::KeyboardAidToggled { .. }
             | Message::DwellClickType { .. }
             | Message::OnScreenKeyboard { .. }
+            | Message::HideInputPanel
             | Message::PointerTimeout { .. }
             | Message::ShortcutConsent { .. }
             | Message::ConfirmDisplayChange { .. }
@@ -1504,6 +1516,7 @@ impl<'a> Session<'a> {
             | Message::HideCloseDialog { .. }
             | Message::LockScreenShown { .. }
             | Message::RemoteAccess { .. }
+            | Message::OskGesture { .. }
             | Message::Error { .. } => {
                 let _ = self.conn.write_frame(&Message::Error {
                     kind: ErrorKind::UnknownCommand,
@@ -1558,6 +1571,7 @@ fn message_kind(msg: &Message) -> &'static str {
         Message::DwellClickType { .. } => "DwellClickType",
         Message::PointerTimeout { .. } => "PointerTimeout",
         Message::OnScreenKeyboard { .. } => "OnScreenKeyboard",
+        Message::HideInputPanel => "HideInputPanel",
         Message::ShowOsd { .. } => "ShowOsd",
         Message::ShowPadOsd(_) => "ShowPadOsd",
         Message::PadOsdLabels { .. } => "PadOsdLabels",
@@ -1569,6 +1583,7 @@ fn message_kind(msg: &Message) -> &'static str {
         Message::HideCloseDialog { .. } => "HideCloseDialog",
         Message::LockScreenShown { .. } => "LockScreenShown",
         Message::RemoteAccess { .. } => "RemoteAccess",
+        Message::OskGesture { .. } => "OskGesture",
     }
 }
 
@@ -1859,8 +1874,8 @@ pub struct PollOutcome {
 pub struct OskBroadcast {
     /// The field holding input-method focus (none while locked).
     pub focus: Option<tuna_shell_control::TextFieldFocus>,
-    /// An input-panel ON request not yet delivered.
-    pub show: bool,
+    /// An input-panel request not yet delivered.
+    pub panel: Option<InputPanel>,
     /// Touch-mode auto-show.
     pub touch_auto: bool,
 }
@@ -2366,17 +2381,19 @@ impl ControlHub {
     }
 
     /// Refresh what the on-screen keyboard follows (#349); the next
-    /// [`poll`](Self::poll) broadcasts a change. `show` queues one
-    /// input-panel ON request, dropped if focus is gone by then.
+    /// [`poll`](Self::poll) broadcasts a change. `panel` queues one
+    /// input-panel request, replacing an undelivered one as mutter's
+    /// later `set_input_panel_state` does; it is dropped if focus is gone
+    /// by then.
     pub fn set_on_screen_keyboard(
         &mut self,
         focus: Option<tuna_shell_control::TextFieldFocus>,
-        show: bool,
+        panel: Option<InputPanel>,
         touch_auto: bool,
     ) {
         self.osk.focus = focus;
         self.osk.touch_auto = touch_auto;
-        self.osk.show = (self.osk.show || show) && focus.is_some();
+        self.osk.panel = panel.or(self.osk.panel).filter(|_| focus.is_some());
     }
 
     /// Refresh mutter's seat touch-mode (#502); the next
@@ -2576,6 +2593,12 @@ impl ControlHub {
             _ => {}
         }
         self.menu_queue.push(message);
+    }
+
+    /// Tell the shell how GNOME's bottom-edge OSK drag goes (wire 0.61;
+    /// older peers receive nothing).
+    pub fn queue_osk_gesture(&mut self, phase: tuna_shell_control::OskGesturePhase) {
+        self.queue_message(Message::OskGesture { phase });
     }
 
     /// Report a grabbed accelerator's press to the shell on the next poll.
@@ -2909,7 +2932,7 @@ impl ControlHub {
             }
             if all_sent {
                 // The input-panel request is an edge: sent once.
-                self.osk.show = false;
+                self.osk.panel = None;
                 self.osk_sent = Some(self.osk);
             }
         }
@@ -3050,7 +3073,7 @@ impl ControlHub {
                     let _ = session.send_overview_previews(&self.previews.0, self.previews.1);
                 }
                 let osk = OskBroadcast {
-                    show: false,
+                    panel: None,
                     ..self.osk
                 };
                 if osk != OskBroadcast::default() {

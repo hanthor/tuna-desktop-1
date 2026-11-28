@@ -26,9 +26,22 @@
 //!   zwp_xwayland_keyboard_grab_v1), prints `grabbed WINDOW` and then one
 //!   `press KEYCODE` / `release KEYCODE` line per key it receives until
 //!   killed; the proof presses keys and reads the compositor's verdict.
+//! - `text-input-v2 --state FILE`: with GNOME's on-screen keyboard enabled,
+//!   a zwp_text_input_manager_v3 version 2 field enabled alone opens no
+//!   keyboard; show_input_panel+commit opens the shell's keyboard,
+//!   hide_input_panel+commit closes it while the field keeps focus, and
+//!   show_input_panel opens it again; set_available_actions with 'none'
+//!   raises invalid_action.
+//! - `toplevel-drag --state FILE`: maps a window and prints `ready`; on
+//!   the next real button press in it, starts a client drag-and-drop with
+//!   a new toplevel attached through xdg_toplevel_drag_v1 at offset
+//!   (30, 15) and prints `dragging`. The proof moves the pointer and reads
+//!   the attached window's place; on release (no drop target) the source
+//!   must hear `dnd_drop_performed` and then `cancelled`, as Mutter 51
+//!   sends them. Prints `dropped` and keeps the window 5 s for the proof.
 //!
 //! `--state` names the compositor state file (`TUNA_COMPOSITOR_STATE`),
-//! read for window parents and mapping.
+//! read for window parents and mapping and the keyboard layer.
 use std::{
     collections::HashMap,
     io::Write,
@@ -43,9 +56,15 @@ use wayland_client::{
         wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
+        wl_data_device::{self, WlDataDevice},
+        wl_data_device_manager::{DndAction, WlDataDeviceManager},
+        wl_data_offer::WlDataOffer,
+        wl_data_source::{self, WlDataSource},
         wl_fixes::WlFixes,
+        wl_pointer::{self, WlPointer},
         wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
@@ -55,6 +74,10 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ZwpTextInputV3},
 };
 use wayland_protocols::xdg::foreign::{
     zv1::client::{
@@ -74,6 +97,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
+};
+use wayland_protocols::xdg::toplevel_drag::v1::client::{
+    xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, xdg_toplevel_drag_v1::XdgToplevelDragV1,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -116,7 +142,14 @@ struct Probe {
     /// Import tags the compositor destroyed.
     destroyed_imports: Vec<u32>,
     blur_capabilities: Option<u32>,
+    /// The text input got `enter`, and `leave` after it.
+    text_input_entered: bool,
+    text_input_left: bool,
     synced: bool,
+    /// The serial of the last pointer button press.
+    press_serial: Option<u32>,
+    /// The drag source's events, by name, in arrival order.
+    source_events: Vec<&'static str>,
 }
 
 impl Probe {
@@ -264,25 +297,28 @@ fn buffer(probe: &Probe, qh: &QueueHandle<Probe>, fill: Fill, (w, h): (i32, i32)
     buffer
 }
 
-/// The compositor's window record for `app_id`, once it is mapped.
-fn state_window(state: &Path, app_id: &str) -> Option<serde_json::Value> {
+/// The compositor's state, once the file is readable.
+fn session_state(state: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(state).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    json["windows"]
+    serde_json::from_str(&text).ok()
+}
+
+/// `app_id`'s window record in `session`, once it is mapped.
+fn window_of(session: &serde_json::Value, app_id: &str) -> Option<serde_json::Value> {
+    session["windows"]
         .as_array()?
         .iter()
         .find(|w| w["app_id"] == app_id)
         .cloned()
 }
 
-/// Wait until the state file says `check` of `app_id`'s window record,
-/// dispatching `clients` meanwhile.
-fn await_state(
+/// Wait until `check` accepts the state file, dispatching `clients`
+/// meanwhile; on timeout fail with `check`'s last complaint.
+fn await_session(
     clients: &mut [&mut Client],
     state: &Path,
-    app_id: &str,
     what: &str,
-    check: impl Fn(&serde_json::Value) -> bool,
+    check: impl Fn(&serde_json::Value) -> Result<(), String>,
 ) -> serde_json::Value {
     let end = Instant::now() + DEADLINE;
     loop {
@@ -304,19 +340,36 @@ fn await_state(
                 .dispatch_pending(&mut client.probe)
                 .unwrap_or_else(|e| fail(format!("protocol error: {e}")));
         }
-        if let Some(window) = state_window(state, app_id) {
-            if check(&window) {
-                return window;
-            }
-        }
+        let complaint = match session_state(state) {
+            Some(session) => match check(&session) {
+                Ok(()) => return session,
+                Err(complaint) => complaint,
+            },
+            None => "the state file is unreadable".to_owned(),
+        };
         if Instant::now() >= end {
-            fail(format!(
-                "timed out waiting for {what}; {app_id} is {:?}",
-                state_window(state, app_id)
-            ));
+            fail(format!("timed out waiting for {what}; {complaint}"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Wait until the state file says `check` of `app_id`'s window record,
+/// dispatching `clients` meanwhile.
+fn await_state(
+    clients: &mut [&mut Client],
+    state: &Path,
+    app_id: &str,
+    what: &str,
+    check: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let session = await_session(clients, state, what, |session| {
+        match window_of(session, app_id) {
+            Some(window) if check(&window) => Ok(()),
+            window => Err(format!("{app_id} is {window:?}")),
+        }
+    });
+    window_of(&session, app_id).unwrap()
 }
 
 /// The edge states of a configure: tiled 5-8 and constrained 10-13.
@@ -689,6 +742,295 @@ fn xwayland_grab(state: &Path, instance: &str, class: &str) {
     }
 }
 
+/// The shell's on-screen keyboard layer (`tuna-osk`): its rectangle while
+/// mapped.
+fn osk_rect(session: &serde_json::Value) -> Option<serde_json::Value> {
+    session["layers"]
+        .as_array()?
+        .iter()
+        .find(|layer| layer["namespace"] == "tuna-osk")
+        .map(|layer| layer["rect"].clone())
+}
+
+/// The field's window still holds keyboard and input-method focus.
+fn field_focused(session: &serde_json::Value, window: &serde_json::Value) -> Result<(), String> {
+    if session["focused"] != *window {
+        return Err(format!(
+            "focus is {}, not the field's window {window}",
+            session["focused"]
+        ));
+    }
+    if session["text_input"].is_null() {
+        return Err("the field has no input-method focus".into());
+    }
+    Ok(())
+}
+
+/// Dispatch `client` for `period`.
+fn pause(client: &mut Client, period: Duration) {
+    let end = Instant::now() + period;
+    client.until("a pause", move |_| Instant::now() >= end);
+}
+
+/// Wait until the shell's keyboard is `shown` (slid in: one rectangle for
+/// half a second) or gone, the field keeping its focus throughout; the
+/// seconds it took from `since`, at most two as in G-OSK-SHOW.
+fn await_keyboard(
+    client: &mut Client,
+    state: &Path,
+    field: &serde_json::Value,
+    shown: bool,
+    since: Instant,
+) -> f64 {
+    let what = if shown {
+        "the keyboard to show"
+    } else {
+        "the keyboard to hide"
+    };
+    await_session(&mut [&mut *client], state, what, |session| {
+        field_focused(session, field)?;
+        match osk_rect(session) {
+            Some(rect) if shown && rect[3].as_i64() >= Some(100) => Ok(()),
+            None if !shown => Ok(()),
+            rect => Err(format!("the keyboard layer is {rect:?}")),
+        }
+    });
+    let took = since.elapsed().as_secs_f64();
+    if took > 2.0 {
+        fail(format!("{what} took {took:.3}s"));
+    }
+    if shown {
+        let mut last = session_state(state).and_then(|s| osk_rect(&s));
+        for _ in 0..20 {
+            pause(client, Duration::from_millis(500));
+            let session = session_state(state).unwrap_or_default();
+            field_focused(&session, field).unwrap_or_else(|why| fail(why));
+            let rect = osk_rect(&session);
+            if rect.is_some() && rect == last {
+                return took;
+            }
+            last = rect;
+        }
+        fail(format!("the keyboard never settled (last {last:?})"));
+    }
+    took
+}
+
+fn text_input_v2(state: &Path) {
+    // Mutter 51: META_ZWP_TEXT_INPUT_V3_VERSION 2; text_input_commit_state
+    // sets the input panel ON or OFF from the show_input_panel or
+    // hide_input_panel before commit, and GNOME's keyboard opens or closes
+    // (keyboard.js `_onKeyboardStateChanged`) while the field keeps focus.
+    let mut client = Client::connect();
+    let seat: WlSeat = client.bind("wl_seat", 1);
+    let manager: ZwpTextInputManagerV3 = client.bind("zwp_text_input_manager_v3", 2);
+    let wm: XdgWmBase = client.bind("xdg_wm_base", 1);
+    let app_id = "tuna-probe-text-input";
+    let index = client.window(&wm, app_id, Fill::Solid(0xffff_ffff), (480, 240));
+    let field = await_state(
+        &mut [&mut client],
+        state,
+        app_id,
+        "the field to map",
+        |_| true,
+    )["id"]
+        .clone();
+    await_session(&mut [&mut client], state, "the field to take focus", |s| {
+        if s["focused"] == field {
+            Ok(())
+        } else {
+            Err(format!("focus is {}", s["focused"]))
+        }
+    });
+    let text_input: ZwpTextInputV3 = manager.get_text_input(&seat, &client.qh(), ());
+    client.until("text-input enter", |p| p.text_input_entered);
+
+    // Focusing the field (GTK's enable) gives it input-method focus and
+    // asks for no panel.
+    text_input.enable();
+    text_input.set_content_type(
+        zwp_text_input_v3::ContentHint::None,
+        zwp_text_input_v3::ContentPurpose::Normal,
+    );
+    text_input.commit();
+    await_session(&mut [&mut client], state, "input-method focus", |s| {
+        field_focused(s, &field)
+    });
+    pause(&mut client, Duration::from_millis(1500));
+    if let Some(rect) = session_state(state).and_then(|s| osk_rect(&s)) {
+        fail(format!(
+            "focusing the field alone opened the keyboard at {rect}"
+        ));
+    }
+
+    // show_input_panel: input-panel ON at commit, the keyboard opens.
+    text_input.show_input_panel();
+    text_input.commit();
+    let opened = await_keyboard(&mut client, state, &field, true, Instant::now());
+    // hide_input_panel: input-panel OFF at commit, the keyboard closes at
+    // once and the field keeps its focus.
+    text_input.hide_input_panel();
+    text_input.commit();
+    let closed = await_keyboard(&mut client, state, &field, false, Instant::now());
+    if client.probe.text_input_left {
+        fail("hiding the input panel took the field's text-input focus");
+    }
+    // A valid action set is taken; show_input_panel opens it again.
+    text_input.set_available_actions(
+        u32::from(zwp_text_input_v3::Action::Submit)
+            .to_ne_bytes()
+            .to_vec(),
+    );
+    text_input.show_input_panel();
+    text_input.commit();
+    let reopened = await_keyboard(&mut client, state, &field, true, Instant::now());
+    println!(
+        "ok zwp_text_input_manager_v3 2: show_input_panel opened the keyboard in {opened:.3}s, hide_input_panel closed it in {closed:.3}s with the field focused, show_input_panel opened it again in {reopened:.3}s"
+    );
+
+    // Mutter's text_input_set_available_actions: 'none' is invalid.
+    let mut actions = Client::connect();
+    let seat: WlSeat = actions.bind("wl_seat", 1);
+    let manager: ZwpTextInputManagerV3 = actions.bind("zwp_text_input_manager_v3", 2);
+    let bad: ZwpTextInputV3 = manager.get_text_input(&seat, &actions.qh(), ());
+    bad.set_available_actions(
+        u32::from(zwp_text_input_v3::Action::None)
+            .to_ne_bytes()
+            .to_vec(),
+    );
+    let _ = actions.queue.roundtrip(&mut actions.probe);
+    match actions.conn.protocol_error() {
+        Some(error)
+            if error.object_interface == "zwp_text_input_v3"
+                && error.code == u32::from(zwp_text_input_v3::Error::InvalidAction) =>
+        {
+            println!("ok set_available_actions([none]) raised zwp_text_input_v3.invalid_action");
+        }
+        raised => fail(format!(
+            "set_available_actions([none]) raised {raised:?}, not zwp_text_input_v3.invalid_action"
+        )),
+    }
+
+    text_input.destroy();
+    client.probe.windows[index].top.destroy();
+    client.roundtrip();
+}
+
+fn toplevel_drag(state: &Path) {
+    // Mutter 51 (meta-wayland-toplevel-drag.c): a toplevel attached to a
+    // client drag follows the pointer at its offset, shown under it when
+    // attached before it maps; release without a target sends
+    // dnd_drop_performed, then cancelled.
+    let mut client = Client::connect();
+    let manager: XdgToplevelDragManagerV1 = client.bind("xdg_toplevel_drag_manager_v1", 1);
+    let seat: WlSeat = client.bind("wl_seat", 5);
+    let devices: WlDataDeviceManager = client.bind("wl_data_device_manager", 3);
+    let wm: XdgWmBase = client.bind("xdg_wm_base", 1);
+    let qh = client.qh();
+    let _pointer = seat.get_pointer(&qh, ());
+    let device = devices.get_data_device(&seat, &qh, ());
+    let tabs = client.window(
+        &wm,
+        "tuna-probe-drag-tabs",
+        Fill::Solid(0xff35_84e4),
+        (480, 320),
+    );
+    await_state(
+        &mut [&mut client],
+        state,
+        "tuna-probe-drag-tabs",
+        "the tab strip to map",
+        |_| true,
+    );
+    println!("ready");
+    client.until("a button press in the tab strip", |p| {
+        p.press_serial.is_some()
+    });
+    let serial = client.probe.press_serial.unwrap();
+    let source = devices.create_data_source(&qh, ());
+    source.offer("application/x-tuna-probe-tab".into());
+    source.set_actions(DndAction::Move);
+    let drag = manager.get_xdg_toplevel_drag(&source, &qh, ());
+    // The detached tab: attached before it maps, as browsers do.
+    let surface = client
+        .probe
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_surface(&qh, ());
+    let index = client.probe.windows.len();
+    let xdg = wm.get_xdg_surface(&surface, &qh, index);
+    let top = xdg.get_toplevel(&qh, index);
+    top.set_app_id("tuna-probe-drag-tab".into());
+    top.set_title("tuna-probe-drag-tab".into());
+    client.probe.windows.push(Window {
+        surface: surface.clone(),
+        top: top.clone(),
+        fill: Fill::Solid(0xffe0_1b24),
+        default_size: (240, 160),
+        pending_size: (0, 0),
+        pending_states: Vec::new(),
+        configures: Vec::new(),
+    });
+    drag.attach(&top, 30, 15);
+    let origin = client.probe.windows[tabs].surface.clone();
+    device.start_drag(Some(&source), &origin, None, serial);
+    surface.commit();
+    await_state(
+        &mut [&mut client],
+        state,
+        "tuna-probe-drag-tab",
+        "the attached tab to map",
+        |_| true,
+    );
+    println!("dragging");
+    let _ = std::io::stdout().flush();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !client.probe.source_events.contains(&"cancelled")
+        && !client.probe.source_events.contains(&"dnd_finished")
+    {
+        if Instant::now() >= end {
+            fail(format!(
+                "the drag never ended; source heard {:?}",
+                client.probe.source_events
+            ));
+        }
+        let _ = client.queue.flush();
+        if let Some(guard) = client.queue.prepare_read() {
+            let mut fd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of the call.
+            if unsafe { libc::poll(&mut fd, 1, 100) } > 0 {
+                let _ = guard.read();
+            }
+        }
+        client
+            .queue
+            .dispatch_pending(&mut client.probe)
+            .unwrap_or_else(|e| fail(format!("protocol error: {e}")));
+    }
+    if client.probe.source_events != ["dnd_drop_performed", "cancelled"] {
+        fail(format!(
+            "a release without a target sent {:?}, want dnd_drop_performed then cancelled",
+            client.probe.source_events
+        ));
+    }
+    println!("ok release without a target: dnd_drop_performed, then cancelled");
+    println!("dropped");
+    let _ = std::io::stdout().flush();
+    let hold = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < hold {
+        let _ = client.queue.flush();
+        let _ = client.queue.dispatch_pending(&mut client.probe);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drag.destroy();
+    client.roundtrip();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let state = args
@@ -712,8 +1054,10 @@ fn main() {
             (Some(instance), Some(class)) => xwayland_grab(&need_state(), instance, class),
             _ => fail("xwayland-grab needs INSTANCE CLASS"),
         },
+        Some("text-input-v2") => text_input_v2(&need_state()),
+        Some("toplevel-drag") => toplevel_drag(&need_state()),
         other => fail(format!(
-            "unknown check {other:?}: xdg-wm-base-7, xdg-foreign-v1, wl-fixes, background-blur, syncobj-unoffered, xwayland-grab"
+            "unknown check {other:?}: xdg-wm-base-7, xdg-foreign-v1, wl-fixes, background-blur, syncobj-unoffered, xwayland-grab, text-input-v2, toplevel-drag"
         )),
     }
 }
@@ -911,3 +1255,80 @@ wayland_client::delegate_noop!(Probe: ZxdgImporterV1);
 wayland_client::delegate_noop!(Probe: ZxdgExporterV2);
 wayland_client::delegate_noop!(Probe: ZxdgImporterV2);
 wayland_client::delegate_noop!(Probe: ignore ExtBackgroundEffectSurfaceV1);
+wayland_client::delegate_noop!(Probe: ignore WlSeat);
+wayland_client::delegate_noop!(Probe: ZwpTextInputManagerV3);
+
+impl Dispatch<ZwpTextInputV3, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => probe.text_input_entered = true,
+            zwp_text_input_v3::Event::Leave { .. } => probe.text_input_left = true,
+            _ => {}
+        }
+    }
+}
+wayland_client::delegate_noop!(Probe: XdgToplevelDragManagerV1);
+wayland_client::delegate_noop!(Probe: ignore XdgToplevelDragV1);
+wayland_client::delegate_noop!(Probe: ignore WlDataDeviceManager);
+wayland_client::delegate_noop!(Probe: ignore WlDataOffer);
+
+impl Dispatch<WlPointer, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            probe.press_serial = Some(serial);
+        }
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for Probe {
+    fn event(
+        _: &mut Self,
+        _: &WlDataDevice,
+        _: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(Probe, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<WlDataSource, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        probe.source_events.push(match event {
+            wl_data_source::Event::Cancelled => "cancelled",
+            wl_data_source::Event::DndDropPerformed => "dnd_drop_performed",
+            wl_data_source::Event::DndFinished => "dnd_finished",
+            _ => return,
+        });
+    }
+}
