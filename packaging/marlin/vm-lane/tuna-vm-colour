@@ -49,6 +49,35 @@ def holds_kms_node(pid):
             continue  # Closed while listing.
     return False
 
+def host_sockets(pid, runtime):
+    """Wayland sockets in `runtime` that process `pid` itself listens on.
+
+    The session socket is named by the compositor (tuna-nested-<pid>), not
+    wayland-N. A `<name>.lock` sibling marks a Wayland socket, but PipeWire
+    locks its pipewire-0 and pipewire-0-manager sockets the same way, so
+    only the sockets the compositor holds listening count."""
+    held = set()
+    for fd in Path('/proc', str(pid), 'fd').iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue  # Closed while listing.
+        if target.startswith('socket:['):
+            held.add(target[len('socket:['):-1])
+    sockets = []
+    with open('/proc/net/unix') as table:
+        next(table)  # Num RefCount Protocol Flags Type St Inode Path
+        for line in table:
+            fields = line.split()
+            # Flags bit 16 (__SO_ACCEPTCON): a listening socket.
+            if len(fields) != 8 or not int(fields[3], 16) & 0x10000 or fields[6] not in held:
+                continue
+            path = Path(fields[7])
+            if (path.parent == runtime and stat.S_ISSOCK(path.lstat().st_mode)
+                    and path.with_name(path.name + '.lock').is_file()):
+                sockets.append(path)
+    return sockets
+
 def save(directory, state):
     temporary = directory / 'state.pending'
     temporary.write_text(json.dumps(state))
@@ -131,10 +160,7 @@ def initialize(value, directory):
         raise RuntimeError('original installed compositor differs from admission')
     runtime = Path('/run/user', str(owner['uid']))
     environment = dict(part.split(b'=', 1) for part in Path('/proc', str(owner['pid']), 'environ').read_bytes().split(b'\0') if b'=' in part)
-    # The session socket is named by the compositor (tuna-nested-<pid>), not
-    # wayland-N; every Wayland listening socket has its `<name>.lock` sibling.
-    sockets = [p for p in runtime.iterdir() if stat.S_ISSOCK(p.lstat().st_mode)
-               and p.with_name(p.name + '.lock').is_file()]
+    sockets = host_sockets(owner['pid'], runtime)
     nodes = list(Path('/dev/dri').glob('renderD*'))
     if len(sockets) != 1 or len(nodes) != 1 or not Path('/dev/dma_heap/system').is_char_device():
         raise RuntimeError('one real host Wayland socket/render node and actual system DMA heap required')
