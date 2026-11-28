@@ -338,7 +338,9 @@ the no-post-start-motion wire tests establish the precise protocol ordering.
 
 `scripts/tuna-gtk-shell-proof --x11-frames-only --artifacts DIR` runs the X11
 frame gates of the full GTK proof alone (`G-X11-FRAME`,
-`G-X11-FRAME-ACTIONS`, `G-X11-FRAME-CSD`, `G-X11-FRAME-RECOVERY`; P-WM-10):
+`G-X11-FRAME-ACTIONS`, `G-X11-FRAME-CSD`, `G-X11-FRAME-RECOVERY`; P-WM-10)
+and `G-SCROLL-X11` (P-WM-07: the framed window as a scroll-mode column,
+tiled on every edge, its frame without shadow over the focus ring):
 real X11 clients on the session's own Xwayland, the frames client
 `tuna-x11-frames` beside the compositor, and the real pointer on the title
 bar. After them it runs `G-X11-MENU` and `G-X11-TOOLTIP` (P-SY-04: a GTK3

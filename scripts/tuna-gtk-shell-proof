@@ -26,7 +26,8 @@
 #   G-SCREENSHOT-CTRL-C) only.
 #   --x11-frames-only runs panel readiness, the P-WM-10 X11 frame gates
 #   (G-X11-FRAME, G-X11-FRAME-ACTIONS, G-X11-FRAME-CSD,
-#   G-X11-FRAME-RECOVERY), the P-SY-04 gates for override-redirect X11
+#   G-X11-FRAME-RECOVERY), G-SCROLL-X11 (P-WM-07: a framed X11 strip
+#   column), the P-SY-04 gates for override-redirect X11
 #   windows (G-X11-MENU, G-X11-TOOLTIP), G-RESIZE-BORDER (P-WM-04: the
 #   invisible border a native window is resized from, as an X11 frame is)
 #   and G-SHELL-STABLE only.
@@ -238,6 +239,9 @@
 #   G-X11-FRAME-RECOVERY killing tuna-x11-frames leaves X11 windows mapped
 #                  bare and taking input; the restarted client frames them
 #                  again
+#   G-SCROLL-X11 a framed X11 window in the scroll-mode strip is tiled on
+#                  every edge (_GTK_EDGE_CONSTRAINTS on its frame): the
+#                  frame drops its shadow and niri's focus ring shows
 #   G-X11-ICONIC a minimized X11 window is WM_STATE IconicState with
 #                  _NET_WM_STATE_HIDDEN, and NormalState without once restored
 #   G-SUBSURFACE-STACKING a subsurface placed above its window shows over
@@ -11177,7 +11181,9 @@ fx="$(jq -r '.focused_rect[0]' "$CSTATE")"
 fy="$(jq -r '.focused_rect[1]' "$CSTATE")"
 # shellcheck disable=SC2046
 set -- $(px "$ARTIFACTS/24j-scroll-strip.png" $((fx - 2)) $((fy + 200)))
-# Columns are tiled on every edge, so no client shadow dims the ring.
+# Columns are tiled on every edge (xdg tiled states for native windows,
+# _GTK_EDGE_CONSTRAINTS for X11 ones, G-SCROLL-X11), so no client shadow
+# dims the ring, whichever window holds the focus.
 if [ "${1:-0}" -lt 122 ] || [ "${2:-0}" -lt 195 ] || [ "${3:-0}" -lt 250 ]; then
     fail G-SCROLL "no focus ring left of the focused column (pixel ${1:-?} ${2:-?} ${3:-?})"
 fi
