@@ -884,7 +884,7 @@ pass G-GREETER-READY "the tuna-greeter layer mapped and READY=1 reached NOTIFY_S
 if [ "$ORCA_ONLY" = 1 ]; then
     CURRENT_GATE=G-GREETER-ORCA
     cstate '.screen_reader_state == "disabled"' 5 || fail G-GREETER-ORCA "a screen reader ran before it was asked for"
-    twait 0 "greeter users names=ada,grace,katherine" 20 >/dev/null ||
+    twait 0 "greeter users names=ada,grace,katherine,dorothy,mary,annie,hedy,joan,radia,frances,evelyn" 20 >/dev/null ||
         fail G-GREETER-ORCA "the greeter did not list its users"
     a11y_menu F-orca-0
     s="$(smark)"
