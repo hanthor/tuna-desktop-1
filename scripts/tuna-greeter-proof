@@ -2213,7 +2213,7 @@ start_login_screen "tuna-greeter-i18n-$$" LOCPATH="$FIXTURE/locales" LANG=de_DE.
 cstate '.layers | any(.namespace == "tuna-greeter")' 120 || fail G-GREETER-I18N "the German login screen's layer never mapped"
 await_greeter "" 20 || fail G-GREETER-I18N "no tuna-greeter child of the German login screen's compositor"
 gwait "$g" "$(call RegisterDisplay)" 20 || fail G-GREETER-I18N "the German greeter did not register with GDM"
-twait "$m" "greeter users names=ada,grace,katherine" 20 >/dev/null ||
+twait "$m" "greeter users names=$USERS_LISTED" 20 >/dev/null ||
     fail G-GREETER-I18N "the German greeter did not list its users"
 tr '\0' '\n' <"/proc/$GREETER_PID/environ" | grep -qx 'LANG=de_DE.UTF-8' ||
     fail G-GREETER-I18N "the greeter does not run in de_DE.UTF-8"
