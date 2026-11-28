@@ -708,7 +708,8 @@ fn run_job(mut job: Job, factory: &Factory, shutdown: &AtomicBool, state: &Atomi
 /// and uncancelled, authenticates. Once this thread stops reading the
 /// service (result, cancel, deadline, channel loss) nothing GDM sends can
 /// grant: an abandoned attempt retires as soon as GDM's `Cancel` returned
-/// (bounded), so it has no quarantined `Pending` phase like a helper's.
+/// and its `Reset` came (bounded), so it has no quarantined `Pending`
+/// phase like a helper's.
 fn run_gdm_job(
     mut job: Job,
     mut conversation: crate::gdm_reauth::Conversation,

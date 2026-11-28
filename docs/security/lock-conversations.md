@@ -33,8 +33,14 @@ conversation's own service, timely and uncancelled, retires it authenticated;
 `VerificationFailed` or `ServiceUnavailable` keep GDM's class (failed,
 expired, too many tries, unavailable), and a dismissed dialog sends GDM's
 `Cancel`. The password and fingerprint conversations share one channel, as
-GNOME's do. Both run on the same stable owners, Slots and epochs as below, so
-every ownership rule here holds for either backend, and the legacy
+GNOME's do. GDM answers a `Cancel` by resetting the channel's session, which
+stops every conversation without `ConversationStopped` (a frozen session's
+temporary channel closes instead): its `Reset` ends every attempt already
+sent on the channel, and after a `Cancel` nothing more goes out on the
+channel until that `Reset` arrived (or the channel closed), so the next
+attempt is never stopped by an earlier cancel's reset; calls on a channel go
+out one at a time. Both run on the same stable owners, Slots and epochs as
+below, so every ownership rule here holds for either backend, and the legacy
 single-password `Unlock` answers GDM's one question itself.
 
 Which backend runs is decided per attempt: GDM's channel when it opens; a
@@ -44,9 +50,9 @@ otherwise (no GDM: nested sessions, other display managers) the private
 helper on `tuna-lock` and `tuna-lock-fingerprint`, unchanged. With
 `TUNA_LOCK_TRACE` each attempt logs `lock verification backend` with its
 service and backend. Tests: `crates/compositor/tests/gdm_reauth.rs` against a
-GDM 51 fixture (relay and completion, selection, cancellation, the shared
-channel, and a real `pam_faillock` stack); VM gate `V-LOCK-FAILLOCK` against
-GDM itself.
+GDM 51 fixture (relay and completion, selection, cancellation and its reset,
+the shared channel, and a real `pam_faillock` stack); VM gate
+`V-LOCK-FAILLOCK` against GDM itself.
 
 ## Wire (shell protocol 0.44)
 

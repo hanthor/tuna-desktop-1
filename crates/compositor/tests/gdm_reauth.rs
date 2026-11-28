@@ -10,6 +10,7 @@
 //! unless TUNA_REQUIRE_PAM_WRAPPER is set (CI's check job sets it).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -98,15 +99,40 @@ impl FakeGdm {
                     };
                     let session = server("session");
                     let peers: Rc<RefCell<Vec<gio::DBusConnection>>> = Rc::default();
+                    // The services whose conversations run, until GDM's reset.
+                    let running: Arc<Mutex<HashSet<String>>> = Arc::default();
                     let (session_log, session_peers) = (thread_log.clone(), peers.clone());
                     session.connect_new_connection(move |_, connection| {
                         session_peers.borrow_mut().push(connection.clone());
-                        let (log, check) = (session_log.clone(), check.clone());
+                        let (log, check, running) =
+                            (session_log.clone(), check.clone(), running.clone());
                         connection
                             .register_object(tuna_gdm::SESSION_PATH, &verifier)
                             .method_call(move |connection, _, _, _, method, params, invocation| {
-                                verify(&connection, &log, &check, method, &params);
+                                verify(&connection, &log, &check, &running, method, &params);
                                 invocation.return_value(None);
+                                if method == "Cancel" {
+                                    // GDM resets the session after the
+                                    // cancel's reply, stopping every
+                                    // conversation without
+                                    // `ConversationStopped`; late here, so
+                                    // a call sent before the reset would
+                                    // reach GDM first.
+                                    let running = running.clone();
+                                    glib::MainContext::ref_thread_default().spawn_local(
+                                        async move {
+                                            glib::timeout_future(RESET_DELAY).await;
+                                            running.lock().unwrap().clear();
+                                            let _ = connection.emit_signal(
+                                                None,
+                                                tuna_gdm::SESSION_PATH,
+                                                tuna_gdm::USER_VERIFIER,
+                                                "Reset",
+                                                None,
+                                            );
+                                        },
+                                    );
+                                }
                             })
                             .build()
                             .unwrap();
@@ -173,12 +199,18 @@ impl FakeGdm {
     }
 }
 
+/// How long after a `Cancel`'s reply the fixture's `Reset` comes.
+const RESET_DELAY: Duration = Duration::from_millis(500);
+
 /// GDM's `UserVerifier` for one call: password asks for a secret,
-/// fingerprint only informs; an answer is decided by `check`.
+/// fingerprint only informs; an answer is decided by `check`. An answer
+/// for a conversation that does not run (never begun, or reset) is lost,
+/// as GDM drops it.
 fn verify(
     connection: &gio::DBusConnection,
     log: &Mutex<Vec<String>>,
     check: &Check,
+    running: &Mutex<HashSet<String>>,
     method: &str,
     params: &glib::Variant,
 ) {
@@ -200,6 +232,7 @@ fn verify(
                 .unwrap()
                 .push(format!("{method}({service}, {user})"));
             *USER.lock().unwrap() = user;
+            running.lock().unwrap().insert(service.clone());
             if service == "gdm-fingerprint" {
                 emit(
                     "Info",
@@ -220,6 +253,9 @@ fn verify(
         "AnswerQuery" => {
             let (service, answer) = params.get::<(String, String)>().unwrap();
             log.lock().unwrap().push(format!("{method}({service})"));
+            if !running.lock().unwrap().remove(&service) {
+                return;
+            }
             let user = USER.lock().unwrap().clone();
             if check(&service, &user, &answer) {
                 emit("VerificationComplete", (service.as_str(),).to_variant());
@@ -229,10 +265,7 @@ fn verify(
                 emit("ConversationStopped", (service.as_str(),).to_variant());
             }
         }
-        "Cancel" => {
-            log.lock().unwrap().push(method.to_owned());
-            emit("Reset", ().to_variant());
-        }
+        "Cancel" => log.lock().unwrap().push(method.to_owned()),
         _ => {}
     }
 }
@@ -551,6 +584,78 @@ fn password_and_fingerprint_share_one_reauthentication_channel() {
     scan.cancel();
     assert_eq!(
         outcome(&mut scan),
+        Verification::Retired {
+            authenticated: false
+        }
+    );
+    assert_eq!(helpers.load(Ordering::SeqCst), 0);
+    password.shutdown();
+    fingerprint.shutdown();
+}
+
+/// The attempt that follows a cancelled one goes out only after GDM's
+/// reset of the cancel, so the reset does not stop it.
+#[test]
+fn a_password_after_a_cancelled_fingerprint_waits_for_gdms_reset() {
+    let gdm = FakeGdm::start(false, right_password());
+    let helpers = Arc::new(AtomicUsize::new(0));
+    let source = Source::with_manager(&gdm.manager, true);
+    let password = backend(Reauth::password(source.clone()), &helpers);
+    let fingerprint = backend(Reauth::fingerprint(source), &helpers);
+    let mut scan = conversation(&fingerprint, 7);
+    let cue = challenge(&scan);
+    assert_eq!(cue.messages[0].style, Style::Info);
+    scan.cancel();
+    drop(cue);
+    assert!(gdm.logged("Cancel"), "GDM's verification was not cancelled");
+    let mut typed = conversation(&password, 8);
+    answer_password(&typed, 8, "right");
+    assert_eq!(
+        outcome(&mut typed),
+        Verification::Retired {
+            authenticated: true
+        }
+    );
+    assert_eq!(
+        outcome(&mut scan),
+        Verification::Retired {
+            authenticated: false
+        }
+    );
+    assert_eq!(gdm.channels.load(Ordering::SeqCst), 1);
+    assert_eq!(helpers.load(Ordering::SeqCst), 0);
+    password.shutdown();
+    fingerprint.shutdown();
+}
+
+/// GDM's reset of a cancel ends every attempt already sent on the
+/// channel: the password conversation begun before the fingerprint's
+/// cancel does not unlock, even with the right answer.
+#[test]
+fn a_cancel_ends_every_attempt_already_sent_on_the_channel() {
+    let gdm = FakeGdm::start(false, right_password());
+    let helpers = Arc::new(AtomicUsize::new(0));
+    let source = Source::with_manager(&gdm.manager, true);
+    let password = backend(Reauth::password(source.clone()), &helpers);
+    let fingerprint = backend(Reauth::fingerprint(source), &helpers);
+    let mut typed = conversation(&password, 8);
+    assert!(gdm.logged(&format!(
+        "BeginVerificationForUser(gdm-password, {})",
+        user()
+    )));
+    let mut scan = conversation(&fingerprint, 7);
+    let cue = challenge(&scan);
+    scan.cancel();
+    drop(cue);
+    assert_eq!(
+        outcome(&mut scan),
+        Verification::Retired {
+            authenticated: false
+        }
+    );
+    answer_password(&typed, 8, "right");
+    assert_eq!(
+        outcome(&mut typed),
         Verification::Retired {
             authenticated: false
         }

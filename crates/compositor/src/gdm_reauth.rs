@@ -24,13 +24,17 @@
 //! where GDM does not even run. The channel's own traffic runs on one
 //! private GLib thread; a backend's creator thread waits for its events,
 //! bounded by the conversation's deadlines and its cancellation.
+//!
+//! Calls on a channel go out one at a time, and after a `Cancel` GDM took
+//! nothing goes out until GDM's `Reset` (or the channel's close), as the
+//! greeter orders its own ([`Gate`]).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, LazyLock, Mutex, Weak};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use gio::glib;
@@ -329,6 +333,91 @@ fn deliver(routes: &Routes, event: Event) {
     }
 }
 
+/// The order of calls on one channel. GDM answers a reauthentication
+/// channel's `Cancel` with a reset of its session (`gdm-session-worker.c`
+/// `on_reauthentication_cancelled`; a frozen session's temporary channel
+/// closes instead, `gdm-manager.c`), and the reset stops every
+/// conversation without `ConversationStopped`: its `Reset` ends every
+/// attempt already sent on the channel. So calls go out one at a time,
+/// and after a `Cancel` GDM took nothing goes out until that `Reset`
+/// arrived and reached every conversation (or the channel closed): a
+/// begin sent earlier could be stopped by the reset, and a conversation
+/// registered earlier would take the reset for its own end.
+struct Gate {
+    calls: Mutex<()>,
+    /// `Reset`s delivered to the channel's conversations.
+    resets: Mutex<u64>,
+    changed: Condvar,
+    closed: AtomicBool,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(()),
+            resets: Mutex::new(0),
+            changed: Condvar::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// GDM's `Reset`, once every conversation has it.
+    fn reset(&self) {
+        *self.resets.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.changed.notify_all();
+    }
+
+    /// The channel closed: no `Reset` comes, and nothing more goes out.
+    fn close(&self) {
+        let _resets = self.resets.lock().unwrap_or_else(PoisonError::into_inner);
+        self.closed.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    /// Make `call` once the calls before it finished; an error, without
+    /// making it, once the channel closed.
+    fn send<T>(&self, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _turn = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_closed() {
+            return Err("the reauthentication channel closed".into());
+        }
+        call()
+    }
+
+    /// Make `cancel` as [`Self::send`] makes a call; when GDM took it,
+    /// hold every later call until its `Reset` (counted from before the
+    /// call: the signal may come before the reply) or the channel's
+    /// close. A reset that does not come within `timeout` closes the
+    /// channel to further calls.
+    fn cancel(&self, cancel: impl FnOnce() -> Result<(), String>, timeout: Duration) {
+        let _turn = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_closed() {
+            return;
+        }
+        let before = *self.resets.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel().is_err() {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut resets = self.resets.lock().unwrap_or_else(PoisonError::into_inner);
+        while *resets == before && !self.is_closed() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                self.closed.store(true, Ordering::Release);
+                return;
+            };
+            resets = self
+                .changed
+                .wait_timeout(resets, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
 /// One open reauthentication channel, shared by the session's
 /// conversations; closed when the last one lets it go.
 struct Channel {
@@ -336,11 +425,16 @@ struct Channel {
     connection: gio::DBusConnection,
     subscription: Mutex<Option<tuna_gdm::Subscription>>,
     routes: Routes,
-    closed: Arc<AtomicBool>,
+    gate: Arc<Gate>,
 }
 
 impl Channel {
+    /// Make `call` in its turn ([`Gate::send`]).
     fn call(&self, call: Call) -> Result<(), String> {
+        self.gate.send(|| self.dispatch(call))
+    }
+
+    fn dispatch(&self, call: Call) -> Result<(), String> {
         let connection = self.connection.clone();
         let (interface, method, args) = call.wire();
         self.dispatcher
@@ -429,14 +523,11 @@ impl Source {
     /// open one for `user` in time.
     fn channel(&self, dispatcher: &'static Dispatcher, user: &str) -> Option<Arc<Channel>> {
         let mut shared = self.shared.lock().ok()?;
-        if let Some(channel) = shared
-            .upgrade()
-            .filter(|channel| !channel.closed.load(Ordering::Acquire))
-        {
+        if let Some(channel) = shared.upgrade().filter(|channel| !channel.gate.is_closed()) {
             return Some(channel);
         }
         let routes: Routes = Arc::default();
-        let closed = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::new());
         let address = match self.manager.clone() {
             None => system_channel_address(user)?,
             Some(manager) => {
@@ -454,17 +545,21 @@ impl Source {
         if address.is_empty() {
             return None;
         }
-        let (signal_routes, closed_routes, closed_flag) =
-            (routes.clone(), routes.clone(), closed.clone());
+        let (signal_routes, closed_routes, signal_gate, closed_gate) =
+            (routes.clone(), routes.clone(), gate.clone(), gate.clone());
         let (connection, subscription) = dispatcher
             .run(CALL_TIMEOUT, move || async move {
                 let connection = tuna_gdm::connect(&address).await.ok()?;
                 // Subscribed on this thread, so signals dispatch here.
                 let subscription = tuna_gdm::subscribe(&connection, move |signal| {
-                    deliver(&signal_routes, Event::Signal(signal))
+                    let reset = signal == Signal::Reset;
+                    deliver(&signal_routes, Event::Signal(signal));
+                    if reset {
+                        signal_gate.reset();
+                    }
                 });
                 connection.connect_closed(move |_, _, _| {
-                    closed_flag.store(true, Ordering::Release);
+                    closed_gate.close();
                     deliver(&closed_routes, Event::Closed);
                 });
                 Some((connection, subscription))
@@ -475,7 +570,7 @@ impl Source {
             connection,
             subscription: Mutex::new(Some(subscription)),
             routes,
-            closed,
+            gate,
         });
         *shared = Arc::downgrade(&channel);
         Some(channel)
@@ -583,17 +678,25 @@ impl Reauth {
         let Some(dispatcher) = Dispatcher::get() else {
             return Start::Refuse;
         };
-        let Some(channel) = self.source.channel(dispatcher, user) else {
-            return match select(self.source.started_by_gdm(), false) {
-                Selection::Helper => Start::Helper,
-                _ => Start::Refuse,
+        // A channel that closed under the begin (GDM closes a frozen
+        // session's temporary channel on `Cancel`) gives way to a new one.
+        for _ in 0..2 {
+            let Some(channel) = self.source.channel(dispatcher, user) else {
+                return match select(self.source.started_by_gdm(), false) {
+                    Selection::Helper => Start::Helper,
+                    _ => Start::Refuse,
+                };
             };
-        };
-        match Conversation::begin(channel, self.service, user) {
-            Some(conversation) => Start::Gdm(conversation),
-            // GDM is reachable: never fall back to the private helper.
-            None => Start::Refuse,
+            let gate = channel.gate.clone();
+            if let Some(conversation) = Conversation::begin(channel, self.service, user) {
+                return Start::Gdm(conversation);
+            }
+            if !gate.is_closed() {
+                break;
+            }
         }
+        // GDM is reachable: never fall back to the private helper.
+        Start::Refuse
     }
 }
 
@@ -613,34 +716,43 @@ impl Conversation {
         wake.set_nonblocking(true).ok()?;
         wake_write.set_nonblocking(true).ok()?;
         let (send, events) = mpsc::sync_channel(QUEUE);
-        {
-            let mut routes = channel.routes.lock().ok()?;
-            if routes.contains_key(service) {
-                return None;
-            }
-            routes.insert(
-                service.to_owned(),
-                Route {
-                    events: send,
-                    wake: Arc::new(wake_write),
-                },
-            );
-        }
-        let conversation = Self {
+        // The route joins in the begin's turn: a `Reset` that ended the
+        // attempts before it is never this conversation's.
+        channel
+            .gate
+            .send(|| {
+                {
+                    let mut routes = channel.routes.lock().map_err(|e| e.to_string())?;
+                    if routes.contains_key(service) {
+                        return Err(format!("{service} already runs"));
+                    }
+                    routes.insert(
+                        service.to_owned(),
+                        Route {
+                            events: send,
+                            wake: Arc::new(wake_write),
+                        },
+                    );
+                }
+                channel
+                    .dispatch(Call::BeginVerificationForUser {
+                        service: service.to_owned(),
+                        user: user.to_owned(),
+                    })
+                    .inspect_err(|_| {
+                        if let Ok(mut routes) = channel.routes.lock() {
+                            routes.remove(service);
+                        }
+                    })
+            })
+            .ok()?;
+        Some(Self {
             channel,
             service,
             events,
             wake,
             mapper: Mapper::new(service),
-        };
-        conversation
-            .channel
-            .call(Call::BeginVerificationForUser {
-                service: service.to_owned(),
-                user: user.to_owned(),
-            })
-            .ok()?;
-        Some(conversation)
+        })
     }
 
     /// The next event of this service, or `None` once `cancel` fired,
@@ -668,9 +780,12 @@ impl Conversation {
     }
 
     /// GDM's `Cancel`: the session's verification stops (GNOME's unlock
-    /// dialog cancels the whole verifier the same way).
+    /// dialog cancels the whole verifier the same way); returns once its
+    /// `Reset` came or the channel closed, bounded ([`Gate::cancel`]).
     pub(crate) fn cancel(&self) {
-        let _ = self.channel.call(Call::Cancel);
+        self.channel
+            .gate
+            .cancel(|| self.channel.dispatch(Call::Cancel), CALL_TIMEOUT);
     }
 }
 
@@ -960,5 +1075,101 @@ mod tests {
             None
         );
         drop(send);
+    }
+
+    fn after(gate: &Arc<Gate>, call: &'static str, log: &Arc<Mutex<Vec<&'static str>>>) {
+        let _ = gate.send(|| {
+            log.lock().unwrap().push(call);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn calls_after_a_cancel_wait_for_gdms_reset() {
+        let gate = Arc::new(Gate::new());
+        let log: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let (sent, cancelled) = mpsc::channel();
+        let canceller = {
+            let (gate, log) = (gate.clone(), log.clone());
+            std::thread::spawn(move || {
+                gate.cancel(
+                    || {
+                        log.lock().unwrap().push("Cancel");
+                        sent.send(()).unwrap();
+                        Ok(())
+                    },
+                    Duration::from_secs(30),
+                )
+            })
+        };
+        cancelled.recv().unwrap();
+        let begin = {
+            let (gate, log) = (gate.clone(), log.clone());
+            std::thread::spawn(move || after(&gate, "Begin", &log))
+        };
+        // GDM answered the cancel; its reset is still to come.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*log.lock().unwrap(), ["Cancel"]);
+        gate.reset();
+        canceller.join().unwrap();
+        begin.join().unwrap();
+        assert_eq!(*log.lock().unwrap(), ["Cancel", "Begin"]);
+        assert!(!gate.is_closed());
+    }
+
+    #[test]
+    fn only_a_cancel_gdm_took_awaits_its_own_reset() {
+        let gate = Arc::new(Gate::new());
+        let log: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let started = Instant::now();
+        // GDM refused it: no reset is queued.
+        gate.cancel(|| Err("refused".into()), Duration::from_secs(30));
+        // Its reset already came, before the reply.
+        gate.cancel(
+            || {
+                gate.reset();
+                Ok(())
+            },
+            Duration::from_secs(30),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        after(&gate, "Begin", &log);
+        assert_eq!(*log.lock().unwrap(), ["Begin"]);
+        // A reset before the cancel is not its reset; one that never
+        // comes closes the channel to further calls.
+        gate.reset();
+        let started = Instant::now();
+        gate.cancel(|| Ok(()), Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(gate.is_closed());
+        after(&gate, "AnswerQuery", &log);
+        assert_eq!(*log.lock().unwrap(), ["Begin"]);
+    }
+
+    #[test]
+    fn a_closed_channel_ends_the_wait_and_takes_no_more_calls() {
+        let gate = Arc::new(Gate::new());
+        let log: Arc<Mutex<Vec<&str>>> = Arc::default();
+        let (sent, cancelled) = mpsc::channel();
+        let started = Instant::now();
+        let canceller = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.cancel(
+                    || {
+                        sent.send(()).unwrap();
+                        Ok(())
+                    },
+                    Duration::from_secs(30),
+                )
+            })
+        };
+        cancelled.recv().unwrap();
+        // GDM closes a temporary channel instead of resetting it.
+        gate.close();
+        canceller.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        after(&gate, "Begin", &log);
+        assert!(log.lock().unwrap().is_empty());
     }
 }
