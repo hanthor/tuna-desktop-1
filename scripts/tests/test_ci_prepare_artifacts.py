@@ -205,8 +205,12 @@ class GtkShellUploadContract(unittest.TestCase):
     def test_both_uploads_are_required_and_bounded_inside_the_job_deadline(self):
         _, evidence = self.upload("gtk-shell")
         _, binaries = self.upload("gtk-shell-binaries")
+        # The evidence always uploads; the executables (~300 MB) upload when
+        # the job failed and on every push, schedule and dispatch run, not on
+        # a passing pull request.
+        self.assertEqual(evidence["if"], "always()")
+        self.assertEqual(binaries["if"], "${{ failure() || github.event_name != 'pull_request' }}")
         for step in (evidence, binaries):
-            self.assertEqual(step["if"], "always()")
             self.assertEqual(step["with"]["if-no-files-found"], "error")
             self.assertNotIn("continue-on-error", step)
         self.assertEqual((evidence["timeout-minutes"], binaries["timeout-minutes"]), (5, 10))
@@ -229,7 +233,7 @@ class GtkShellBinaryCollection(unittest.TestCase):
     shell options, with /usr/local/lib pointed at a temporary tree.
     """
 
-    BINARIES = ("tuna-compositor", "tuna-shell-gtk", "tuna-wallpaper-svg")
+    BINARIES = ("tuna-compositor", "tuna-shell-gtk", "tuna-wallpaper-svg", "tuna-x11-frames")
     LIBRARIES = ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0")
     EXAMPLE = "examples/tuna-bell-client"
 
@@ -301,8 +305,8 @@ class GtkShellBinaryCollection(unittest.TestCase):
         result = self.collect("failure")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.collected(), [])
-        # Three binaries, the layer-shell library's literal fallback path, and the bell example.
-        self.assertEqual(result.stdout.count("::warning::"), 5)
+        # Four binaries, the layer-shell library's literal fallback path, and the bell example.
+        self.assertEqual(result.stdout.count("::warning::"), 6)
 
     def test_a_missing_binary_fails_the_step_when_nothing_failed_before(self):
         self.build("tuna-compositor", "tuna-shell-gtk")

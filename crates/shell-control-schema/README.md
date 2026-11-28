@@ -85,6 +85,10 @@ before decoding.
   `CommandKind::StopRemoteAccess { kind, id }`, which revokes that grant
   permanently. Bounded by `MAX_REMOTE_ACCESS_HANDLES`,
   `MAX_REMOTE_ACCESS_TARGETS` and `MAX_TITLE_LEN`.
+- Screen wake (0.55): `CommandKind::WakeUpScreen` lifts the idle fade off
+  the locked, blanked screen when a notification reaches the lock screen's
+  list (screenShield.js `_wakeUpScreen`); it is `Denied` while unlocked,
+  never unlocks and does not count as user activity.
 - Messages: `Message`, `StateOp`, `CommandKind`, `CommandStatus`,
   `ErrorKind`.
 - State types: `WindowInfo`, `WorkspaceInfo`, `OutputInfo`, `PreviewInfo`,
@@ -94,18 +98,26 @@ before decoding.
   `touchpad`, `mouse`, `trackball` and `pointing_stick` groups
   (`TouchpadSettings`, `MouseSettings`, `TrackballSettings`,
   `PointingStickSettings`) carry GNOME 51's per-device-class peripherals
-  keys. Every acceleration key uses `PointerAccelProfile`: the compositor
-  supports default, flat, and adaptive; custom curves are unsupported and
-  fall back to the device default.
+  keys. Every acceleration key uses `PointerAccelProfile`: default, flat,
+  adaptive, and custom.
+- Custom acceleration and typing timeout (0.56): `InputSettings::custom_accel`
+  (`CustomAccelConfigs`, one `CustomAccelCurve { step, speeds }` per pointer
+  class, GNOME's `custom-accel-config`) and
+  `InputSettings::disable_while_typing_timeout_ms` are appended after
+  `overlay_key`. A class whose profile is `Custom` gets its curve
+  after `CustomAccelCurve::or_mutter_fallback`; a curve libinput rejects
+  leaves the device default. Positional: both peers ship together.
 - Tokens and secrets: `ActivationToken`, `TokenMeta`, `Secret`.
 - Switcher and keybindings: `SwitcherAction`, `SwitcherKey`,
   `SwitcherThumbnail`, `WindowAction`, `Accelerator`, and the `MOD_*` and
   `MODE_*` constants.
 
 Its dependencies are `postcard`, `serde` and `tuna-output`. Schema tests
-are inline in `src/lib.rs` and in `tests/protocol_schema_tests.rs`; the
+are inline in `src/lib.rs` and in
+`crates/shell-control-schema/tests/protocol_schema_tests.rs`; the
 envelope's tests, including the check that `src/framing.rs` stays
-message-agnostic, are in `tests/framing_tests.rs`.
+message-agnostic, are in
+`crates/shell-control-schema/tests/framing_tests.rs`.
 
 ## Dependents
 

@@ -448,7 +448,7 @@ pub fn current_exe_dir() -> Option<std::path::PathBuf> {
 }
 
 /// `GL_RENDERER` of the compositor's own context.
-fn gl_renderer_name(renderer: &mut GlesRenderer) -> Option<String> {
+pub(crate) fn gl_renderer_name(renderer: &mut GlesRenderer) -> Option<String> {
     use smithay::backend::renderer::gles::ffi;
     renderer
         .with_context(|gl| {
@@ -969,6 +969,9 @@ pub struct Runtime {
     /// source in `launch`).
     #[cfg(feature = "drm")]
     strip_release_held: Option<ManagerInput>,
+    /// Explicit-sync acquire points holding commits (#364).
+    #[cfg(feature = "drm")]
+    acquire_waits: crate::explicit_sync::AcquireWaits,
     /// XWayland server client awaiting its `Ready` event, after
     /// which the X11 window manager starts against it (xwayland
     /// feature only).
@@ -1131,6 +1134,10 @@ pub struct Runtime {
     x11_display: Option<u32>,
     #[cfg(feature = "xwayland")]
     x11_icon_reader: crate::x11_icons::Reader,
+    /// The X11 frames client (P-WM-10): GTK title bars for X11 windows,
+    /// started once the X11 window manager is ready.
+    #[cfg(feature = "xwayland")]
+    x11_frames: crate::x11_frames::X11Frames,
     /// Real-time anchor of the last input event. Input stamps live on
     /// the backend event clock while idle is measured here, so each
     /// tick evaluates the lock in the input base as
@@ -1404,11 +1411,16 @@ impl Runtime {
                             rt.on_tablet_input(event);
                         }
                         rt.pad_osd_tick();
-                        // The window manager has the final say (a locked
-                        // pointer stays put): the drawn cursor follows it.
-                        let pos = rt.manager.pointer_pos();
-                        if let Backend::Drm(drm) = &mut rt.backend {
-                            drm.set_pointer(pos);
+                        // The manager has the final say (a locked pointer
+                        // stays put), but only after queued motion reaches it.
+                        // Until then DRM owns the accumulated position; using
+                        // the stale manager position would lose relative moves
+                        // delivered before the next frame.
+                        if !rt.motion_queue.pending() {
+                            let pos = rt.manager.pointer_pos();
+                            if let Backend::Drm(drm) = &mut rt.backend {
+                                drm.set_pointer(pos);
+                            }
                         }
                     })
                     .map_err(|e| RuntimeError::Loop(e.to_string()))?;
@@ -1554,6 +1566,8 @@ impl Runtime {
 
         // linux-dmabuf lists exactly what this renderer imports (#89),
         // with feedback naming the renderer's device as Mutter's does.
+        // Explicit sync follows when that renderer's device has timeline
+        // syncobjs, on whichever backend, as Mutter decides it (#364).
         let mut backend = backend;
         let mut state = state;
         {
@@ -1573,6 +1587,11 @@ impl Runtime {
                 ),
             };
             state.enable_dmabuf(formats, main_device);
+            #[cfg(feature = "drm")]
+            state.enable_explicit_sync(match &mut backend {
+                Backend::Winit(winit) => crate::explicit_sync::probe(winit.renderer()),
+                Backend::Drm(drm) => crate::explicit_sync::probe(&drm.renderer),
+            });
         }
         // On software GL the shell draws with cairo. Telling it here saves
         // it a GL context of its own made only to read GL_RENDERER, which
@@ -1822,6 +1841,8 @@ impl Runtime {
             frame_owed: false,
             #[cfg(feature = "drm")]
             strip_release_held: None,
+            #[cfg(feature = "drm")]
+            acquire_waits: Default::default(),
             #[cfg(feature = "xwayland")]
             pending_x11_client: None,
             #[cfg(feature = "xwayland")]
@@ -1837,6 +1858,8 @@ impl Runtime {
             x11_display: None,
             #[cfg(feature = "xwayland")]
             x11_icon_reader: crate::x11_icons::Reader::new(),
+            #[cfg(feature = "xwayland")]
+            x11_frames: crate::x11_frames::X11Frames::new(),
             overview_search: false,
             overview_app_grid: false,
             overview_drag: None,
@@ -2727,13 +2750,16 @@ impl Runtime {
             return;
         }
         if !self.overlay.visible {
+            // An open menu (an xdg popup holding the grab) takes Escape
+            // first, as GNOME's menus do: it closes the menu and the
+            // overview stays.
             if let ManagerInput::Key {
                 keycode: ESCAPE_KEYCODE,
                 pressed: true,
                 ..
             } = input
             {
-                if self.control.overview_open() {
+                if self.control.overview_open() && !self.state.popup_grab_active() {
                     self.control.set_overview(false);
                     return;
                 }
@@ -3149,6 +3175,8 @@ impl Runtime {
                 "mouse": self.input_settings.mouse,
                 "trackball": self.input_settings.trackball,
                 "pointing_stick": self.input_settings.pointing_stick,
+                "custom_accel": self.input_settings.custom_accel,
+                "disable_while_typing_timeout_ms": self.input_settings.disable_while_typing_timeout_ms,
             },
             "locked": self.is_locked(),
             // Administrative lockdown backstop (#357): the live
@@ -3185,26 +3213,46 @@ impl Runtime {
                 .map(|w| w.id)
                 .filter(|id| self.manager.is_above(*id))
                 .collect::<Vec<_>>(),
-            "windows": self.manager.overview_windows().iter().map(|w| serde_json::json!({
-                "id": w.id,
-                "app_id": app_of(w.id),
-                "introspect_eligible": self.manager.is_introspect_eligible(w.id),
-                "x11_window_id": self.manager.x11_window_id(w.id),
-                // `_NET_WM_ICON_GEOMETRY`, the X11 client's minimize target.
-                "client_icon_geometry": self.manager.client_icon_geometry(w.id)
-                    .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
-                "parent_window_id": self.manager.transient_parent(w.id),
-                "application_window_id": self.manager.application_window(w.id),
-                "icon": model.window(w.id).and_then(|w| w.icon.clone()),
-                "workspace": w.workspace,
-                "rect": [w.geometry.loc.x, w.geometry.loc.y, w.geometry.size.w, w.geometry.size.h],
-                // The committed buffer, client shadows included (GNOME's buffer rect).
-                "buffer_rect": self.manager.surface_of(w.id).and_then(|s| {
-                    let size = crate::windows::buffer_size(&s)?;
-                    let origin = crate::popup::surface_origin(&s, w.geometry.loc);
-                    Some([origin.x, origin.y, size.w, size.h])
-                }),
-            })).collect::<Vec<_>>(),
+            "windows": self.manager.overview_windows().iter().map(|w| {
+                // An X11 window's frame (P-WM-10); all three null for a
+                // native window.
+                let x11_frame = self.manager.x11_frame_state(w.id);
+                let surface = self.manager.surface_input_state(w.id);
+                serde_json::json!({
+                    // The window's surface, shadow included (null while
+                    // it has no buffer: an X11 window whose frame just
+                    // came or went), and the bounding box of its input
+                    // region (null: none set, the whole surface takes
+                    // input).
+                    "surface_rect": surface.map(|(rect, _)| rect),
+                    "input_rect": surface.and_then(|(_, input)| input),
+                    "id": w.id,
+                    "app_id": app_of(w.id),
+                    "introspect_eligible": self.manager.is_introspect_eligible(w.id),
+                    "x11_window_id": self.manager.x11_window_id(w.id),
+                    // `_NET_WM_ICON_GEOMETRY`, the X11 client's minimize target.
+                    "client_icon_geometry": self.manager.client_icon_geometry(w.id)
+                        .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
+                    // Whether a frames-client frame holds the window.
+                    "x11_framed": x11_frame.map(|(framed, _, _)| framed),
+                    // Its visible borders: left, right, top, bottom.
+                    "x11_frame_extents": x11_frame.map(|(_, extents, _)| extents),
+                    // The X11 window carrying the surface: `rect` grown
+                    // by the invisible borders (shadow, resize handles).
+                    "x11_buffer_rect": x11_frame.map(|(_, _, buffer)| buffer),
+                    "parent_window_id": self.manager.transient_parent(w.id),
+                    "application_window_id": self.manager.application_window(w.id),
+                    "icon": model.window(w.id).and_then(|w| w.icon.clone()),
+                    "workspace": w.workspace,
+                    "rect": [w.geometry.loc.x, w.geometry.loc.y, w.geometry.size.w, w.geometry.size.h],
+                    // The committed buffer, client shadows included (GNOME's buffer rect).
+                    "buffer_rect": self.manager.surface_of(w.id).and_then(|s| {
+                        let size = crate::windows::buffer_size(&s)?;
+                        let origin = crate::popup::surface_origin(&s, w.geometry.loc);
+                        Some([origin.x, origin.y, size.w, size.h])
+                    }),
+                })
+            }).collect::<Vec<_>>(),
             "previews": previews,
             "thumbnails": thumbnails,
             "workspace_placeholder": scene.as_ref().and_then(|s| s.placeholder).map(|(at, r)| serde_json::json!({
@@ -3278,6 +3326,28 @@ impl Runtime {
         });
         // Bottom-to-top stacking and GNOME's live focus policy (P-WM-09).
         doc["stacking"] = serde_json::json!(self.manager.stacking_order());
+        // Override-redirect X11 windows (menus, tooltips), bottom to top:
+        // drawn, never in `windows` or `stacking` (P-SY-04). `rect` is
+        // where the X server has the window, `owner` the window it shows
+        // with, `shown` whether it is on screen now.
+        #[cfg(feature = "xwayland")]
+        let x11_unmanaged = self
+            .manager
+            .x11_unmanaged_state()
+            .into_iter()
+            .map(|(xid, rect, owner, shown, kind)| {
+                serde_json::json!({
+                    "x11_window_id": xid,
+                    "rect": [rect.loc.x, rect.loc.y, rect.size.w, rect.size.h],
+                    "owner": owner,
+                    "shown": shown,
+                    "type": kind,
+                })
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "xwayland"))]
+        let x11_unmanaged = Vec::<serde_json::Value>::new();
+        doc["x11_unmanaged"] = x11_unmanaged.into();
         let focus_policy = self.manager.focus_policy();
         doc["focus_policy"] = serde_json::json!({
             "focus_mode": focus_policy.mode.as_str(),
@@ -3458,6 +3528,9 @@ impl Runtime {
         doc["pointer_fullscreen_blocked"] = serde_json::json!(
             (!self.is_locked()).then(|| self.manager.fullscreen_at(self.manager.pointer_pos()))
         );
+        // GTK's default text direction as the shell reports it: the side
+        // GNOME's hot corner and pressure barrier take (#336).
+        doc["right_to_left"] = serde_json::Value::Bool(self.input_settings.right_to_left);
         // Live libinput device configuration (#343): beside the macro,
         // which is already at its recursion limit.
         // Keep this unlocked drag observation outside the large scene macro.
@@ -3483,14 +3556,15 @@ impl Runtime {
         let model = self.manager.model();
         let windows = self.manager.overview_windows();
         let dynamic = model.fixed_workspace_count().is_none();
+        let rtl = self.input_settings.right_to_left;
         self.overview_motion.resting(
             model.active_workspace(),
             self.overview_app_grid,
             |workspace, app_grid| {
                 let layout = if app_grid {
-                    crate::overview::app_grid_layout_with_policy
+                    crate::overview::app_grid_layout_directed
                 } else {
-                    crate::overview::layout_with_policy
+                    crate::overview::layout_directed
                 };
                 layout(
                     output,
@@ -3499,6 +3573,7 @@ impl Runtime {
                     workspace,
                     &windows,
                     dynamic,
+                    rtl,
                 )
             },
         )
@@ -4187,7 +4262,7 @@ impl Runtime {
         let path =
             crate::screenshot::target_path(requested, &crate::screenshot::jiff_like::Stamp::now())?;
         let (w, h, rgba) =
-            self.render_pixels(None, smithay::backend::allocator::Fourcc::Abgr8888)?;
+            self.render_pixels(None, smithay::backend::allocator::Fourcc::Abgr8888, false)?;
         crate::screenshot::save_png(&path, w as u32, h as u32, &rgba).ok()?;
         eprintln!("tuna-compositor: screenshot saved to {}", path.display());
         Some(path)
@@ -4222,7 +4297,7 @@ impl Runtime {
         &mut self,
         directory: &std::path::Path,
     ) -> Vec<crate::screenshot::WindowShot> {
-        if self.is_locked() || std::fs::create_dir_all(directory).is_err() {
+        if self.is_locked() || crate::screenshot::private_directory(directory).is_err() {
             return Vec::new();
         }
         let size = self.state.primary_size();
@@ -4451,10 +4526,17 @@ impl Runtime {
     /// screen magnifier is on (#349), the frame goes through the same
     /// zoom passes as the display, so screenshots and casts show the
     /// zoom region as seen (without the pointer sprite).
+    ///
+    /// `with_pointer` draws the pointer image into the frame, as a
+    /// screen cast asking for `cursor-mode` embedded gets it (mutter's
+    /// `META_SCREEN_CAST_CURSOR_MODE_EMBEDDED`); screenshots and the
+    /// default hidden mode leave it out. The magnifier's own frame keeps
+    /// its pointer handling.
     fn render_pixels(
         &mut self,
         connector: Option<&str>,
         fourcc: smithay::backend::allocator::Fourcc,
+        with_pointer: bool,
     ) -> Option<(i32, i32, Vec<u8>)> {
         use smithay::backend::renderer::{ExportMem, Offscreen};
         #[cfg(not(feature = "drm"))]
@@ -4486,6 +4568,16 @@ impl Runtime {
         let wellbeing = self.wellbeing_effects.sample(self.animation_clock.now());
         let zoom_inputs = self.magnifier_inputs();
         let zoom_now = self.animation_clock.now();
+        let pointer = with_pointer.then(|| {
+            let busy = self.state.startup.pending(Instant::now());
+            let what = crate::cursor::Pointer::resolve(
+                &self.state.cursor_image,
+                self.manager.grab_cursor(),
+                self.state.pointer_focused(),
+            )
+            .busy(busy);
+            (what, self.manager.pointer_pos())
+        });
         let (renderer, size, view, output_name) = match &mut self.backend {
             Backend::Winit(backend) => {
                 let size = backend.window_size();
@@ -4613,6 +4705,14 @@ impl Runtime {
             }
             None => None,
         };
+        let pointer_sprite = pointer.as_ref().map(|(what, at)| {
+            let hotspot = (
+                (at.x - f64::from(view.offset.0)) * view.scale,
+                (at.y - f64::from(view.offset.1)) * view.scale,
+            );
+            self.cursor
+                .sprite_at(renderer, what, hotspot.into(), view.scale, zoom_now)
+        });
         let mut target = renderer.bind(&mut texture).ok()?;
         {
             let mut frame = renderer.render(&mut target, size, Transform::Normal).ok()?;
@@ -4646,6 +4746,9 @@ impl Runtime {
                     &previews,
                 )
                 .ok()?;
+                if let Some(sprite) = pointer_sprite.as_ref() {
+                    crate::cursor::draw_sprite(&mut frame, sprite, view.scale, &[full]).ok()?;
+                }
             }
             let _ = frame.finish().ok()?;
         }
@@ -4811,18 +4914,18 @@ impl Runtime {
         }
         // An area cast with no output under it gets no frames
         // (meta-stream-source-area.c watches only the views over it).
-        let wanted: Vec<(usize, CastTarget, (i32, i32))> = self
+        let wanted: Vec<(usize, CastTarget, (i32, i32), bool)> = self
             .casts
             .iter()
             .enumerate()
             .filter_map(|(i, cast)| {
                 cast.wants_frame()
-                    .map(|size| (i, cast.target.clone(), size))
+                    .map(|size| (i, cast.target.clone(), size, cast.embed_cursor))
             })
             .collect();
         drop(guard);
         let xrgb = smithay::backend::allocator::Fourcc::Xrgb8888;
-        for (index, target, size) in wanted {
+        for (index, target, size, embed) in wanted {
             let frame = match &target {
                 CastTarget::Window(id) => self.render_window_pixels(*id, Some(size), xrgb),
                 CastTarget::Monitor(connector) => {
@@ -4833,7 +4936,7 @@ impl Runtime {
                         #[cfg(feature = "drm")]
                         Backend::Drm(_) => Some(connector.as_str()),
                     };
-                    self.render_pixels(output, xrgb)
+                    self.render_pixels(output, xrgb, embed)
                 }
                 CastTarget::Area(logical) => {
                     // Like meta-stream-source-area.c on_monitors_changed,
@@ -4856,7 +4959,7 @@ impl Runtime {
                     };
                     #[cfg(not(feature = "drm"))]
                     let _ = snapshot;
-                    self.render_pixels(output, xrgb).and_then(|(w, h, pixels)| {
+                    self.render_pixels(output, xrgb, embed).and_then(|(w, h, pixels)| {
                         let cropped = crate::screencast::crop(&pixels, (w, h), area);
                         if cropped.is_none() {
                             eprintln!(
@@ -5118,6 +5221,7 @@ impl Runtime {
                 stream_id,
                 grant,
                 target,
+                embed_cursor,
                 monitor,
                 signal,
             } => {
@@ -5170,7 +5274,10 @@ impl Runtime {
                     return;
                 };
                 match pw.start_cast(session_id, stream_id, target, monitor, size, signal) {
-                    Some(cast) => self.casts.push(cast),
+                    Some(mut cast) => {
+                        cast.embed_cursor = embed_cursor;
+                        self.casts.push(cast);
+                    }
                     None => eprintln!("tuna-compositor: screen cast: stream failed to start"),
                 }
             }
@@ -5417,7 +5524,8 @@ impl Runtime {
         names
             .into_iter()
             .filter_map(|name| {
-                let (w, h, pixels) = self.render_pixels(name.as_deref(), Fourcc::Xrgb8888)?;
+                let (w, h, pixels) =
+                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false)?;
                 Some((name, w, h, pixels))
             })
             .collect()
@@ -5686,6 +5794,18 @@ impl Runtime {
             {
                 due(retry.saturating_duration_since(now));
             }
+            // The frames client's restart gate and its offers of unframed
+            // windows, and the end of a window's wait for its frame.
+            let frame_deadline = self.manager.x11_frame_deadline();
+            if let Some(ms) = self
+                .x11_frames
+                .next_wake_ms(system_now, frame_deadline.is_some())
+            {
+                due(Duration::from_millis(ms));
+            }
+            if let Some(deadline) = frame_deadline {
+                due(deadline.saturating_duration_since(now));
+            }
         }
         if let Some(ms) = self
             .ime
@@ -5825,6 +5945,19 @@ impl Runtime {
             format_args!("site=pre_render ok={}", flushed.is_ok()),
         );
         flushed.map_err(|e| RuntimeError::Dispatch(e.to_string()))?;
+        // Commits held for an explicit-sync acquire point wait on the loop.
+        #[cfg(feature = "drm")]
+        {
+            let queued = self.state.take_acquire_waits();
+            self.acquire_waits.watch(
+                &self.loop_handle,
+                queued,
+                |runtime: &mut Runtime, id, surface| {
+                    runtime.acquire_waits.signalled(id);
+                    crate::explicit_sync::acquired(&mut runtime.state, surface);
+                },
+            );
+        }
         self.manager.reconcile(&mut self.state);
         crate::grid_trace::stage(&self.state, "reconciled");
         // mutter's startup_sequence_timeout: the busy cursor ends with
@@ -5949,6 +6082,16 @@ impl Runtime {
             self.remote_access_stops.stop(kind, id);
         }
         self.queue_close_dialogs();
+        // A lock-screen notification (#348): screenShield.js
+        // `_wakeUpScreen` lights the shield's lightboxes off. The idle
+        // shield starts a fresh stretch, but Mutter's idle monitor saw no
+        // user activity, and the lock stays latched. The lifted fade is
+        // drawn: a blanked, locked loop otherwise sleeps (#1122).
+        if outcome.wake_up_screen && self.is_locked() {
+            self.lock.note_input(self.lock_now_ms());
+            self.idle_since = Instant::now();
+            self.active_at = Instant::now();
+        }
         if let Some(request) = self.state.take_shortcut_consent_update() {
             self.control
                 .queue_message(tuna_shell_control::Message::ShortcutConsent { request });
@@ -6191,6 +6334,10 @@ impl Runtime {
         if let Some(ime) = &mut self.ime {
             ime.set_ready_x11_display(ready_x11_display);
         }
+        // The frames client is an X11 client too, and X11 windows keep
+        // their title bars while the session is locked.
+        #[cfg(feature = "xwayland")]
+        self.x11_frames_tick(ready_x11_display);
         // Overview focus follows the hub flag (shell commands and
         // runtime triggers converge here); the next reconcile parks
         // or restores keyboard focus.
@@ -6308,6 +6455,8 @@ impl Runtime {
                 if let Some(ime) = &mut self.ime {
                     ime.set_ready_x11_display(None);
                 }
+                self.x11_frames.set_ready_x11_display(None);
+                self.manager.set_x11_frames_client(false);
                 self.manager.clear_x11_windows(&mut self.state);
                 self.x11_icon_reader.reset();
                 self.xwayland.disconnected(now);
@@ -6735,6 +6884,27 @@ impl Runtime {
         }
     }
 
+    /// Supervise the X11 frames client (P-WM-10) and serve it: publish the
+    /// title-bar settings its header bars read as XSETTINGS, and offer it
+    /// the windows that still want a frame (see [`crate::x11_frames`]).
+    #[cfg(feature = "xwayland")]
+    fn x11_frames_tick(&mut self, ready_x11_display: Option<u32>) {
+        let now_ms = crate::state::system_millis();
+        self.x11_frames.set_ready_x11_display(ready_x11_display);
+        self.x11_frames.poll(now_ms);
+        self.manager
+            .set_x11_frames_client(self.x11_frames.running());
+        let Some(xwm) = self.state.xwm.as_ref() else {
+            return;
+        };
+        let window_waits = self.manager.x11_frame_deadline().is_some();
+        if self.x11_frames.offer_due(now_ms, window_waits) {
+            if let Err(error) = xwm.request_frames() {
+                eprintln!("tuna-compositor: x11 frames: offer refused: {error}");
+            }
+        }
+    }
+
     /// GNOME's focus policy (P-WM-09): install a completed settings read,
     /// then repick the pointer window (a crossing without motion) and run
     /// the pointer-rest and auto-raise timers. Native reads stay on the
@@ -6973,7 +7143,9 @@ impl Runtime {
         self.manager.update_suspended(&shown, Instant::now());
         // The pointer is the compositor's to draw (#342): hidden while
         // locked or blanked, as the software pointer always was.
-        let cursor_shown = !locked && blank_alpha < 1.0;
+        // While an InputCapture session holds the input the pointer is on
+        // the other machine, so it is hidden here too (#1040).
+        let cursor_shown = !locked && blank_alpha < 1.0 && !self.input_capture.is_capturing();
         // A pending app launch shows the busy cursor (#1193).
         let busy = self.state.startup.pending(Instant::now());
         // A tablet tool in proximity draws its own cursor where it is, and
@@ -7201,7 +7373,7 @@ impl Runtime {
                             .chain(wellbeing.bits())
                             .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
                             .collect(),
-                        groups: FrameSignature::groups(&passes),
+                        groups: FrameSignature::groups(&passes, Rectangle::from_size(size)),
                     };
                     let mut roots: Vec<_> =
                         crate::frame_timing::drawn_roots(&self.state, &self.manager, locked)
@@ -7422,6 +7594,18 @@ impl Runtime {
                 let owner = |at: &smithay::utils::Point<i32, Logical>| {
                     rects.iter().position(|r| r.contains(*at)).unwrap_or(0)
                 };
+                // What clients are owed counts per output: a frame request
+                // repaints the output drawing its surface, not every one.
+                let mut drawn_anywhere: Vec<_> =
+                    drawn.iter().map(|(surface, _)| surface.clone()).collect();
+                if locked {
+                    drawn_anywhere.extend(self.state.lock_surfaces());
+                }
+                let refresh_work = crate::frame_timing::RefreshWork {
+                    roots: &timing_roots,
+                    drawn: &drawn_anywhere,
+                    throttled: &throttled,
+                };
                 let mut queued = false;
                 let mut owed = false;
                 let mut cursor_presented = false;
@@ -7594,7 +7778,7 @@ impl Runtime {
                             .chain(wellbeing.bits())
                             .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
                             .collect(),
-                        groups: FrameSignature::groups(&passes),
+                        groups: FrameSignature::groups(&passes, Rectangle::from_size(logical)),
                     };
                     let presented_cursor = crate::cursor::presented_surface(
                         &cursor,
@@ -7609,8 +7793,7 @@ impl Runtime {
                         .chain(lock_surface.clone())
                         .chain(presented_cursor.clone())
                         .collect();
-                    let timing_work =
-                        crate::frame_timing::pending_output_work(&timing_roots, &mine, &throttled);
+                    let timing_work = refresh_work.owed_by(&mine, index == 0);
                     if !crate::native_repaint::needs_repaint(
                         out.last_frame.as_ref(),
                         &signature,
@@ -8744,9 +8927,22 @@ fn scene_elements(
                 .map(|e| (elements.len(), e, 1.0)),
         );
     }
+    // Unmanaged X11 windows (menus, tooltips) sit above every window and
+    // the shell's Top layer (the top bar), below its Overlay layer, where
+    // GNOME Shell stacks Mutter's top window group (windows/unmanaged.rs).
+    #[cfg(feature = "xwayland")]
+    let mut unmanaged = manager.x11_unmanaged_entries();
     // Layer shell above windows: panel strip, then overview, each with
     // its popups (toolkit popovers hang off layer surfaces).
-    for (surface, (x, y), _) in crate::layer::layer_layout(state) {
+    for (surface, (x, y), layer) in crate::layer::layer_layout(state) {
+        #[cfg(feature = "xwayland")]
+        if layer == smithay::wayland::shell::wlr_layer::Layer::Overlay {
+            for (surface, rect) in unmanaged.drain(..) {
+                tree(renderer, &mut elements, &surface, rect.loc, 1.0, 1.0);
+            }
+        }
+        #[cfg(not(feature = "xwayland"))]
+        let _ = layer;
         tree(renderer, &mut elements, &surface, (x, y).into(), 1.0, 1.0);
         for popup in crate::popup::placed_popups(&surface, (x, y).into(), false) {
             tree(
@@ -8766,6 +8962,10 @@ fn scene_elements(
                     .map(|e| (elements.len(), e, 1.0)),
             );
         }
+    }
+    #[cfg(feature = "xwayland")]
+    for (surface, rect) in unmanaged {
+        tree(renderer, &mut elements, &surface, rect.loc, 1.0, 1.0);
     }
     // `elements` accumulates bottom-to-top (windows, then
     // background-to-overlay layers); Smithay 0.7 draws the first
@@ -9331,6 +9531,10 @@ fn send_surface_scales(state: &State, manager: &WindowManager) {
         if let Some(surface) = window.wl_surface() {
             send(&surface, state.scale_for(geometry));
         }
+    }
+    #[cfg(feature = "xwayland")]
+    for (surface, rect) in manager.x11_unmanaged_entries() {
+        send(&surface, state.scale_for(rect));
     }
     for (surface, (x, y), _) in crate::layer::layer_layout(state) {
         send(

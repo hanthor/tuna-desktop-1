@@ -250,9 +250,15 @@ impl ProtocolVersion {
     /// `status/remoteAccess.js` over mutter's `MetaRemoteAccessHandle`s):
     /// compositor-to-shell `RemoteAccess` and the shell-to-compositor
     /// `StopRemoteAccess` (#1162 F2). Positional postcard peers must ship together.
+    /// `0.55` appends the shell-to-compositor `WakeUpScreen` command (a
+    /// notification wakes the locked, blanked screen, #348). Positional
+    /// postcard peers must ship together.
+    /// `0.56` appends GNOME's per-class `custom-accel-config` curves and the
+    /// touchpad `disable-while-typing-timeout` to InputSettings (#343).
+    /// Positional postcard peers must ship together.
     pub const CURRENT: Self = Self {
         major: 0,
-        minor: 54,
+        minor: 56,
     };
 
     /// Build a version explicitly (handy for `Hello` probes in tests).
@@ -567,6 +573,13 @@ pub enum CommandKind {
     /// anew. Denied for a grant the compositor does not publish (already
     /// gone, or never active).
     StopRemoteAccess { kind: RemoteAccessKind, id: u64 },
+    /// Since 0.55: a notification reached the lock screen's list
+    /// (unlockDialog.js `_wakeUpScreenForSource`): undo the idle shield's
+    /// fade as screenShield.js `_wakeUpScreen` turns its lightbox off,
+    /// without counting as user activity and without unlocking. Denied
+    /// while the session is unlocked (`_wakeUpScreen` returns unless the
+    /// shield is active).
+    WakeUpScreen,
 }
 
 /// Since 0.54: what a remote access grant is: the subclass of mutter 51's
@@ -1527,6 +1540,13 @@ pub struct InputSettings {
     /// `Super_R`; empty disables it).
     #[serde(default = "default_overlay_key")]
     pub overlay_key: String,
+    /// Since 0.56: each pointer class's `custom-accel-config`, used when
+    /// that class's `accel-profile` is `custom`.
+    #[serde(default)]
+    pub custom_accel: CustomAccelConfigs,
+    /// Since 0.56: touchpad `disable-while-typing-timeout`, milliseconds.
+    #[serde(default = "default_disable_while_typing_timeout_ms")]
+    pub disable_while_typing_timeout_ms: u32,
 }
 
 /// GNOME's `GDesktopPointerAccelProfile`, shared by the mouse, touchpad,
@@ -1537,8 +1557,66 @@ pub enum PointerAccelProfile {
     Default,
     Flat,
     Adaptive,
-    /// Custom curves are not supported by the current libinput bindings.
+    /// The class's [`CustomAccelCurve`].
     Custom,
+}
+
+/// One GNOME `custom-accel-config` (`a{sv}`): its `pointer-step` (`d`) and
+/// `pointer-speeds` (`ad`) as read. A missing or mistyped entry arrives as
+/// step 0 with no speeds, which [`CustomAccelCurve::or_mutter_fallback`]
+/// replaces like any other invalid curve. Doubles compare by bit pattern,
+/// so the settings stay `Eq`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAccelCurve {
+    pub step: f64,
+    pub speeds: Vec<f64>,
+}
+
+impl CustomAccelCurve {
+    /// Mutter 51 `update_pointer_accel_profile`: a step that is not above
+    /// zero or fewer than two speeds fall back to step 1.0 and speeds
+    /// `[0.0, 1.0]`; anything else goes to libinput as is.
+    pub fn or_mutter_fallback(&self) -> Self {
+        if self.step <= 0.0 || self.speeds.len() < 2 {
+            Self::default()
+        } else {
+            self.clone()
+        }
+    }
+}
+
+impl Default for CustomAccelCurve {
+    /// GNOME 51's `custom-accel-config` default (and Mutter's fallback).
+    fn default() -> Self {
+        Self {
+            step: 1.0,
+            speeds: vec![0.0, 1.0],
+        }
+    }
+}
+
+impl PartialEq for CustomAccelCurve {
+    fn eq(&self, other: &Self) -> bool {
+        self.step.to_bits() == other.step.to_bits()
+            && self.speeds.len() == other.speeds.len()
+            && self
+                .speeds
+                .iter()
+                .zip(&other.speeds)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for CustomAccelCurve {}
+
+/// `custom-accel-config` of the mouse, touchpad, trackball and
+/// pointing-stick schemas.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAccelConfigs {
+    pub mouse: CustomAccelCurve,
+    pub touchpad: CustomAccelCurve,
+    pub trackball: CustomAccelCurve,
+    pub pointing_stick: CustomAccelCurve,
 }
 
 impl PointerAccelProfile {
@@ -1830,6 +1908,11 @@ fn default_overlay_key() -> String {
     "Super".into()
 }
 
+/// GNOME 51's touchpad `disable-while-typing-timeout` default.
+fn default_disable_while_typing_timeout_ms() -> u32 {
+    500
+}
+
 impl Default for InputSettings {
     /// GNOME 51's defaults.
     fn default() -> Self {
@@ -1872,6 +1955,8 @@ impl Default for InputSettings {
             center_new_windows: true,
             auto_maximize: true,
             overlay_key: default_overlay_key(),
+            custom_accel: CustomAccelConfigs::default(),
+            disable_while_typing_timeout_ms: default_disable_while_typing_timeout_ms(),
         }
     }
 }
@@ -2787,6 +2872,60 @@ mod tests {
         let body = postcard::to_slice(&kind, &mut buffer).unwrap();
         assert_eq!(postcard::from_bytes::<CommandKind>(body).unwrap(), kind);
     }
+
+    #[test]
+    fn custom_accel_curves_and_dwt_timeout_survive_positional_control_wire() {
+        let curve = |step: f64, speeds: &[f64]| CustomAccelCurve {
+            step,
+            speeds: speeds.to_vec(),
+        };
+        let settings = InputSettings {
+            custom_accel: CustomAccelConfigs {
+                mouse: curve(0.5, &[0.0, 0.25, 1.5]),
+                touchpad: curve(2.0, &[0.0, 3.0]),
+                trackball: curve(0.0, &[]),
+                pointing_stick: curve(f64::NAN, &[1.0, f64::INFINITY]),
+            },
+            disable_while_typing_timeout_ms: 1700,
+            ..Default::default()
+        };
+        let mut buffer = [0u8; 1024];
+        let body = postcard::to_slice(&settings, &mut buffer).unwrap();
+        let decoded: InputSettings = postcard::from_bytes(body).unwrap();
+        assert_eq!(decoded, settings);
+        assert_eq!(decoded.disable_while_typing_timeout_ms, 1700);
+        assert_ne!(
+            decoded.custom_accel.mouse,
+            curve(0.5, &[0.0, 0.25, 1.25]),
+            "every speed takes part in equality"
+        );
+        // GNOME 51's defaults.
+        let defaults = InputSettings::default();
+        assert_eq!(defaults.disable_while_typing_timeout_ms, 500);
+        assert_eq!(defaults.custom_accel.touchpad, curve(1.0, &[0.0, 1.0]));
+    }
+
+    #[test]
+    fn custom_accel_falls_back_like_mutter_51() {
+        let curve = |step: f64, speeds: &[f64]| CustomAccelCurve {
+            step,
+            speeds: speeds.to_vec(),
+        };
+        let fallback = curve(1.0, &[0.0, 1.0]);
+        // `pointer-step` must be above zero and `pointer-speeds` needs two points.
+        for invalid in [
+            curve(0.0, &[0.0, 1.0, 2.0]),
+            curve(-1.0, &[0.0, 1.0]),
+            curve(0.5, &[3.0]),
+            curve(0.0, &[]),
+        ] {
+            assert_eq!(invalid.or_mutter_fallback(), fallback, "{invalid:?}");
+        }
+        // Anything else is passed through for libinput to judge.
+        for valid in [curve(0.5, &[0.0, 0.5]), curve(f64::NAN, &[0.0, 1.0])] {
+            assert_eq!(valid.or_mutter_fallback(), valid);
+        }
+    }
     #[test]
     fn secrets_never_reach_debug_output() {
         let kind = CommandKind::Unlock {
@@ -2798,11 +2937,11 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_0_54() {
-        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 54));
-        // A 0.53 shell still negotiates; a newer minor does not.
-        assert!(ProtocolVersion::new(0, 53).is_compatible_with(&CURRENT_VERSION));
-        assert!(!ProtocolVersion::new(0, 55).is_compatible_with(&CURRENT_VERSION));
+    fn current_version_is_0_56() {
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 56));
+        // A 0.55 shell still negotiates; a newer minor does not.
+        assert!(ProtocolVersion::new(0, 55).is_compatible_with(&CURRENT_VERSION));
+        assert!(!ProtocolVersion::new(0, 57).is_compatible_with(&CURRENT_VERSION));
     }
 
     fn remote_access_handle(targets: Vec<RemoteAccessTarget>) -> RemoteAccessHandle {
@@ -4282,6 +4421,24 @@ mod tablet_osd_wire_order_tests {
         );
         let bytes = postcard::to_slice(&touch, &mut buffer).unwrap();
         assert_eq!(postcard::from_bytes::<Message>(bytes).unwrap(), touch);
+    }
+
+    #[test]
+    fn wake_up_screen_follows_the_0_54_stop_remote_access() {
+        let tag = |bytes: &[u8]| bytes[0];
+        let mut buffer = [0_u8; 64];
+        let stop = tag(postcard::to_slice(
+            &CommandKind::StopRemoteAccess {
+                kind: RemoteAccessKind::ScreenCast,
+                id: 12,
+            },
+            &mut buffer,
+        )
+        .unwrap());
+        let wake = postcard::to_slice(&CommandKind::WakeUpScreen, &mut buffer).unwrap();
+        assert_eq!(wake, [stop + 1]);
+        let back: CommandKind = postcard::from_bytes(&[stop + 1]).unwrap();
+        assert_eq!(back, CommandKind::WakeUpScreen);
     }
 }
 

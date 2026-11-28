@@ -7,7 +7,8 @@ advertises. Ledger row P-SY-06 tracks the gaps.
 Shell 51.0 / Mutter 51.0 (Fedora 45, headless, 1280x800):
 `tests/protocols/gnome51-wayland-info.txt`, made by
 `scripts/tuna-gnome-wayland-info`. Three globals do not appear headless
-(the DRM lease and syncobj managers need the native KMS backend; the
+(the DRM lease manager needs the native KMS backend, the syncobj manager a
+renderer device with timeline syncobjs; the
 Xwayland keyboard grab is offered to Xwayland only). They are listed from
 the interfaces built into the same `libmutter-51.so`, marked `source` in
 `tests/protocols/gnome51-globals.tsv`. This is upstream GNOME 51 in a
@@ -37,7 +38,9 @@ against the nested Tuna Desktop session (saved as the `wayland-info.txt`
 artifact) and `scripts/tuna-wayland-info-compare` checks it against
 `tests/protocols/gnome51-globals.tsv`. Every global marked `match` must
 be present at GNOME's version or newer, and every `min:` global at least
-at the version given. Known gaps are reported and do not fail the stage.
+at the version given. A `cond:` global is capability-gated in Mutter too:
+it may be absent, but when offered it must be at GNOME's version. Known
+gaps are reported and do not fail the stage.
 
 The same stage additionally compares against the native Marlin TSV,
 retaining `wayland-info-marlin-compare.txt`. Every native captured global
@@ -47,10 +50,27 @@ source-only floor is never described as a measured native version.
 **Golden test.** `crates/compositor/tests/protocols.rs` asserts the exact
 list and versions an ordinary client sees (`EXPECTED`), that the
 supervised shell's connection sees exactly that plus `SHELL_ONLY`
-(layer-shell, the foreign toplevel list), and that a client inside a
-`wp_security_context_v1` sees `EXPECTED` less `SANDBOX_HIDDEN` (session
-lock, security context). Adding or dropping a protocol updates the test
-and this page together.
+(layer-shell, the foreign toplevel list), that the compositor's own IBus
+bridge connection sees exactly `EXPECTED` plus `IME_BRIDGE_ONLY`
+(input-method, virtual keyboard, `tuna_osk_input_v1`), and that a client
+inside a `wp_security_context_v1` sees `EXPECTED` less `SANDBOX_HIDDEN`
+(session lock, security context) and none of the shell's or the bridge's
+globals. Adding or dropping a protocol updates the test and this page
+together.
+
+The compositor additionally advertises `tuna_osk_input_v1` version 1 only to
+its supervised IBus bridge, never ordinary clients. This private virtual-text
+transport shares the bridge's input-method-v2 event order and owner-checked
+done epoch; stale fallback replies cannot type into a new field or the locked
+session. It does not extend the public shell control schema or grant virtual
+keyboard access to another client (`crates/compositor/src/osk_ime.rs`,
+`crates/compositor/protocols/tuna-osk-input-v1.xml`). Its filter is the one
+every privileged global shares (`ClientState::privileged` on the bridge
+flag), so a client inside a security context is refused it whatever else it
+is. The ordinary-client global golden therefore remains unchanged and the
+global is listed in `IME_BRIDGE_ONLY`; real socket tests additionally reject
+a guessed private-global bind from an ordinary client and from a client
+inside a security context (`crates/compositor/src/osk_ime_tests.rs`).
 
 ## Advertised by Tuna Desktop
 
@@ -67,6 +87,7 @@ and this page together.
 | zxdg_output_manager_v1 | 3 | |
 | zwlr_layer_shell_v1 | 4 | Tuna Desktop's own shell draws through it. Only the supervised shell's connection may bind it: the native connection whose peer pid is the shell child the compositor spawned and still holds (`tuna-shell-gtk`, or the legacy `tuna-shell-host`), the same identity the session lock and control socket check. Every other client's registry omits it and a blind bind by name is a protocol error (#1048; `ClientState::admit_supervised_shell`, `layer::is_shell_peer`) |
 | zwp_linux_dmabuf_v1 | 5 | only when the renderer reports formats; as Mutter, version 5 when the renderer's EGL device names a render node (else its DRM node), with default feedback naming that device and one tranche of the renderer's formats, and version 3 without one; no scanout tranche, since every surface is composited |
+| wp_linux_drm_syncobj_manager_v1 | 1 | explicit sync, offered only where Mutter offers it; see below. Not in the golden headless list: the test compositor has no renderer |
 | xdg_activation_v1 | 1 | focus policy below |
 | wp_viewporter | 1 | |
 | wp_fractional_scale_manager_v1 | 1 | preferred scale 1 until #59 |
@@ -94,7 +115,7 @@ and this page together.
 | wl_fixes | 1 | `destroy_registry` destroys the registry as Mutter does: the client's id is freed and that registry hears no more globals |
 | ext_background_effect_manager_v1 | 1 | capabilities `blur` at bind; one effect object per surface (`background_effect_exists`), `set_blur_region` double-buffered on commit, NULL removes it, `surface_destroyed` once the surface is gone; destroying the object unsets the region on the next commit (meta-wayland-background-effect.c). Drawn as Mutter 51's meta-background-effect.c and clutter-blur.c: the scene beneath the surface, clipped to the surface and its region, blurred (separable gaussian, sigma = radius / 2, radius 24 logical px times the surface's scale, downscaled by powers of two while sigma > 6 and both sides > 256 px), saturation 1.25 and 0.015 grain, at the surface's opacity, under its content; a repaint touching the sample area (region + 2 × radius) repaints all of it, and windows beneath an opaque blurred window still draw there. Not applied to overview previews or Alt+Tab thumbnails (Mutter also blurs behind clones) |
 | wp_drm_lease_device_v1 | 1 | native DRM backend only, as Mutter (`meta-wayland-drm-lease.c`): one global for the session's DRM device, advertised even with nothing to lease; absent nested and headless, so the golden list does not include it. A connected connector is for lease when the kernel marks it `non-desktop` (VR headsets) or `TUNA_DEBUG_LEASE_CONNECTORS` names it (Mutter's `MUTTER_DEBUG_LEASE_CONNECTORS`: colon-separated connector names; the `MUTTER_` name is not read, so a value set for GNOME cannot take a monitor off Tuna Desktop). Such a connector is never a desktop output; when every connected connector is for lease the session starts with no monitor, as Mutter runs. A lease takes per connector a CRTC no desktop output or other lease uses, its primary plane and, when there is one, its cursor plane, else `finished` (`meta-drm-lease.c` `find_resources_to_lease`); leased connectors are withdrawn and offered again when the client destroys the lease or closes the lease fd (the kernel's lease uevent; `update_leases`). Connector hotplug (udev change events) offers and withdraws connectors for lease, ending a lease whose connector went away (`update_connectors`); desktop outputs still do not follow hotplug, and vkms cannot hotplug, so no proof covers this path. A VT switch withdraws every connector and ends every lease, and activation offers them again. Clients get a non-master fd the compositor opens on the card itself, as Mutter does (the session user needs logind's uaccess ACL on the card); a binding that cannot get one stays pending without events until the session is next activated (Mutter's pending resources). Mutter's monitors.xml `for-lease` option and lease devices for a second GPU are not implemented. Vendored Smithay changes: `third-party/smithay/DRM-LEASE-PATCH.diff`. drm-smoke D-LEASE proves advertisement, the empty case and real leases on vkms; leasing to a real headset is hardware-only |
-| wp_security_context_manager_v1 | 1 | a sandbox engine (Flatpak) creates a listener; every client accepted on it joins the display tagged with the context (sandbox engine, app id, instance id: `ClientState::security_context`) until the engine closes the context's close fd. Such a client is refused every privileged global whatever else it is (layer-shell, the foreign toplevel list, input-method, virtual keyboard, `mutter_x11_interop`: `ClientState::privileged`), does not see the session lock, and does not see this manager, so it cannot nest. The published `sandboxed-app-id` stays the one read from the live peer, not the engine's claim (#1046) |
+| wp_security_context_manager_v1 | 1 | a sandbox engine (Flatpak) creates a listener; every client accepted on it joins the display tagged with the context (sandbox engine, app id, instance id: `ClientState::security_context`) until the engine closes the context's close fd. Such a client is refused every privileged global whatever else it is (layer-shell, the foreign toplevel list, input-method, virtual keyboard, `tuna_osk_input_v1`, `mutter_x11_interop`: `ClientState::privileged`), does not see the session lock, and does not see this manager, so it cannot nest. The published `sandboxed-app-id` stays the one read from the live peer, not the engine's claim (#1046) |
 | ext_idle_notifier_v1 | 2 | idle and resumed from the clock org.gnome.Mutter.IdleMonitor keeps: every timestamped input event restarts it, and the notifications are checked on the same loop tick and deadline. `get_idle_notification` honours the idle inhibitors the idle lock honours (zwp_idle_inhibitor_v1 and org.gnome.SessionManager's idle flag): it never idles while one is held, an idle one resumes when one appears, and its timeout restarts when the last goes. `get_input_idle_notification` counts input alone (`crates/compositor/src/idle_notify.rs`, #1046) |
 | wp_content_type_manager_v1 | 1 | the hint is kept per surface and applied on commit (`protocols::surface_content_type`); recorded for future VRR and frame scheduling, nothing acts on it yet (#1046) |
 | ext_foreign_toplevel_list_v1 | 1 | the supervised shell's alone, like layer-shell: window titles and app ids are published only to the shell and the portal picker (`docs/security-model.md`), so every other registry omits it and a blind bind is a protocol error. A handle per window in the window model, native and X11 alike, with its title and app id (empty when unknown), updated when either changes and `closed` when the window unmaps (#1046) |
@@ -109,6 +130,59 @@ A valid request focuses the window and raises it unless
 these as `META_CLIENT_TYPE_APPLICATION`). This is Mutter's
 focus-stealing prevention in its simplest form: a background app cannot
 mint its way to the front.
+
+### Explicit sync
+
+`wp_linux_drm_syncobj_manager_v1` follows Mutter 51's
+`meta-wayland-linux-drm-syncobj.c` (`crates/compositor/src/explicit_sync.rs`):
+
+- **When it is advertised.** Once the renderer exists, on the DRM backend
+  and nested alike (Mutter runs the same check for whatever renderer its
+  backend has, with no environment or debug switch), in
+  `meta_wayland_drm_syncobj_manager_new`'s order: the EGL display has
+  `EGL_ANDROID_native_fence_sync`; the renderer's EGL device names a DRM
+  render node, else its DRM node; that node opens read-write; it has
+  `DRM_CAP_SYNCOBJ_TIMELINE`; `drmSyncobjEventfd` exists (a probe on
+  handle 0 fails with `ENOENT`). The first missing piece is logged as
+  `tuna-compositor: explicit sync disabled: <Mutter's reason>`; success as
+  `tuna-compositor: explicit sync (linux-drm-syncobj v1) on <node>`.
+  Software rendering and KMS-only devices have no timeline syncobjs: vkms,
+  bochs and vgem report `DRM_CAP_SYNCOBJ_TIMELINE` 0 and
+  `drmSyncobjEventfd` `EOPNOTSUPP` (checked locally). The drm-smoke stage
+  D-SYNCOBJ asserts the global stays absent on vkms, where Mesa's software
+  renderer already fails the first check (no
+  `EGL_ANDROID_native_fence_sync`).
+- **Errors.** `surface_exists` for a second syncobj surface,
+  `invalid_timeline` for a syncobj fd the device cannot import, `no_surface`
+  after the `wl_surface` is gone. At commit, in Mutter's order: a buffer
+  that is not a dmabuf is `unsupported_buffer`, points or not; a dmabuf
+  needs an acquire point (`no_acquire_point`) and a release point
+  (`no_release_point`); on one timeline the acquire point must be below
+  the release point (`conflicting_points`); a point with no buffer (or a
+  null one) is `no_buffer`. The vendored Smithay carries this check
+  (`third-party/smithay/DRM-SYNCOBJ-PATCH.diff`).
+- **Acquire and release.** A commit is held until its acquire point
+  signals, through the point's eventfd on the event loop (Mutter's
+  transaction waits the same way); a point already signalled applies at
+  once. The release point is signalled when the compositor lets go of the
+  buffer.
+- **Deviations.** Mutter posts `surface_exists` on the `wl_surface`; Tuna
+  Desktop posts it on the manager, as the protocol defines the error. Mutter
+  signals the release point with the GPU fence of the last frame that read
+  the buffer; Tuna Desktop signals it from the CPU once the renderer has
+  dropped the buffer. An invalid commit disconnects the client in both, but
+  Mutter also skips applying it.
+- **Not exercised without a GPU.** CI and the local machines have no
+  timeline-capable device, so the advertised path, a real timeline import,
+  the acquire wait and the release signal run only on hardware. To verify
+  on a GPU session (Mesa radeonsi/iris, or NVIDIA 555 or newer): the
+  compositor log shows `explicit sync (linux-drm-syncobj v1) on
+  /dev/dri/renderD*`; `wayland-info` lists
+  `wp_linux_drm_syncobj_manager_v1` v1; a Vulkan client through Mesa 24.1
+  or newer's WSI (`vkcube`) or an X11 app under Xwayland 24.1 or newer
+  animates without stalls or corruption, and `WAYLAND_DEBUG=1` shows
+  `set_acquire_point` and `set_release_point` before each buffer commit,
+  with no protocol error.
 
 ### Frame timing
 
@@ -212,7 +286,6 @@ GNOME's version.
 | zwp_text_input_manager_v3 | 2 | 1 | Smithay 0.7 implements v1 only; bumps with Smithay (#60) |
 | xdg_toplevel_drag_manager_v1 | 1 | missing | not in Smithay 0.7: a window attached to a drag-and-drop operation and moved with it (detachable browser tabs) (#89) |
 | wp_color_manager_v1 (v2), wp_color_representation_manager_v1 | 2, 1 | missing | not in Smithay 0.7: needs a colour-managed renderer (ICC/HDR, YUV conversion); the GLES path is sRGB only (#89) |
-| wp_linux_drm_syncobj_manager_v1 | source-derived floor 1; absent in this VM capture | missing | explicit sync needs the DRM backend's syncobj import; GPU-capable native acceptance remains open (#68, #89) |
 | zwp_xwayland_keyboard_grab_manager_v1 (Xwayland only; from source) | — | missing | only rootful Xwayland with `-host-grab` uses it, and Mutter allows grabs only per `xwayland-grab-access-rules`; Tuna Desktop runs rootless Xwayland (#89) |
 | zwp_linux_dmabuf_feedback_v1 scanout tranches | per-surface feedback adds a scanout tranche for a direct-scanout candidate (`meta_wayland_dma_buf_surface_feedback`) | default feedback only | Tuna Desktop has no direct scanout of client buffers: every surface is composited, so a scanout tranche would point clients at planes nothing uses; it comes with direct scanout (perf lane) |
 | gtk_shell1 | 7 | missing | not planned: GTK4 needs none of it on a GNOME session |

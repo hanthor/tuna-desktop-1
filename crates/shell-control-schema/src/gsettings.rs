@@ -6,7 +6,8 @@
 use gio::prelude::*;
 
 use crate::{
-    DwellDirection, InputSettings, KeyboardAids, MotionPolicy, PointerAids, PointingStickSettings,
+    CustomAccelCurve, DwellDirection, InputSettings, KeyboardAids, MotionPolicy, PointerAids,
+    PointingStickSettings,
 };
 
 /// The schemas [`input_settings`] reads, in the order of its slice.
@@ -47,6 +48,38 @@ fn has(s: &gio::Settings, key: &str) -> bool {
         .is_some_and(|schema| schema.has_key(key))
 }
 
+/// GNOME's `custom-accel-config` (`a{sv}`) as read by Mutter 51
+/// (`update_pointer_accel_profile`): `pointer-step` must be a `d` and
+/// `pointer-speeds` an `ad`. A missing or mistyped entry arrives as step
+/// 0 with no speeds, which the compositor replaces with Mutter's fallback.
+fn custom_accel_curve(value: &gio::glib::Variant) -> CustomAccelCurve {
+    let dict = gio::glib::VariantDict::new(Some(value));
+    let step = dict
+        .lookup_value("pointer-step", Some(gio::glib::VariantTy::DOUBLE))
+        .and_then(|step| step.get::<f64>());
+    let speeds = gio::glib::VariantTy::new("ad").ok().and_then(|ty| {
+        dict.lookup_value("pointer-speeds", Some(ty))
+            .and_then(|speeds| speeds.get::<Vec<f64>>())
+    });
+    match (step, speeds) {
+        (Some(step), Some(speeds)) => CustomAccelCurve { step, speeds },
+        _ => CustomAccelCurve {
+            step: 0.0,
+            speeds: Vec::new(),
+        },
+    }
+}
+
+/// A pointer schema's `custom-accel-config`, or GNOME's default where the
+/// installed schema predates the key.
+fn custom_accel_setting(s: &gio::Settings) -> CustomAccelCurve {
+    if has(s, "custom-accel-config") {
+        custom_accel_curve(&s.value("custom-accel-config"))
+    } else {
+        CustomAccelCurve::default()
+    }
+}
+
 /// GNOME's input settings from [`input_schemas`]; `right_to_left` is the
 /// toolkit's default direction.
 pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> InputSettings {
@@ -85,6 +118,11 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
             middle_click_emulation: pad.boolean("middle-click-emulation"),
             accel_profile: crate::PointerAccelProfile::from_gsettings(&pad.string("accel-profile")),
         };
+        out.custom_accel.touchpad = custom_accel_setting(pad);
+        // GNOME 51 added the key; older schemas keep libinput's.
+        if has(pad, "disable-while-typing-timeout") {
+            out.disable_while_typing_timeout_ms = pad.uint("disable-while-typing-timeout");
+        }
     }
     // GNOME's 0..24 `scroll-wheel-emulation-button` and its lock; the
     // mouse schema gained them in gsettings-desktop-schemas 51.
@@ -107,6 +145,7 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
             middle_click_emulation: mouse.boolean("middle-click-emulation"),
             scroll_wheel_emulation: wheel_emulation(mouse),
         };
+        out.custom_accel.mouse = custom_accel_setting(mouse);
     }
     if let Some(trackball) = get(11) {
         out.trackball = crate::TrackballSettings {
@@ -116,6 +155,7 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
             middle_click_emulation: trackball.boolean("middle-click-emulation"),
             scroll_wheel_emulation: wheel_emulation(trackball),
         };
+        out.custom_accel.trackball = custom_accel_setting(trackball);
     }
     if let Some(stick) = get(12) {
         out.pointing_stick = PointingStickSettings {
@@ -127,6 +167,7 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
                 &stick.string("scroll-method"),
             ),
         };
+        out.custom_accel.pointing_stick = custom_accel_setting(stick);
     }
     out.touchpad_left_handed = touchpad_left_handed(
         get(2)
@@ -325,6 +366,41 @@ mod tests {
         assert_eq!(level(None, None), MotionLevel::Full);
         assert_eq!(level(None, Some("reduce")), MotionLevel::FadeOnly);
         assert_eq!(level(Some(false), None), MotionLevel::Off);
+    }
+
+    fn vardict(text: &str) -> gio::glib::Variant {
+        gio::glib::Variant::parse(Some(gio::glib::VariantTy::VARDICT), text).unwrap()
+    }
+
+    #[test]
+    fn custom_accel_config_reads_like_mutter_51() {
+        assert_eq!(
+            custom_accel_curve(&vardict(
+                "{'pointer-step': <0.5>, 'pointer-speeds': <[0.0, 1.0, 2.5]>}"
+            )),
+            CustomAccelCurve {
+                step: 0.5,
+                speeds: vec![0.0, 1.0, 2.5],
+            }
+        );
+        // Mutter requires `d` and `ad`: integers or a missing entry are not
+        // found, and the compositor falls back.
+        let unreadable = CustomAccelCurve {
+            step: 0.0,
+            speeds: Vec::new(),
+        };
+        for text in [
+            "{'pointer-step': <1>, 'pointer-speeds': <[0.0, 1.0]>}",
+            "{'pointer-step': <1.0>, 'pointer-speeds': <[0, 1]>}",
+            "{'pointer-speeds': <[0.0, 1.0]>}",
+            "@a{sv} {}",
+        ] {
+            assert_eq!(custom_accel_curve(&vardict(text)), unreadable, "{text}");
+            assert_eq!(
+                custom_accel_curve(&vardict(text)).or_mutter_fallback(),
+                CustomAccelCurve::default()
+            );
+        }
     }
 
     #[test]

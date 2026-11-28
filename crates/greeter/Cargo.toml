@@ -28,6 +28,12 @@ tuna-magnifier = { path = "../magnifier", version = "0.1.0", features = ["gio"] 
 # libintl's bindtextdomain for gnome-shell's catalogs (i18n.rs); the C
 # library's own gettext, as freedesktop-desktop-entry already uses it.
 gettext-rs = { version = "0.8", features = ["gettext-system"] }
+# SSSD's CustomJSON auth-mechanisms requests and replies; serde for the
+# mechanisms in SSSD's order.
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+# The web login dialog's QR code (webLogin.js `QrCode`), encoder only.
+qrcode = { version = "0.15", default-features = false }
 
 [build-dependencies]
 # The login screen's own icons, compiled in as a GResource (build.rs).

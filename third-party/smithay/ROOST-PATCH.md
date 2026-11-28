@@ -119,6 +119,35 @@ an input method are still discarded by Smithay (Roost tracks them itself
 before Smithay dispatches them). The isolated diff is retained in
 TEXT-INPUT-FOCUS-API-PATCH.diff; the pinned version stays 0.7.0.
 
+Issue #349's IBus OSK route additionally changes
+src/wayland/input_method/input_method_handle.rs. The additive
+InputMethodHandle::instance_serial API returns the current input-method done
+epoch only to the client owning that instance. The compositor uses it to order
+private virtual text with the supervised bridge's existing focus stream and to
+reject stale fallback replies, without exposing another client's input state.
+Actual Wayland consumer regressions cover denied ordinary-client binding,
+mixed raw/commit ordering, and rejection across focus retirement and lock.
+The isolated diff is retained in INPUT-METHOD-EPOCH-API-PATCH.diff; the pinned
+version stays 0.7.0.
+
+Issue #349's held-delete fallback also changes `src/input/keyboard/mod.rs`
+and `src/wayland/input_method/input_method_handle.rs`. A keyboard retains a
+weak reference to its current input-method keyboard grab, registered when the
+grab receives its initial repeat information. `change_repeat_info` now sends
+live settings to that grab as well as ordinary `wl_keyboard` resources;
+`send_keymap` likewise publishes replacement keymaps and modifiers. Without
+these events the bridge could not honor repeat disabling or retire an old
+held key when the keyboard layout changed. The weak reference creates no
+ownership cycle and is replaced when a new grab is installed. Keyboard-grab
+`unset` clears the registration only when it names the retiring resource, so
+a retired grab is never rearmed and a replacement's registration survives.
+The real Wayland consumer regression
+`input_method_grab_receives_live_repeat_settings_and_usable_keymaps`
+drives the production settings consumer, receives live repeat enable/disable,
+and parses the replacement keymap to interpret the German Z key correctly.
+The isolated delta is `INPUT-METHOD-REPEAT-API-PATCH.diff`; the pinned version
+remains 0.7.0.
+
 Issue #366 changes src/wayland/session_lock/lock.rs: the lock surface's
 pre-commit hook returns early once the client destroyed the
 ext_session_lock_surface_v1 role object. After unlock_and_destroy, GTK
@@ -299,6 +328,90 @@ the parent's list likewise returns an error instead of unwrapping.
 The real-client regression in crates/compositor/tests/popups.rs covers
 both requests and confirms another client is still served afterward.
 
+Issue #1034 changes src/xwayland/xwm/mod.rs and surface.rs for server-side
+frames of X11 windows, with the X11 protocol of Mutter 51's frames client
+(mutter src/x11/meta-x11-frame.c, events.c, window-x11.c; src/frames/). The
+frame handling is additive: without a frames client, and for a compositor
+that never calls set_needs_frame, a window is wrapped, mapped, configured
+and unmapped as before, with one correction found while proving the frames
+against a live Xwayland. The bare wrapper is created with the client's depth
+and visual (create_wrapper; a window of another depth than the root gets
+the client's colormap and a border pixel): in a wrapper of the root's depth
+the X server composited a 32-bit client without alpha, so a client-decorated
+GTK window showed an opaque black box where its shadow is transparent. New atoms:
+_MUTTER_NEEDS_FRAME, _MUTTER_FRAME_FOR, _MUTTER_FRAME_EXTENTS,
+_GTK_FRAME_EXTENTS, _NET_FRAME_EXTENTS,
+_GTK_SHOW_WINDOW_MENU and _NET_CLOSE_WINDOW; _NET_SUPPORTED lists the last
+four of them, as Mutter's set_supported_hint does, because GTK draws
+client-side shadows only with _GTK_FRAME_EXTENTS supported and asks for the
+window menu only with _GTK_SHOW_WINDOW_MENU supported.
+X11Surface::set_needs_frame is meta_window_ensure_frame and
+meta_window_destroy_frame. A MapRequest for a window whose _MUTTER_FRAME_FOR
+names a managed window that wants a frame adopts it
+(meta_window_x11_set_frame_xwindow): the client is reparented from the bare
+wrapper into the frame at the extents offset, the wrapper is destroyed, and
+the frame becomes mapped_window_id, so WL_SURFACE_SERIAL on the frame
+associates the Wayland surface. Such a window is never passed to
+map_window_request; its own handle from new_window is retired through
+destroyed_window. The frame's borders are read as meta_frame_query_borders
+reads them and re-read on PropertyNotify; X11Surface::frame_extents returns
+them (or, without a frame, the window's own _GTK_FRAME_EXTENTS as invisible
+borders), with the Mutter rectangle conversions on the new FrameExtents and
+FrameBorder types. X11Surface::configure and geometry keep meaning the
+window that carries the surface; under a frame the client is placed inside
+it at the extents offset, _NET_FRAME_EXTENTS is published on the client, and
+_NET_WM_STATE is mirrored onto the frame. A client keeps its size when a
+frame is adopted or lost: the buffer rectangle grows or shrinks by the
+borders around the same frame rectangle origin
+(FrameExtents::bare_rect_to_buffer_rect, buffer_rect_to_bare_rect), as
+Mutter grows the frame around the client; a change of borders before the
+map was granted does the same, and afterwards keeps the buffer rectangle
+until the compositor lays the window out. A managed client is always mapped
+inside what it is mapped onto (adopt_frame and unframe map it after the
+reparent): the save-set's own MapWindow for a client handed back to the
+root is redirected to this window manager as a MapRequest for a window it
+already manages, and the client would stay unmapped in its new wrapper and
+in its next frame. The frame's own ConfigureRequest is answered with a
+synthetic ConfigureNotify. _NET_WM_STATE, WM_CHANGE_STATE
+and _NET_WM_MOVERESIZE messages are accepted for the client or its frame
+(X11Surface::is_message_target); XwmHandler gains close_request
+(_NET_CLOSE_WINDOW), show_window_menu_request (_GTK_SHOW_WINDOW_MENU) and
+frame_changed, each with a default body. Reparents by the window manager
+are told from withdrawals by an unmaps_pending count, as in Mutter. Two
+things differ from Mutter because an unframed window lives in a wrapper
+here, not on the root: when the frames client dies and the X server's
+save-set returns a client to the root, the window is wrapped bare again in
+place (Mutter unmanages and re-manages it), and X11Wm::request_frames
+re-announces unframed windows to a frames client that started after they
+were wrapped (_MUTTER_NEEDS_FRAME again plus a synthetic root
+ConfigureNotify, which the tracker treats like a configured root child).
+The frame keeps the wrapper's event mask (SubstructureNotify,
+SubstructureRedirect, PropertyChange) instead of Mutter's EVENT_MASK, since
+structure events of root children already arrive through the root.
+_NET_WM_ALLOWED_ACTIONS and _NET_WM_SYNC_REQUEST_COUNTER on the frame are
+not handled. Pure tests of the border arithmetic, the property parsing and
+the frame-id message predicate are in crates/compositor/src/xwayland.rs
+(frame_tests). The handshake itself needs a live X server and frames
+client; no cargo test covers it. The nested session's X11 frame gates do
+(scripts/tuna-gtk-shell-proof G-X11-FRAME, G-X11-FRAME-ACTIONS,
+G-X11-FRAME-CSD, G-X11-FRAME-RECOVERY, G-X11-RESTART), against a real
+Xwayland and tuna-x11-frames. The isolated diff is retained in
+X11-FRAMES-API-PATCH.diff; the pinned version stays 0.7.0.
+
+Issues #1076 and #1078 additionally change src/xwayland/xwm/mod.rs and
+surface.rs, additively. X11Wm::pointer_grabbed says whether an X11 client
+holds an active pointer grab (an open menu): a GrabPointer on the window
+manager's own never-mapped window answers AlreadyGrabbed when another
+client holds the pointer and NotViewable otherwise (dix GrabDevice tests
+them in that order), so the request never takes a grab. Roost uses it to
+hand a press outside every Xwayland surface to the X server while an
+override-redirect window shows, so the grabbing client learns of the click
+that dismisses its menu. The live paths are gated
+by scripts/tuna-gtk-shell-proof (G-X11-MENU's clicks outside the menu,
+G-X11-FRAME-ACTIONS' minimize and restore). The isolated diff, on top of
+X11-FRAMES-API-PATCH.diff, is retained in X11-UNMANAGED-API-PATCH.diff;
+the pinned version stays 0.7.0.
+
 Issue #1084 changes src/backend/renderer/utils/wayland.rs: the additive
 RendererSurfaceState::release_imported_shm_buffer sends wl_buffer.release
 for the attached wl_shm buffer once the given renderer context has
@@ -367,9 +480,8 @@ Permanent grab replacement also sends the retiring live IM grab
 `repeat_info(0, 0)` after releasing its state lock. Returned-key forwarding
 does not send a pause or change the live repeat rate. The consumer checks
 the actual pause event and that a later keyboard repeat-settings change
-does not rearm the retired grab. This baseline has no IM weak repeat
-registration; integrations which add one must clear only the retiring
-resource's registration, never a replacement's.
+does not rearm the retired grab. The IM weak repeat registration above is
+cleared only for the retiring resource, never a replacement's.
 
 A standard `grab_keyboard` request from the admitted current IM also
 rechecks actual seat ownership: it cannot replace a non-IM compositor grab.
@@ -416,6 +528,60 @@ stretched and half-texel-shifted draws stay linear and filtered. The
 isolated diff is retained in UNSCALED-NEAREST-PATCH.diff; the pinned
 version stays 0.7.0.
 
+Issues #364 and #588 change src/wayland/drm_syncobj/mod.rs: a commit on a
+surface with a wp_linux_drm_syncobj_surface_v1 is checked as Mutter 51's
+meta_wayland_surface_explicit_sync_validate (meta-wayland-linux-drm-syncobj.c)
+does, and as the protocol's "if and only if" requires: a non-dmabuf buffer
+is unsupported_buffer whether or not points are set; a dmabuf without an
+acquire point is no_acquire_point (upstream let it through), then
+no_release_point; on one timeline acquire must be below release
+(conflicting_points); a point without a buffer is no_buffer (upstream
+called a lone release point no_acquire_point). Only the first error is
+posted. The check is the public pure function commit_error, with
+pending_commit_error reading it from a surface's pending state, so Roost's
+acquire-point pre-commit hook skips commits the check refuses. Unit tests in
+crates/compositor/src/explicit_sync.rs cover every case; real socketpair
+tests in crates/compositor/tests/protocol_gaps.rs cover surface_exists,
+invalid_timeline, unsupported_buffer and no_acquire_point. The isolated
+diff is retained in DRM-SYNCOBJ-PATCH.diff; the pinned version stays 0.7.0.
+
+Issue #503 additionally changes the instanced draws of GlesFrame
+(draw_solid, render_texture, and the custom-program solid draw) in
+src/backend/renderer/gles/mod.rs: each instance's rectangle is two
+triangles sharing its top-left to bottom-right diagonal (the corners of
+the non-instanced path's TRIANGLE_VERTS), drawn with
+DrawArraysInstanced(TRIANGLES, 0, 6, n), instead of a four-vertex
+triangle strip. llvmpipe recognises such a pair as one axis-aligned
+rectangle (lp_setup_vbuf.c tries lp_setup_rect for triangle lists, but
+for strips only with the first-vertex provoking convention, which GL
+does not use) and shades it tile by tile, rather than testing every
+pixel along the diagonal against two triangle edges. Cogl submits its
+rectangles as indexed triangle lists, so Mutter already takes that path.
+Coverage is the same; a scaled (filtered) draw's interpolants come from
+the rectangle setup instead of the triangle setup, which can move a
+filtered channel by one unit at most. On a vkms replica of the paired
+lane's overview phase it cut about 5% of the compositor's CPU (11% in a
+surfaceless llvmpipe micro-benchmark). GL tests in instanced_rect_tests
+(surfaceless Mesa EGL) check the vertex list (two equally wound halves of
+the unit square sharing the diagonal) and that translucent instanced
+rectangles cover each pixel exactly once. The isolated diff is retained
+in INSTANCED-TRIANGLES-PATCH.diff; the pinned version stays 0.7.0.
+
+Issue #503 also changes src/backend/allocator/gbm.rs: the additive
+GbmAllocator::keep_mapped(bool) builder makes every buffer create_buffer
+returns hold a read mapping (gbm_bo_map with GBM_BO_TRANSFER_READ of the
+whole buffer) until it is destroyed; GbmBuffer releases it with
+gbm_bo_unmap before the buffer object itself (field order). Mesa's
+kms_swrast winsys (kms_dri_sw_winsys.c) maps a render target's dumb
+buffer for every llvmpipe scene and unmaps it when its map count returns
+to zero, so each frame faulted in again every page it drew. With a
+mapping held for the buffer's life the renderer's own mapping persists.
+Hardware drivers may copy (detile) a buffer to map it, so the builder is
+off by default and Roost enables it only when GL_RENDERER is a Mesa
+software rasterizer (crates/compositor/src/drm.rs). Buffers from
+create_buffer_with_flags, from_bo and import_to are unchanged. The
+isolated diff is retained in GBM-KEEP-MAPPED-PATCH.diff; the pinned
+version stays 0.7.0.
 Issue #353 changes Cargo.toml (the xwayland feature enables x11rb's xkb
 protocol) and src/xwayland/xwm/mod.rs, additively. X11Wm::select_bell_events
 does what Mutter 51's init_x11_bell does (src/x11/meta-x11-display.c): select
