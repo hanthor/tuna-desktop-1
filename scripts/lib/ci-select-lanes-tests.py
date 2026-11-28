@@ -269,6 +269,19 @@ class Selection(unittest.TestCase):
         # The rest of the compositor keeps the code rule.
         self.assertNotIn("orca-speech", pr("crates/compositor/src/lib.rs", run=0, size=0))
 
+    def test_gdm_reauthentication_always_runs_the_vm_lifecycle(self):
+        # V-LOCK-FAILLOCK is the only gate that runs it against GDM itself;
+        # a change never waits for the round-robin to pick marlin-vm.
+        for path in ("crates/compositor/src/gdm_reauth.rs", "crates/gdm/src/lib.rs",
+                     "crates/gdm/Cargo.toml"):
+            for run in range(len(m.ROTATION)):
+                with self.subTest(path=path, run=run):
+                    self.assertEqual(pr(path, run=run),
+                                     ["desktop-proofs", "gtk-shell",
+                                      "arch-package", "marlin-vm"])
+        self.assertIn("marlin-vm", pr("crates/compositor/src/gdm_reauth.rs",
+                                      "crates/compositor/src/lib.rs", run=0))
+
 
     def test_transition_policy_and_suite_always_run_journey(self):
         for path in ('scripts/lib/transition-package-policy.py',
@@ -343,7 +356,9 @@ class Selection(unittest.TestCase):
 
     def test_tooling_of_other_workflows_runs_no_lane(self):
         for path in ("justfile", "scripts/tuna-corral-journey", "scripts/lib/corral_raw.py",
-                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py"):
+                     "scripts/tuna-variant-qualification", "scripts/lib/vm_release.py",
+                     "scripts/tuna-site", "scripts/lib/tuna-site-tests.py", "site/style.css",
+                     "site/site.js", ".github/workflows/pages.yml"):
             self.assertEqual(pr(path, "docs/x.md", run=3), [], path)
         # Control: a script that is not listed still rotates lanes.
         self.assertIn("gtk-shell", pr("scripts/tuna-journey-helper", run=3))
