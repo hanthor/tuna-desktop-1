@@ -3622,24 +3622,27 @@ sleep 0.7
 # GNOME 51's WindowSwitcher (altTab.js): square items around 128px
 # previews (WINDOW_PREVIEW_SIZE), the app icon over each preview's
 # bottom-right corner (WindowIcon's BinLayout), and one title under the
-# list, the selected window's (WindowSwitcher `highlight`).
-cstate '(.switcher_thumbnail_frames | length) == 4 and all(.switcher_thumbnail_frames[]; .[2] == 128 and .[3] == 128) and (.switcher_thumbnail_windows | length) == 4 and all(.switcher_thumbnail_windows[]; .[2] <= 128 and .[3] <= 128)' "128px window previews" ||
-    { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the window switcher's previews are not GNOME's 128px boxes"; }
-cstate '.switcher_icon_layers == 1 and ([.layers[] | select(.namespace == "tuna-shell-switcher-icons") | .rect] == [.layers[] | select(.namespace == "tuna-shell-switcher") | .rect])' "app icons over the previews" ||
-    { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the app icons are not drawn over the previews in the popup's own layout"; }
-jq -e '
-    def subtree($i): .[$i].depth as $d
-        | [foreach .[$i + 1:][] as $n (true; . and $n.depth > $d; if . then $n else empty end)];
-    . as $all
-    | [range(0; length) | select($all[.].name == "Switch Windows" and $all[.].showing and ($all[.].role == "frame" or $all[.].role == "window"))] as $popups
-    | [$popups[] as $i | $all | subtree($i)[]] as $popup
-    | ([$popup[] | select(.role == "label" and .showing) | .name]) as $titles
-    | ([$popup[] | select(.role == "list item" and .showing)]) as $items
-    | ([$items[] | select(.selected) | .name | sub("^[^:]*: "; "")]) as $picked
-    | ($titles | length) == 1 and $picked == $titles and ($items | length) == 4
-        and all($items[]; .bounds[2] == 140 and .bounds[3] == 140)
-' "$ARTIFACTS/a11y-window-switcher.json" >/dev/null ||
-    { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the window switcher does not show one title, the selected window's, under four square 140px items"; }
+# list, the selected window's (WindowSwitcher `highlight`). The
+# comparison slice runs old binaries that predate this layout.
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    cstate '(.switcher_thumbnail_frames | length) == 4 and all(.switcher_thumbnail_frames[]; .[2] == 128 and .[3] == 128) and (.switcher_thumbnail_windows | length) == 4 and all(.switcher_thumbnail_windows[]; .[2] <= 128 and .[3] <= 128)' "128px window previews" ||
+        { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the window switcher's previews are not GNOME's 128px boxes"; }
+    cstate '.switcher_icon_layers == 1 and ([.layers[] | select(.namespace == "tuna-shell-switcher-icons") | .rect] == [.layers[] | select(.namespace == "tuna-shell-switcher") | .rect])' "app icons over the previews" ||
+        { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the app icons are not drawn over the previews in the popup's own layout"; }
+    jq -e '
+        def subtree($i): .[$i].depth as $d
+            | [foreach .[$i + 1:][] as $n (true; . and $n.depth > $d; if . then $n else empty end)];
+        . as $all
+        | [range(0; length) | select($all[.].name == "Switch Windows" and $all[.].showing and ($all[.].role == "frame" or $all[.].role == "window"))] as $popups
+        | [$popups[] as $i | $all | subtree($i)[]] as $popup
+        | ([$popup[] | select(.role == "label" and .showing) | .name]) as $titles
+        | ([$popup[] | select(.role == "list item" and .showing)]) as $items
+        | ([$items[] | select(.selected) | .name | sub("^[^:]*: "; "")]) as $picked
+        | ($titles | length) == 1 and $picked == $titles and ($items | length) == 4
+            and all($items[]; .bounds[2] == 140 and .bounds[3] == 140)
+    ' "$ARTIFACTS/a11y-window-switcher.json" >/dev/null ||
+        { xdotool keyup Control_L; fail G-WINDOW-SWITCHER "the window switcher does not show one title, the selected window's, under four square 140px items"; }
+fi
 xdotool keyup Control_L
 cstate ".focused != $original" "window switcher commit" || fail G-WINDOW-SWITCHER "releasing Control did not activate the window"
 original="$(jq -r .focused "$CSTATE")"
