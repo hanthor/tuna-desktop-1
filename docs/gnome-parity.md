@@ -225,19 +225,43 @@ does on vkms, for a locked session; see `docs/brightness-contract.md`.
 State `16b-workspace-insertion-placeholder` compares GNOME 51’s native
 insertion handler with an actual held Tuna Desktop preview drag. Both place the
 marker at `[619,102,18,26]` and shift later thumbnails to x=643 and x=692.
-The strip crop `530,96,220,30` has mean channel difference 2.41 and 3.6%
-of pixels above the usual 24-level threshold. The marker crop
-`619,102,18,24` has mean difference 0.69 and 0.0% above threshold; its
-bottom two pixels are excluded because the actual Tuna Desktop drag ghost
-begins there, while the native synthetic handler has no ghost.
+The strip crop `530,96,220,30` has mean channel difference 1.41 and 1.8%
+of pixels above the usual 24-level threshold (2.41 and 3.6% before the
+antialiasing work below). The marker crop `619,102,18,24` has mean
+difference 0.65 and 0.0% above threshold; its bottom two pixels are
+excluded because the actual Tuna Desktop drag ghost begins there, while the
+native synthetic handler has no ghost.
+
+Two causes made Tuna Desktop's strip visibly less antialiased than GNOME's:
+
+- Rounded corners were whole-pixel spans. St draws each corner from a
+  cairo texture (`st-theme-node-drawing.c` `create_corner_pipeline`);
+  `crates/compositor/src/st_corner.rs` rasterizes the same path the way
+  cairo 1.18 does (arc splitting, 0.1px flattening in 24.8 fixed point,
+  non-zero fill over 15 sub-rows), within one level of pycairo. The active
+  thumbnail with its ring (`567,99,49,32`) went from 7.11 / 10.7% to
+  3.57 / 6.1%; `thumbnail_corners_antialias_as_gnome_51` pins GNOME's
+  corner pixels within two levels.
+- Window clones were snapped to whole pixels and sampled with plain linear
+  filtering. Mutter places them fractionally and, below half size, samples
+  a mipmap (`meta-texture-mipmap.c`). `crates/compositor/src/scaled_surface.rs`
+  draws the pixels GL would cover with the matching buffer crop, from a
+  half-size copy with a generated chain kept per surface commit
+  (Smithay `MIPMAP-MINIFY-PATCH.diff`). Thumbnail clones use GNOME's
+  separate horizontal and vertical scale. The inactive thumbnail with a
+  window (`643,102,43,26`) went from 9.72 / 14.8% to 7.29 / 10.0%.
+
+GNOME's clones still look one mip level sharper than this host's llvmpipe
+picks for the same 0.034 scale. A direct GL probe
+(`GL_LINEAR_MIPMAP_NEAREST`, λ 3.9) picks level 4 on both Mesa 25.2.8 and
+the reference's Mesa 26.2.8, so the cause is not the sampler. It stays open.
 
 [Recorded source and metrics](../tests/gnome-reference/workspace-insertion-comparison.json)
 and the [three-row comparison image](../tests/gnome-reference/workspace-insertion-strip.png)
-retain this evidence. Tuna Desktop binaries came from GTK job `111359239198`,
-run `37175952333`, checkout merge `49a70b0` (PR 240 head `ad87517` into
-PR 234 head `bd18c76`). The full GTK proof, including `G-WS-INSERT`,
-passed. Capture with `--workspace-insertion-only` isolates this state
-from screenshot-helper startup and fails if the placeholder is absent.
+retain this evidence, captured with `scripts/tuna-parity-capture` against
+`scripts/tuna-gnome-reference`. `--workspace-insertion-only` gives a
+different window arrangement from the full capture, so the numbers above
+come from the full run.
 
 The XWayland activation journey (#219, closed) additionally checks native GTK
 startup without an XWayland process, the first real X11 app launched from search,

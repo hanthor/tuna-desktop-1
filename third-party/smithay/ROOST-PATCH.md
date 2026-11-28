@@ -670,3 +670,20 @@ bits instead of bits 16 to 47. The emulated Wacom Cintiq 22HD pen and
 pad of D-TABLET (scripts/tuna-drm-smoke) cover it with a GTK 4 client
 and the shell's pad OSD. The isolated diff is retained in
 TABLET-PAD-API-PATCH.diff; the pinned version stays 0.7.0.
+
+Tuna Desktop's antialiasing parity work changes src/backend/renderer/gles/
+(mod.rs, texture.rs) additively: GlesRenderer::generate_mipmaps builds a
+texture's mipmap chain (glGenerateMipmap; OpenGL ES 3.0, or
+GL_OES_texture_npot for sizes that are not powers of two; external textures
+are refused) and marks the texture, and a draw of a marked texture with
+linear minification samples it with GL_LINEAR_MIPMAP_NEAREST. This is
+Mutter 51's MetaTextureMipmap (meta-shaped-texture.c do_paint_content,
+meta-texture-mipmap.c): a window painted below half size is sampled from a
+half-size copy and its chain, rebuilt only after the window commits. The
+compositor keeps those copies (crates/compositor/src/scaled_surface.rs).
+Unmarked textures and unscaled draws are unchanged. GL tests in
+mipmap_tests (surfaceless Mesa EGL) shrink a texture whose thin lines plain
+linear filtering skips (white) and the chain averages (about 239), and
+check that an unscaled draw of a mipmapped texture stays texel for pixel
+(GL_NEAREST). The isolated diff is retained in MIPMAP-MINIFY-PATCH.diff;
+the pinned version stays 0.7.0.

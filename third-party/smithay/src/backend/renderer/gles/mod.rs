@@ -867,6 +867,7 @@ impl ImportMemWl for GlesRenderer {
                             y_inverted: false,
                             size: (width, height).into(),
                             egl_images: None,
+                            mipmapped: Default::default(),
                             destruction_callback_sender: self.destruction_callback_sender.clone(),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
@@ -1037,6 +1038,7 @@ impl ImportMem for GlesRenderer {
                 y_inverted: flipped,
                 size,
                 egl_images: None,
+                mipmapped: Default::default(),
                 destruction_callback_sender: self.destruction_callback_sender.clone(),
             }
         }));
@@ -1183,6 +1185,7 @@ impl ImportEgl for GlesRenderer {
             y_inverted: egl.y_inverted,
             size: egl.size,
             egl_images: Some(egl.into_images()),
+            mipmapped: Default::default(),
             destruction_callback_sender: self.destruction_callback_sender.clone(),
         }));
 
@@ -1226,6 +1229,7 @@ impl ImportDma for GlesRenderer {
                 y_inverted: buffer.y_inverted(),
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
+                mipmapped: Default::default(),
                 destruction_callback_sender: self.destruction_callback_sender.clone(),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
@@ -1842,6 +1846,38 @@ impl GlesRenderer {
             self.egl.make_current()?;
         }
         Ok(func(&self.gl))
+    }
+
+    /// Build the mipmap chain of `texture` from its level 0 (`glGenerateMipmap`).
+    ///
+    /// From then on, a draw of the texture that minifies it with linear filtering samples
+    /// the chain with `GL_LINEAR_MIPMAP_NEAREST`, as Mutter's `MetaTextureMipmap` paints
+    /// scaled-down windows: without it a shrunk texture skips most of its texels and aliases.
+    /// Call again after changing level 0. Needs OpenGL ES 3.0 (or `GL_OES_texture_npot` for a
+    /// size that is not a power of two); external textures have no mipmaps.
+    #[instrument(level = "trace", parent = &self.span, skip_all)]
+    pub fn generate_mipmaps(&mut self, texture: &GlesTexture) -> Result<(), GlesError> {
+        if texture.0.is_external {
+            return Err(GlesError::UnsupportedPixelLayout);
+        }
+        let power_of_two = |v: i32| v > 0 && v & (v - 1) == 0;
+        if self.gl_version < version::GLES_3_0
+            && !(power_of_two(texture.0.size.w) && power_of_two(texture.0.size.h))
+            && !self.extensions.iter().any(|ext| ext == "GL_OES_texture_npot")
+        {
+            return Err(GlesError::GLExtensionNotSupported(&["GL_OES_texture_npot"]));
+        }
+        unsafe {
+            self.egl.make_current()?;
+            self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
+            self.gl.GenerateMipmap(ffi::TEXTURE_2D);
+            self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+        }
+        texture
+            .0
+            .mipmapped
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Compile a custom pixel shader for rendering with [`GlesFrame::render_pixel_shader_to`].
@@ -2766,6 +2802,9 @@ impl GlesFrame<'_, '_> {
                 ffi::TEXTURE_MIN_FILTER,
                 match self.renderer.min_filter {
                     TextureFilter::Nearest => ffi::NEAREST as i32,
+                    TextureFilter::Linear if tex.0.mipmapped.load(std::sync::atomic::Ordering::Acquire) => {
+                        ffi::LINEAR_MIPMAP_NEAREST as i32
+                    }
                     TextureFilter::Linear => ffi::LINEAR as i32,
                 },
             );
@@ -3700,6 +3739,104 @@ mod instanced_rect_tests {
                 i as i32 / size.w,
                 pixel[0]
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mipmap_tests {
+    use super::*;
+    use crate::backend::egl::{native::EGLSurfacelessDisplay, EGLDisplay};
+
+    fn renderer() -> GlesRenderer {
+        let display = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.expect("surfaceless EGL display");
+        let context = EGLContext::new(&display).expect("EGL context");
+        unsafe { GlesRenderer::new(context) }.expect("GLES renderer")
+    }
+
+    /// 64x64 white texels, the fourth column of every 16 black: shrunk to 4x4, a linear
+    /// sample at each pixel centre reads columns 7 and 8 (23 and 24, ...) and never a line.
+    fn lines(renderer: &mut GlesRenderer) -> GlesTexture {
+        let data: Vec<u8> = (0..64)
+            .flat_map(|_| (0..64).map(|x| if x % 16 == 3 { 0 } else { 255 }))
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        renderer
+            .import_memory(&data, Fourcc::Abgr8888, (64, 64).into(), false)
+            .expect("texture upload")
+    }
+
+    /// Draws all of `texture` into a `size` square; returns the red channel and the
+    /// minification filter the draw left on the texture.
+    fn draw(renderer: &mut GlesRenderer, texture: &GlesTexture, size: i32) -> (Vec<u8>, u32) {
+        let mut target: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (size, size).into())
+            .expect("render target");
+        let mut filter = 0i32;
+        {
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            let area = Rectangle::from_size((size, size).into());
+            let mut frame = renderer
+                .render(&mut framebuffer, area.size, Transform::Normal)
+                .unwrap();
+            let src = Rectangle::from_size((64.0, 64.0).into());
+            Frame::render_texture_from_to(
+                &mut frame,
+                texture,
+                src,
+                area,
+                &[area],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+            .expect("draw");
+            unsafe {
+                let gl = &frame.renderer.gl;
+                gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
+                gl.GetTexParameteriv(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, &mut filter);
+                gl.BindTexture(ffi::TEXTURE_2D, 0);
+            }
+            frame.finish().unwrap().wait().unwrap();
+        }
+        let framebuffer = renderer.bind(&mut target).expect("bind");
+        let mapping = renderer
+            .copy_framebuffer(
+                &framebuffer,
+                Rectangle::from_size((size, size).into()),
+                Fourcc::Abgr8888,
+            )
+            .expect("read back");
+        let pixels = renderer.map_texture(&mapping).expect("map");
+        (pixels.chunks_exact(4).map(|p| p[0]).collect(), filter as u32)
+    }
+
+    #[test]
+    fn a_mipmapped_texture_minifies_from_its_chain() {
+        let mut renderer = renderer();
+        let texture = lines(&mut renderer);
+        // Plain linear filtering skips the lines: the picture comes out white.
+        let (red, filter) = draw(&mut renderer, &texture, 4);
+        assert_eq!(filter, ffi::LINEAR);
+        assert!(red.iter().all(|v| *v == 255), "{red:?}");
+        renderer.generate_mipmaps(&texture).expect("mipmaps");
+        // Level 4 is 4x4, each texel the mean of 16 columns, one of them black.
+        let (red, filter) = draw(&mut renderer, &texture, 4);
+        assert_eq!(filter, ffi::LINEAR_MIPMAP_NEAREST);
+        assert!(red.iter().all(|v| (237..=241).contains(v)), "{red:?}");
+    }
+
+    #[test]
+    fn a_mipmapped_texture_drawn_texel_for_pixel_stays_exact() {
+        let mut renderer = renderer();
+        let texture = lines(&mut renderer);
+        renderer.generate_mipmaps(&texture).expect("mipmaps");
+        let (red, filter) = draw(&mut renderer, &texture, 64);
+        assert_eq!(filter, ffi::NEAREST);
+        for row in red.chunks_exact(64) {
+            for (x, v) in row.iter().enumerate() {
+                assert_eq!(*v, if x % 16 == 3 { 0 } else { 255 });
+            }
         }
     }
 }
