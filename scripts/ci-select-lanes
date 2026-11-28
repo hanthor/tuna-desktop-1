@@ -18,13 +18,16 @@ group becomes. A pull_request runs
 what its changed files (`git diff --name-only HEAD^1 HEAD` on the merge
 commit, or --changed) can affect:
 
-- shared CI inputs (this script, the Cargo workspace manifests, vendored
-  third-party crates, the nested-session launcher, the proof session
-  helper and its preflight, and a ci.yml edit
-  outside the lane jobs or to a job that is not a lane) run every lane,
-  gtk-shell-smoke included, so a change to the queue's battery is proven
-  before it reaches the queue; with --base a ci.yml edit to lane jobs runs
-  only those lanes;
+- shared CI inputs (the Cargo workspace manifests, vendored third-party
+  crates, the nested-session launcher, the proof session helper and its
+  preflight, the other scripts/ci-* helpers, and a ci.yml edit outside the
+  lane jobs or to a job that is not a lane) run every lane, gtk-shell-smoke
+  included, so a change to the queue's battery is proven before it reaches
+  the queue; with --base a ci.yml edit to lane jobs runs only those lanes;
+- this script itself adds no lane: check runs its unit tests on every pull
+  request, the merge queue runs the battery it selects, and every lane runs
+  on the push to main (a selector edit used to run every lane, ~2 h of VM
+  and shell lanes for a one-line NO_LANE addition);
 - docs and other non-runtime files (including tooling of other workflows,
   see NO_LANE) add no lane;
 - a lane's own proof script, fixtures or packaging runs that lane, and a
@@ -150,6 +153,10 @@ FULL = [
     "scripts/lib/tuna-proof-session",
     "scripts/lib/tuna-proof-preflight",
 ]
+
+# This script: check runs its tests (scripts/lib/ci-select-lanes-tests.py),
+# so an edit to it selects no lane of its own.
+SELF = "scripts/ci-select-lanes"
 
 PACKAGE_CONSUMERS = ["arch-package", "portal-security", "remote-security",
                      "niri-parity", "marlin-image", "marlin-vm"]
@@ -479,6 +486,9 @@ def select(event, run_number, size, changed, wf_lanes=None):
         if path == WORKFLOW and wf_lanes is not None:
             chosen.update(wf_lanes)
             reasons.append(f"{path} edits only the {', '.join(sorted(wf_lanes)) or 'check/gate'} job(s)")
+            continue
+        if path == SELF:
+            reasons.append(f"{path}: selector edit; check runs its tests, main runs every lane")
             continue
         if matches(path, FULL):
             return list(LANES), f"{path} is shared CI input: every lane"
