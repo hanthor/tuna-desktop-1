@@ -15,8 +15,8 @@
 #   X11 window is IconicState with _NET_WM_STATE_HIDDEN, #1078) only.
 #   --protocols-only runs panel readiness, G-WAYLAND-INFO and the Mutter 51
 #   protocol gates driven by a real client (G-XDG-WM-BASE-7,
-#   G-XDG-FOREIGN-V1, G-WL-FIXES, G-BACKGROUND-BLUR, G-SYNCOBJ; #364, #588)
-#   only.
+#   G-XDG-FOREIGN-V1, G-WL-FIXES, G-BACKGROUND-BLUR, G-SYNCOBJ,
+#   G-XWAYLAND-GRAB; #364, #588) only.
 #   --subsurface-only runs panel readiness and G-SUBSURFACE-STACKING (a
 #   window's subsurfaces stack where the client placed them) only.
 #   --grid-hover-only runs panel readiness, G-GRID-HOVER, G-GRID-REORDER,
@@ -24,6 +24,12 @@
 #   --keyboard-routes-only runs panel readiness and the P-A11Y-02 keyboard
 #   route gates (G-PANEL-MENU-KEYS, G-QS-MENU-KEY, G-NOTIFICATION-KEYS,
 #   G-SCREENSHOT-CTRL-C) only.
+#   --x11-frames-only runs panel readiness, the P-WM-10 X11 frame gates
+#   (G-X11-FRAME, G-X11-FRAME-ACTIONS, G-X11-FRAME-CSD,
+#   G-X11-FRAME-RECOVERY), the P-SY-04 gates for override-redirect X11
+#   windows (G-X11-MENU, G-X11-TOOLTIP), G-RESIZE-BORDER (P-WM-04: the
+#   invisible border a native window is resized from, as an X11 frame is)
+#   and G-SHELL-STABLE only.
 #   --datemenu-only runs panel readiness, G-CLOCK-DAMAGE, the date menu's
 #   gates (G-CAL-OPEN, G-CAL-EVENTS, G-CAL-PREFS, G-CAL-LAUNCH,
 #   G-DATEMENU-WORLD-CLOCKS, G-DATEMENU-WEATHER), its accessibility golden
@@ -186,6 +192,7 @@
 #   G-QS-POWER       the Power Mode tile switches to power saver
 #   G-QS-DARK        the Dark Style tile writes GNOME's color-scheme key
 #   G-QS-EXTERNAL-SYNC  Dark Style / Night Light follow keys written by gsettings
+#   G-QS-AUTOROTATE-HIDDEN  no built-in panel: the Auto Rotate toggle stays hidden
 #   G-QS-DIM-OPAQUE  an open toggle menu dims the grid; the panel stays opaque
 #   G-QS-BRIGHTNESS  the brightness slider sets the backlight via logind
 #   G-QS-VOLUME      the volume slider sets the PipeWire sink volume
@@ -217,6 +224,20 @@
 #   G-X11-APP      XWayland is on by default: an X11 app launched from
 #                  overview search gets DISPLAY and maps a window (#59)
 #   G-X11-INPUT-FOCUS the X server's input focus is the focused X11 window
+#   G-X11-FRAME    an X11 window is reparented into a tuna-x11-frames frame
+#                  by Mutter's handshake (_MUTTER_NEEDS_FRAME,
+#                  _MUTTER_FRAME_FOR): _NET_FRAME_EXTENTS, the title and
+#                  GNOME's button-layout in a GTK header bar drawn above
+#                  the client, focused and backdrop (P-WM-10, #1034)
+#   G-X11-FRAME-ACTIONS the frame's title bar moves the window with the
+#                  pointer, maximizes and restores on double click, resizes
+#                  from its edge, opens the window menu, and its Close
+#                  button closes the client
+#   G-X11-FRAME-CSD a client-decorated X11 window and its override-redirect
+#                  popover get no frame; its own shadow is not the window
+#   G-X11-FRAME-RECOVERY killing tuna-x11-frames leaves X11 windows mapped
+#                  bare and taking input; the restarted client frames them
+#                  again
 #   G-X11-ICONIC a minimized X11 window is WM_STATE IconicState with
 #                  _NET_WM_STATE_HIDDEN, and NormalState without once restored
 #   G-SUBSURFACE-STACKING a subsurface placed above its window shows over
@@ -639,6 +660,7 @@ PROTOCOLS_ONLY=0
 SUBSURFACE_ONLY=0
 GRID_HOVER_ONLY=0
 KEYBOARD_ROUTES_ONLY=0
+X11_FRAMES_ONLY=0
 DATEMENU_ONLY=0
 SEARCH_LEAK_ONLY=0
 WINDOW_LEAK_ONLY=0
@@ -691,6 +713,7 @@ while [ $# -gt 0 ]; do
         --tray-only) TRAY_ONLY=1; only_mode "$1"; shift ;;
         --grid-hover-only) GRID_HOVER_ONLY=1; only_mode "$1" no-examples; shift ;;
         --keyboard-routes-only) KEYBOARD_ROUTES_ONLY=1; only_mode "$1" no-media-source; shift ;;
+        --x11-frames-only) X11_FRAMES_ONLY=1; only_mode "$1" source-build no-media-source no-examples; shift ;;
         --datemenu-only) DATEMENU_ONLY=1; only_mode "$1" source-build no-media-source no-examples no-camera-policy; shift ;;
         --search-leak-only) SEARCH_LEAK_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --window-leak-only) WINDOW_LEAK_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
@@ -1210,6 +1233,9 @@ pass G-GRID-ON-DEMAND "no grid tiles on the window picker or after close; a held
 . "$ROOT/scripts/lib/tuna-a11y-focus-proof.sh"
 . "$ROOT/scripts/lib/tuna-notify-lock-proof.sh"
 . "$ROOT/scripts/lib/tuna-keyboard-routes-proof.sh"
+. "$ROOT/scripts/lib/tuna-x11-frames-proof.sh"
+. "$ROOT/scripts/lib/tuna-x11-unmanaged-proof.sh"
+. "$ROOT/scripts/lib/tuna-resize-border-proof.sh"
 . "$ROOT/scripts/lib/tuna-datemenu-proof.sh"
 . "$ROOT/scripts/lib/tuna-search-leak-proof.sh"
 . "$ROOT/scripts/lib/tuna-window-leak-proof.sh"
@@ -1742,7 +1768,9 @@ if [ "$INSTALLED_PACKAGE" = 0 ] && [ "$ONLY_NO_MEDIA_SOURCE" = 0 ] &&
     MEDIA_SOURCE=1
 fi
 if [ "$INSTALLED_PACKAGE" = 0 ] && [ -z "${TUNA_PROOF_BIN_DIR:-}" ]; then
-    cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host
+    # tuna-x11-frames sits beside the compositor, which runs it for X11
+    # windows' title bars (G-X11-FRAME).
+    cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames
     if [ "$ONLY_NO_EXAMPLES" = 0 ]; then
         cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor --example icon-probe
         cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor --example shortcut-inhibit-client
@@ -1753,6 +1781,9 @@ if [ "$INSTALLED_PACKAGE" = 0 ] && [ -z "${TUNA_PROOF_BIN_DIR:-}" ]; then
         cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor --example tuna-subsurface-client
     fi
 fi
+# The frames client starts through the proof's launcher, which
+# G-X11-FRAME-RECOVERY holds while it reads the windows bare.
+x11f_launcher
 # The compositor and the shell share this log from one file description.
 # Truncate first (a fresh log each run, as before), then append: O_APPEND
 # keeps each process's write() contiguous, so concurrent lines can only
@@ -2073,7 +2104,16 @@ x11_iconic_gate() {
     cstate ".focused != null and (.focused as \$f | $iconic_before | index(\$f) == null)" "X11 probe focused" ||
         fail G-X11-ICONIC "the X11 probe never took focus"
     iconic_id="$(jq -r .focused "$CSTATE")"
-    iconic_window="$(DISPLAY="$x11_display" xdotool search --name '^Tuna Iconic Probe$' | head -1)"
+    # Its frame (P-WM-10) carries the same title and has no WM_STATE: the
+    # client is the window of that name which is no frames-client frame.
+    iconic_window=""
+    for iconic_candidate in $(DISPLAY="$x11_display" xdotool search --name '^Tuna Iconic Probe$'); do
+        if DISPLAY="$x11_display" xprop -id "$iconic_candidate" _MUTTER_FRAME_FOR 2>/dev/null | grep -q 'window id'; then
+            continue
+        fi
+        iconic_window="$iconic_candidate"
+        break
+    done
     [ -n "$iconic_window" ] || fail G-X11-ICONIC "the X11 probe's window was not found"
     x11_iconic_state Normal mapped ||
         fail G-X11-ICONIC "the mapped X11 window is not NormalState without _NET_WM_STATE_HIDDEN"
@@ -2220,6 +2260,98 @@ syncobj_gate() {
     protocol_probe G-SYNCOBJ syncobj-unoffered
     pass G-SYNCOBJ "without timeline syncobjs the compositor refuses explicit sync as Mutter does ($syncobj_why) and no client finds wp_linux_drm_syncobj_manager_v1"
 }
+
+# G-XWAYLAND-GRAB (P-SY-09): an X11 client's XGrabKeyboard, which rootless
+# Xwayland turns into zwp_xwayland_keyboard_grab_v1, takes every key, the
+# Super key included, only when Mutter 51's meta_xwayland_grab_is_granted
+# allows it: WM_CLASS in Mutter's built-in list (remote-viewer and the
+# other viewers), the user's xwayland-grab-access-rules, or the client's
+# _XWAYLAND_MAY_GRAB_KEYBOARD. A remote viewer that grabs receives a real
+# Super tap and the overview stays shut; Super+Escape hands the shortcuts
+# back; a window outside the list grabs in vain and Super opens the
+# overview. The probe's keys are in protocol-xwayland-grab-<instance>.log.
+xgrab_start() {
+    xgrab_log="$ARTIFACTS/protocol-xwayland-grab-$1.log"
+    DISPLAY="$x11_display" "$COMPANIONS/protocol-probe" xwayland-grab "$1" "$2" --state "$CSTATE" \
+        >"$xgrab_log" 2>&1 &
+    XGRAB_PID=$!
+    xgrab_end=$(($(date +%s) + 30))
+    xgrab_window=
+    while [ -z "$xgrab_window" ]; do
+        if ! kill -0 "$XGRAB_PID" 2>/dev/null || [ "$(date +%s)" -gt "$xgrab_end" ]; then
+            kill "$XGRAB_PID" 2>/dev/null || true
+            xgrab_why="$(grep -m1 '^FAIL' "$xgrab_log" || true)"
+            fail G-XWAYLAND-GRAB "${xgrab_why:-the $1 probe never grabbed the keyboard}"
+        fi
+        sleep 0.3
+        xgrab_window="$(sed -n 's/^grabbed \([0-9][0-9]*\)$/\1/p' "$xgrab_log")"
+    done
+}
+xgrab_stop() {
+    kill "$XGRAB_PID" 2>/dev/null || true
+    cstate "(.windows | any(.app_id == \"$1\")) | not" "$1 probe gone" ||
+        fail G-XWAYLAND-GRAB "the $1 probe's window outlived it"
+}
+# The compositor's verdict ($1: granted or denied) on the probe's grab.
+xgrab_verdict() {
+    for _ in $(seq 1 50); do
+        grep -q "tuna-compositor: xwayland: keyboard grab $1 for window $xgrab_window " "$LOG" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+# Tap Super; succeed once the probe's window received its release
+# (keycode 133: evdev KEY_LEFTMETA through the session's keymap).
+xgrab_super_reaches_probe() {
+    xgrab_seen="$(grep -c '^release 133$' "$xgrab_log" || true)"
+    xdotool key Super_L
+    for _ in $(seq 1 25); do
+        [ "$(grep -c '^release 133$' "$xgrab_log" || true)" -gt "$xgrab_seen" ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+# The overview stays shut for two seconds.
+xgrab_overview_stays_shut() {
+    for _ in $(seq 1 10); do
+        jq -e '.overview_open | not' "$CSTATE" >/dev/null 2>&1 || return 1
+        sleep 0.2
+    done
+}
+xgrab_overview_opens_and_closes() {
+    cstate '.overview_open' "$1" 10 || return 1
+    xdotool key Escape
+    cstate '(.overview_open | not) and .overview_progress == 0' "overview closed after $1" 10
+}
+xwayland_grab_gate() {
+    cstate '.x11_display != null' "xwayland" 30 || fail G-XWAYLAND-GRAB "XWayland display never advertised"
+    x11_display="$(jq -r '.x11_display' "$CSTATE")"
+
+    xgrab_start remote-viewer Remote-viewer
+    xgrab_verdict granted ||
+        fail G-XWAYLAND-GRAB "the compositor never granted remote-viewer's XGrabKeyboard (in Mutter's built-in list)"
+    xgrab_super_reaches_probe ||
+        fail G-XWAYLAND-GRAB "Super never reached the remote viewer holding the keyboard grab"
+    xgrab_overview_stays_shut ||
+        fail G-XWAYLAND-GRAB "Super opened the overview over the remote viewer's granted grab"
+    xgrab_restored="$(grep -c 'tuna-compositor: shortcuts restored' "$LOG" || true)"
+    xdotool key super+Escape
+    xgrab_overview_stays_shut || fail G-XWAYLAND-GRAB "Super+Escape opened the overview"
+    [ "$(grep -c 'tuna-compositor: shortcuts restored' "$LOG" || true)" -gt "$xgrab_restored" ] ||
+        fail G-XWAYLAND-GRAB "Super+Escape did not restore the shortcuts"
+    xdotool key Super_L
+    xgrab_overview_opens_and_closes "Super after Super+Escape" ||
+        fail G-XWAYLAND-GRAB "after Super+Escape, Super did not open and Escape close the overview"
+    xgrab_stop Remote-viewer
+
+    xgrab_start xterm XTerm
+    xgrab_verdict denied || fail G-XWAYLAND-GRAB "the compositor gave no verdict on xterm's XGrabKeyboard"
+    xdotool key Super_L
+    xgrab_overview_opens_and_closes "Super over a refused grab" ||
+        fail G-XWAYLAND-GRAB "Super did not open and Escape close the overview over xterm's refused grab"
+    xgrab_stop XTerm
+    pass G-XWAYLAND-GRAB "remote-viewer's XGrabKeyboard is granted (Mutter's built-in list): a real Super reaches it and the overview stays shut until Super+Escape; XTerm's is refused and Super opens the overview"
+}
 protocol_gaps_gates() {
     protocol_probe G-XDG-WM-BASE-7 xdg-wm-base-7
     pass G-XDG-WM-BASE-7 "xdg_wm_base 7: a maximized window is tiled and constrained on every edge; a version 6 bind gets the tiled states alone"
@@ -2229,6 +2361,7 @@ protocol_gaps_gates() {
     pass G-WL-FIXES "wl_fixes 1 destroys a registry and the client's connection carries on"
     background_blur_gate
     syncobj_gate
+    xwayland_grab_gate
 }
 
 # G-SUBSURFACE-STACKING: a window's subsurfaces stack where the client
@@ -2729,6 +2862,19 @@ if [ "$GRID_HOVER_ONLY" = 1 ]; then
     shell_stable_gate
     exit 0
 fi
+if [ "$X11_FRAMES_ONLY" = 1 ]; then
+    cstate '.active_workspace != null and .locked == false' "X11 frames desktop ready" ||
+        fail G-X11-FRAME "desktop never became ready"
+    # Let the startup cover settle before frames are read.
+    sleep 3
+    x11_frames_proof
+    x11_unmanaged_proof
+    # The same invisible-border hit-test for a native window.
+    resize_border_proof
+    grep -q panicked "$LOG" && fail G-NOPANIC "panic in nested log"
+    shell_stable_gate
+    exit 0
+fi
 if [ "$PANEL_DASH_ONLY" = 1 ]; then
     cstate '.active_workspace != null and .locked == false' "panel and dash desktop ready" ||
         fail "G-PANEL-LAYOUT$PANEL_DASH_SUFFIX" "desktop never became ready"
@@ -3023,7 +3169,12 @@ if command -v Xwayland >/dev/null 2>&1; then
             fail G-X11-DEMAND "XIM connected before an application needed X11"
         fi
     fi
-    pass G-X11-DEMAND "native GTK and IBus startup advertise sockets without an XWayland or XIM process"
+    # The frames client is an X11 client too: none before the first window,
+    # not even its launcher.
+    if pgrep -P "$COMPOSITOR_PID" -x "tuna-x11-frames|${X11F_LAUNCH##*/}" >/dev/null; then
+        fail G-X11-DEMAND "the X11 frames client started before an application needed X11"
+    fi
+    pass G-X11-DEMAND "native GTK and IBus startup advertise sockets without an XWayland, XIM or frames-client process"
 fi
 windows_overview_gates
 
@@ -3185,6 +3336,13 @@ xdotool mouseup 1
 cstate ".windows[] | select(.app_id == \"tuna-test-beta\") | .rect[2] == $bw" "untiled" ||
     fail G-TILE-PREVIEW "the window tiled after leaving the edge"
 pass G-TILE-PREVIEW "dragging to the left edge shows GNOME's tile preview; leaving the edge drops it"
+
+# The invisible border around a client-decorated window takes the pointer
+# (P-WM-04, #1079). The comparison slice runs old binaries that predate
+# it.
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    resize_border_proof
+fi
 
 # The comparison slice runs old binaries that predate these preferences.
 if [ "$GRID_CANCEL_ONLY" != 1 ]; then
@@ -5653,6 +5811,18 @@ qs_tile_checked "$ARTIFACTS/a11y-qs-external-b.json" "Night Light" false ||
 [ "$(gsettings get org.gnome.desktop.interface color-scheme)" = "'prefer-dark'" ] ||
     fail G-QS-EXTERNAL-SYNC "following the key wrote it back"
 pass G-QS-EXTERNAL-SYNC "Dark Style and Night Light follow color-scheme and night-light-enabled written outside the tile"
+# GNOME 51 autoRotate.js: Auto Rotate shows only while DisplayConfig's
+# PanelOrientationManaged is true (built-in panel + accelerometer + touch
+# mode). The nested output is no built-in panel, so even with the
+# touchscreen schema installed the toggle must not show.
+gsettings list-keys org.gnome.settings-daemon.peripherals.touchscreen 2>/dev/null |
+    grep -qx orientation-lock ||
+    echo "G-QS-AUTOROTATE-HIDDEN: touchscreen schema not installed; checking hidden anyway" >&2
+if jq -e 'any(.[]; .name == "Auto Rotate" and .role == "toggle button" and .showing)' \
+    "$ARTIFACTS/a11y-qs-external-b.json" >/dev/null; then
+    fail G-QS-AUTOROTATE-HIDDEN "Auto Rotate shows without a managed built-in panel"
+fi
+pass G-QS-AUTOROTATE-HIDDEN "without a built-in panel the Auto Rotate toggle stays hidden, as GNOME's does"
 # GNOME Settings' slider path: write the key, then NightLightPreview
 # forces it even though Night Light is off. The compositor's own
 # org.gnome.SettingsDaemon.Color must ease the applied Temperature
@@ -6238,12 +6408,30 @@ if command -v Xwayland >/dev/null 2>&1 && command -v xeyes >/dev/null 2>&1; then
         done
         [ -n "$old_xim_pid" ] || fail G-X11-RESTART "XIM did not start after actual X11 readiness"
     fi
+    # The frames client (P-WM-10) is this server's client: it goes with
+    # the server and a fresh one serves the next.
+    old_frames_pid=""
+    for _ in $(seq 1 30); do
+        old_frames_pid="$(pgrep -P "$COMPOSITOR_PID" -x tuna-x11-frames || true)"
+        [ -n "$old_frames_pid" ] && break
+        sleep 0.2
+    done
+    [ -n "$old_frames_pid" ] || fail G-X11-RESTART "the X11 frames client did not start after actual X11 readiness"
     kill "$x11_pid"
     cstate 'all(.windows[]; .app_id != "XEyes")' "old X11 windows removed" 10 || fail G-X11-RESTART "stale X11 model survived server loss"
     cstate '.x11_ready' "bounded compatibility restart" 15 || fail G-X11-RESTART "server did not restart"
     [ "$(jq -c '[.windows[] | .id] | sort' "$CSTATE")" = "$native_ids" ] || fail G-X11-RESTART "native windows changed across restart"
     restarted_pid="$(pgrep -P "$COMPOSITOR_PID" -x Xwayland)"
     [ "$restarted_pid" != "$x11_pid" ] || fail G-X11-RESTART "old compatibility process remained"
+    for _ in $(seq 1 30); do
+        new_frames_pid="$(pgrep -P "$COMPOSITOR_PID" -x tuna-x11-frames || true)"
+        [ -n "$new_frames_pid" ] && [ "$new_frames_pid" != "$old_frames_pid" ] && break
+        sleep 0.2
+    done
+    if [ -z "$new_frames_pid" ] || [ "$new_frames_pid" = "$old_frames_pid" ]; then
+        fail G-X11-RESTART "the X11 frames client did not restart for the fresh X11 server"
+    fi
+    ! kill -0 "$old_frames_pid" 2>/dev/null || fail G-X11-RESTART "old X11 frames client survived server loss"
     if [ -n "$old_xim_pid" ]; then
         for _ in $(seq 1 30); do
             new_xim_pid="$(pgrep -P "$COMPOSITOR_PID" -x ibus-x11 || true)"
@@ -6257,7 +6445,8 @@ if command -v Xwayland >/dev/null 2>&1 && command -v xeyes >/dev/null 2>&1; then
     fi
     env DISPLAY="$x11_display" xeyes >/dev/null 2>&1 &
     cstate '.focused_app_id == "XEyes" and .x11_ready' "reconnected X11 client" 15 || fail G-X11-RESTART "client did not reconnect on the same reserved display"
-    pass G-X11-RESTART "server loss removes compatibility windows, preserves native IDs and accepts a new client on the same display"
+    cstate '.windows[] | select(.app_id == "XEyes") | .x11_framed' "reconnected X11 client framed" 15 || fail G-X11-RESTART "the fresh X11 frames client did not frame the reconnected client"
+    pass G-X11-RESTART "server loss removes compatibility windows, preserves native IDs, restarts the frames client and accepts a new client on the same display"
     pass G-X11-APP "the first X11 app launched from search gets DISPLAY $x11_display and maps"
     # An app without a matching desktop file supplies its window icon.
     x11_window="$(DISPLAY="$x11_display" xdotool search --class XEyes | head -1)"
@@ -6313,7 +6502,16 @@ EOF
     XEV_PID=$!
     cstate ".focused != null and (.focused as \$f | $x11_before | index(\$f) == null)" "xev focused" ||
         fail G-X11-INPUT-FOCUS "xev never took model focus"
-    xev_window="$(DISPLAY="$x11_display" xdotool search --name '^Event Tester$' | head -1)"
+    # Its frame (P-WM-10) carries the same title: the client is the window
+    # of that name which is no frames-client frame.
+    xev_window=""
+    for xev_candidate in $(DISPLAY="$x11_display" xdotool search --name '^Event Tester$'); do
+        if DISPLAY="$x11_display" xprop -id "$xev_candidate" _MUTTER_FRAME_FOR 2>/dev/null | grep -q 'window id'; then
+            continue
+        fi
+        xev_window="$xev_candidate"
+        break
+    done
     x_focus=""
     for _ in $(seq 1 25); do
         x_focus="$(DISPLAY="$x11_display" xdotool getwindowfocus 2>/dev/null || true)"
@@ -6326,6 +6524,12 @@ EOF
     kill "$XEV_PID" 2>/dev/null || true
     pass G-X11-INPUT-FOCUS "X input focus is the focused X11 window $xev_window"
     x11_iconic_gate
+    # Server-side frames for X11 windows (P-WM-10, #1034). They close their
+    # own probes and restore button-layout, so the tray gate after them
+    # starts from the same session.
+    x11_frames_proof
+    # Menus and tooltips: override-redirect X11 windows (P-SY-04, #1076).
+    x11_unmanaged_proof
     tray_x11_gate
 else
     echo "tuna-gtk-shell-proof: G-X11-APP skipped (no Xwayland or xeyes)"

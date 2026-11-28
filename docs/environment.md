@@ -52,6 +52,7 @@ in `/proc/<pid>/environ` and know what overriding them does.
 | `XDG_SESSION_TYPE` | `tuna-session`, for the compositor | Always `wayland`. A TTY login starts with `tty`. | `crates/compositor/src/bin/tuna-session.rs:69-73` |
 | `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `DISPLAY` | compositor (DRM/KMS only), for the systemd user manager and D-Bus activation | Imported with `systemctl --user set-environment` and `UpdateActivationEnvironment` so that portals and activated services find the session. `DISPLAY` is imported empty, then set to Xwayland's display once it is ready. A nested session never changes the host's activation environment. | `crates/compositor/src/session_services.rs:52-61`, `crates/compositor/src/session_services.rs:218-240`, `crates/compositor/src/session_services.rs:403-423` |
 | `GDK_DEBUG`, `ADW_DISABLE_PORTAL` | `tuna-shell-gtk`, for itself | The shell turns off GTK's and libadwaita's own portal use. Apps it launches get the values the shell started with. | `crates/shell-gtk/src/portal_opt_out.rs:20-33` |
+| `GSK_RENDERER`, `GDK_BACKEND`, `GDK_DEBUG`, `ADW_DISABLE_PORTAL` | `tuna-x11-frames`, for itself | The X11 frames client draws with Cairo, uses GDK's X11 backend whatever `GDK_BACKEND` the session set, and turns off GTK's and libadwaita's portal use as the shell does. It reads `DISPLAY` and starts no other program. | `crates/x11-frames/src/main.rs:120-130` |
 
 ## Debugging and trace output
 
@@ -60,8 +61,8 @@ session and the journal under GDM (see
 [session operations](session-operations.md#logs)). None of them logs typed
 text, passwords or window titles.
 
-The compositor, shell, shell-host/IBus bridge, wallpaper loader and SVG helper
-assemble each stderr record (including its newline) before one
+The compositor, shell, shell-host/IBus bridge, wallpaper loader, SVG helper and
+X11 frames client assemble each stderr record (including its newline) before one
 `stderr().lock().write_all`. Each crate has a small `stderr_record` helper;
 a crate-root `eprintln!` macro sends existing diagnostics through it, including
 the bridge's formatted fields that previously became partial-line writes.
@@ -166,7 +167,7 @@ start. They have no effect on an installed session.
 | `TUNA_MEDIA_FIXTURE_ROOT`, `TUNA_MEDIA_BARRIER_HELPER` | Fixture directory and helper script for `scripts/tuna-media-completion-proof`. | `crates/shell-gtk/src/media_keys.rs:537`, `crates/shell-gtk/src/media_keys.rs:662` |
 | `TUNA_NATIVE_NODE`, `TUNA_NATIVE_SERIAL`, `TUNA_NATIVE_COOKIE`, `TUNA_NATIVE_MUTED`, `TUNA_NATIVE_EXPECTED` | Inputs to the PipeWire privacy test's child process. | `crates/shell-gtk/src/privacy.rs:1725-1730` |
 | `TUNA_A11Y_TEST_SCHEMA_DIR`, `TUNA_A11Y_RECEIPT` | Schema fixture and receipt file for `scripts/tuna-gtk-accessibility-proof`. | `crates/shell-gtk/src/accessibility.rs:381`, `crates/shell-gtk/src/accessibility.rs:439` |
-| `TUNA_SCREENSHOT_LIFECYCLE_RECEIPT` | Receipt file the screenshot UI test writes when it passes. | `crates/shell-gtk/src/screenshot_ui.rs:1141-1146` |
+| `TUNA_SCREENSHOT_LIFECYCLE_RECEIPT` | Receipt file the screenshot UI test writes when it passes. | `crates/shell-gtk/src/screenshot_ui.rs:1657-1663` |
 | `TUNA_XIM_PROBE_OWNER_FIXTURE`, `TUNA_XIM_PROBE_PID_FILE` | IBus XIM ownership test fixture. | `crates/compositor/src/ime.rs:391-402` |
 | `GSETTINGS_BACKEND` | Two shell tests check for `memory`. | `crates/shell-gtk/src/accessibility.rs:286`, `crates/shell-gtk/src/lockdown.rs:499` |
 | `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` | The admitted GTK tests check that they run on a private session bus and X display, with no Wayland connection. | `crates/shell-gtk/src/notify.rs:1892-1895`, `crates/shell-gtk/src/osd.rs:400-405` |
@@ -253,7 +254,7 @@ a private `XDG_RUNTIME_DIR`; it unsets `DISPLAY`, `WAYLAND_DISPLAY`,
 | `TUNA_LOCAL_SRC` | `packaging/arch/PKGBUILD:5-7`, `:65-70` | Build the Arch package from this checkout instead of fetching the release tag: `TUNA_LOCAL_SRC="$PWD" makepkg -f --dir packaging/arch`. |
 | `TUNA_PKG`, `TUNA_PKG_SHA256` | `packaging/marlin/Containerfile:18-26` | Build arguments (`--build-arg`), not environment variables: the Arch package file to layer into the Marlin image, and its checksum. |
 | `TUNA_CI_ONLY` | `packaging/marlin/vm-lane/tuna-vm-constraints-build:4` | Must be `1`; stops the CI-only VM pointer-constraint client build from running anywhere else. |
-| `TUNAOS_GDM_DEFAULT_ROOT`, `TUNAOS_GDM_SESSIONS_ROOT`, `TUNAOS_GDM_THEME_ROOT` | `packaging/marlin/vm-lane/tunaos/tuna-gdm-*.sh`, `tuna-hide-other-sessions.sh` | Root directory prefix the VM-lane GDM helpers write under, so tests can run them on a scratch tree. |
+| `TUNAOS_GDM_DEFAULT_ROOT`, `TUNAOS_GDM_SESSIONS_ROOT`, `TUNAOS_TUNA_GREETER_ROOT` | `packaging/marlin/vm-lane/tunaos/tuna-gdm-default-session.sh`, `tuna-hide-other-sessions.sh`, `tuna-greeter.sh` | Root directory prefix the VM-lane GDM helpers write under, so tests can run them on a scratch tree. |
 
 ### Proof scripts
 

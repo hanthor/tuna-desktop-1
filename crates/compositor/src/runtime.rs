@@ -67,7 +67,9 @@ mod color;
 mod display;
 mod input_capture;
 mod motion;
+mod orientation;
 mod osk;
+mod touch;
 
 /// Display-rate loop pacing: while anything moves, dispatch blocks at
 /// most this long, so animations step near 60 Hz and the loop never
@@ -1000,6 +1002,7 @@ pub struct Runtime {
     motion_queue: crate::motion_coalesce::MotionCoalescer,
     /// Keys GNOME's on-screen keyboard holds down (#349).
     osk: osk::RuntimeOsk,
+    touch: touch::RuntimeTouch,
     /// An Escape press cancelled a client drag; its repeats and release
     /// belong to that cancel, not to the overview or a client.
     dnd_escape_held: bool,
@@ -1046,9 +1049,6 @@ pub struct Runtime {
     /// hardware session only, #356).
     #[cfg(feature = "drm")]
     privacy_screen_settings: Option<crate::privacy_screen_settings::PrivacyScreenSettings>,
-    /// Configured transform per connector (Settings/monitors.xml):
-    /// the sensor overrides these live but never rewrites them.
-    manual_transforms: std::collections::HashMap<String, u32>,
     /// What org.gnome.Mutter.DisplayConfig reports (#340), shared with
     /// the D-Bus thread, and the key it was last published at.
     display_share: std::sync::Arc<crate::display_config::DisplayShare>,
@@ -1134,6 +1134,10 @@ pub struct Runtime {
     x11_display: Option<u32>,
     #[cfg(feature = "xwayland")]
     x11_icon_reader: crate::x11_icons::Reader,
+    /// The X11 frames client (P-WM-10): GTK title bars for X11 windows,
+    /// started once the X11 window manager is ready.
+    #[cfg(feature = "xwayland")]
+    x11_frames: crate::x11_frames::X11Frames,
     /// Real-time anchor of the last input event. Input stamps live on
     /// the backend event clock while idle is measured here, so each
     /// tick evaluates the lock in the input base as
@@ -1354,11 +1358,6 @@ impl Runtime {
                             && crate::layer::exclusive_popup_keyboard_layer(&rt.state).is_none();
                         let corner_layout = rt.state.hot_corner_outputs();
                         rt.triggers.set_pressure_only(true);
-                        let touch = matches!(
-                            event,
-                            smithay::backend::input::InputEvent::TouchDown { .. }
-                                | smithay::backend::input::InputEvent::TouchMotion { .. }
-                        );
                         let (inputs, from) = match &mut rt.backend {
                             Backend::Drm(drm) => {
                                 drm.set_hot_corner_active(corners_active);
@@ -1371,7 +1370,7 @@ impl Runtime {
                         // session captures before anything else sees it.
                         let inputs = rt.route_input_capture(inputs, from);
                         for input in inputs {
-                            let input = if touch { rt.unzoom_touch(input) } else { input };
+                            let input = rt.unzoom_touch(input);
                             if let ManagerInput::Button {
                                 button,
                                 pressed: false,
@@ -1398,7 +1397,7 @@ impl Runtime {
                         let tablet_events = match &mut rt.backend {
                             Backend::Drm(drm) => {
                                 rt.tablet_settings
-                                    .want(drm.tablet_settings_wanted(), Instant::now());
+                                    .want(drm.peripheral_settings_wanted(), Instant::now());
                                 drm.take_tablet_events()
                             }
                             Backend::Winit(_) => Vec::new(),
@@ -1407,6 +1406,9 @@ impl Runtime {
                             rt.on_tablet_input(event);
                         }
                         rt.pad_osd_tick();
+                        // Touch mode follows hotplug and the tablet-mode
+                        // switch; Mutter's managed panel follows it.
+                        rt.sync_orientation_seat();
                         // The manager has the final say (a locked pointer
                         // stays put), but only after queued motion reaches it.
                         // Until then DRM owns the accumulated position; using
@@ -1708,6 +1710,9 @@ impl Runtime {
                         calloop::channel::Event::Msg(Request::Windows { directory, reply }) => {
                             let _ = reply.send(rt.capture_selector_windows(&directory));
                         }
+                        calloop::channel::Event::Msg(Request::Outputs { directory, reply }) => {
+                            let _ = reply.send(rt.capture_outputs(&directory));
+                        }
                         calloop::channel::Event::Msg(Request::Flash { area, reply }) => {
                             let valid = !rt.is_locked()
                                 && rt.state.outputs.iter().any(|out| {
@@ -1848,6 +1853,8 @@ impl Runtime {
             x11_display: None,
             #[cfg(feature = "xwayland")]
             x11_icon_reader: crate::x11_icons::Reader::new(),
+            #[cfg(feature = "xwayland")]
+            x11_frames: crate::x11_frames::X11Frames::new(),
             overview_search: false,
             overview_app_grid: false,
             overview_drag: None,
@@ -1877,6 +1884,7 @@ impl Runtime {
             input_aids: aids::RuntimeAids::default(),
             motion_queue: crate::motion_coalesce::MotionCoalescer::new(),
             osk: osk::RuntimeOsk::default(),
+            touch: touch::RuntimeTouch::default(),
             dnd_escape_held: false,
             dnd_overview: Default::default(),
             orca: crate::orca::Reader::new(&session.socket_name, a11y_keyboard.clone()),
@@ -1893,7 +1901,6 @@ impl Runtime {
             night_light: crate::night_light::NightLightController::new(night_light_share.clone()),
             color: color_share.clone(),
             colord,
-            manual_transforms: Default::default(),
             display_share,
             display_published: None,
             display_configs: Default::default(),
@@ -2038,17 +2045,12 @@ impl Runtime {
                     #[cfg(feature = "drm")]
                     Backend::Drm(_) => return,
                 };
-                let touch = matches!(
-                    event,
-                    smithay::backend::input::InputEvent::TouchDown { .. }
-                        | smithay::backend::input::InputEvent::TouchMotion { .. }
-                );
                 for input in translate_input(event, area) {
-                    let input = if touch {
-                        self.unzoom_touch(input)
-                    } else {
-                        input
-                    };
+                    if matches!(input, ManagerInput::TouchDown { .. }) {
+                        // winit cannot list devices: a touch proves one.
+                        self.manager.set_touch_capability(&mut self.state, true);
+                    }
+                    let input = self.unzoom_touch(input);
                     self.on_backend_input(input);
                 }
             }
@@ -2057,20 +2059,28 @@ impl Runtime {
     }
 
     /// A touch point lands on what the screen magnifier shows under the
-    /// finger (#349), and the zoom holds still under it rather than
-    /// chasing the pointer the touch moves. Pointer devices stay in
-    /// unmagnified coordinates, as in GNOME: their sprite is drawn
-    /// where the position maps, so clicks already hit what it shows.
-    fn unzoom_touch(&mut self, input: ManagerInput) -> ManagerInput {
+    /// finger (#349). Pointer devices stay in unmagnified coordinates, as
+    /// in GNOME: their sprite is drawn where the position maps, so clicks
+    /// already hit what it shows.
+    fn unzoom_touch(&self, input: ManagerInput) -> ManagerInput {
+        if !self.magnifier.config().active() {
+            return input;
+        }
+        let unzoom = |magnifier: &crate::magnifier::MagnifierState, pos: Point<f64, Logical>| {
+            let (x, y) = magnifier.unzoom((pos.x, pos.y));
+            Point::from((x, y))
+        };
         match input {
-            ManagerInput::Motion { pos, time } if self.magnifier.config().active() => {
-                let (x, y) = self.magnifier.unzoom((pos.x, pos.y));
-                self.magnifier.hold_pointer((x, y));
-                ManagerInput::Motion {
-                    pos: (x, y).into(),
-                    time,
-                }
-            }
+            ManagerInput::TouchDown { slot, pos, time } => ManagerInput::TouchDown {
+                slot,
+                pos: unzoom(&self.magnifier, pos),
+                time,
+            },
+            ManagerInput::TouchMotion { slot, pos, time } => ManagerInput::TouchMotion {
+                slot,
+                pos: unzoom(&self.magnifier, pos),
+                time,
+            },
             other => other,
         }
     }
@@ -2214,6 +2224,7 @@ impl Runtime {
         #[cfg(feature = "drm")]
         self.performance_trace.cancel();
         self.reset_input_aid_ownership();
+        self.reset_touch_ownership();
         // Nothing the session's keyboard held stays down under the lock.
         self.release_osk_keys();
         if let Some(monitor) = &self.a11y_keyboard {
@@ -2418,6 +2429,7 @@ impl Runtime {
     fn release_lock(&mut self) {
         self.flush_motion();
         self.reset_input_aid_ownership();
+        self.reset_touch_ownership();
         if let Some(monitor) = &self.a11y_keyboard {
             monitor.set_locked(false);
         }
@@ -2664,6 +2676,11 @@ impl Runtime {
         {
             return;
         }
+        // GNOME Shell's stage gestures see every touch first (capture
+        // phase); one that recognizes owns the fingers until they lift.
+        if self.touch_gesture_input(&input) {
+            return;
+        }
         if self.is_locked() {
             // Locking ends the session's action mode mid-swipe: GNOME's
             // trackers interrupt back to where they began
@@ -2732,6 +2749,11 @@ impl Runtime {
             return;
         }
         if !self.overlay.visible {
+            // Compositor-drawn overview previews take touch as Shell
+            // actors do.
+            if self.touch_overview_input(&input) {
+                return;
+            }
             // An open menu (an xdg popup holding the grab) takes Escape
             // first, as GNOME's menus do: it closes the menu and the
             // overview stays.
@@ -3195,26 +3217,46 @@ impl Runtime {
                 .map(|w| w.id)
                 .filter(|id| self.manager.is_above(*id))
                 .collect::<Vec<_>>(),
-            "windows": self.manager.overview_windows().iter().map(|w| serde_json::json!({
-                "id": w.id,
-                "app_id": app_of(w.id),
-                "introspect_eligible": self.manager.is_introspect_eligible(w.id),
-                "x11_window_id": self.manager.x11_window_id(w.id),
-                // `_NET_WM_ICON_GEOMETRY`, the X11 client's minimize target.
-                "client_icon_geometry": self.manager.client_icon_geometry(w.id)
-                    .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
-                "parent_window_id": self.manager.transient_parent(w.id),
-                "application_window_id": self.manager.application_window(w.id),
-                "icon": model.window(w.id).and_then(|w| w.icon.clone()),
-                "workspace": w.workspace,
-                "rect": [w.geometry.loc.x, w.geometry.loc.y, w.geometry.size.w, w.geometry.size.h],
-                // The committed buffer, client shadows included (GNOME's buffer rect).
-                "buffer_rect": self.manager.surface_of(w.id).and_then(|s| {
-                    let size = crate::windows::buffer_size(&s)?;
-                    let origin = crate::popup::surface_origin(&s, w.geometry.loc);
-                    Some([origin.x, origin.y, size.w, size.h])
-                }),
-            })).collect::<Vec<_>>(),
+            "windows": self.manager.overview_windows().iter().map(|w| {
+                // An X11 window's frame (P-WM-10); all three null for a
+                // native window.
+                let x11_frame = self.manager.x11_frame_state(w.id);
+                let surface = self.manager.surface_input_state(w.id);
+                serde_json::json!({
+                    // The window's surface, shadow included (null while
+                    // it has no buffer: an X11 window whose frame just
+                    // came or went), and the bounding box of its input
+                    // region (null: none set, the whole surface takes
+                    // input).
+                    "surface_rect": surface.map(|(rect, _)| rect),
+                    "input_rect": surface.and_then(|(_, input)| input),
+                    "id": w.id,
+                    "app_id": app_of(w.id),
+                    "introspect_eligible": self.manager.is_introspect_eligible(w.id),
+                    "x11_window_id": self.manager.x11_window_id(w.id),
+                    // `_NET_WM_ICON_GEOMETRY`, the X11 client's minimize target.
+                    "client_icon_geometry": self.manager.client_icon_geometry(w.id)
+                        .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
+                    // Whether a frames-client frame holds the window.
+                    "x11_framed": x11_frame.map(|(framed, _, _)| framed),
+                    // Its visible borders: left, right, top, bottom.
+                    "x11_frame_extents": x11_frame.map(|(_, extents, _)| extents),
+                    // The X11 window carrying the surface: `rect` grown
+                    // by the invisible borders (shadow, resize handles).
+                    "x11_buffer_rect": x11_frame.map(|(_, _, buffer)| buffer),
+                    "parent_window_id": self.manager.transient_parent(w.id),
+                    "application_window_id": self.manager.application_window(w.id),
+                    "icon": model.window(w.id).and_then(|w| w.icon.clone()),
+                    "workspace": w.workspace,
+                    "rect": [w.geometry.loc.x, w.geometry.loc.y, w.geometry.size.w, w.geometry.size.h],
+                    // The committed buffer, client shadows included (GNOME's buffer rect).
+                    "buffer_rect": self.manager.surface_of(w.id).and_then(|s| {
+                        let size = crate::windows::buffer_size(&s)?;
+                        let origin = crate::popup::surface_origin(&s, w.geometry.loc);
+                        Some([origin.x, origin.y, size.w, size.h])
+                    }),
+                })
+            }).collect::<Vec<_>>(),
             "previews": previews,
             "thumbnails": thumbnails,
             "workspace_placeholder": scene.as_ref().and_then(|s| s.placeholder).map(|(at, r)| serde_json::json!({
@@ -3248,12 +3290,7 @@ impl Runtime {
                         .panel_surfaces
                         .iter()
                         .find(|r| r.surface == *surface)?;
-                    let size = self
-                        .state
-                        .layer_shell_state
-                        .layer_surfaces()
-                        .find(|s| s.wl_surface() == surface)
-                        .and_then(|s| s.current_state().size)?;
+                    let size = crate::layer::placed_size(&self.state, surface)?;
                     Some(serde_json::json!({
                         "namespace": record.namespace,
                         "rect": [x, y, size.w, size.h],
@@ -3288,6 +3325,28 @@ impl Runtime {
         });
         // Bottom-to-top stacking and GNOME's live focus policy (P-WM-09).
         doc["stacking"] = serde_json::json!(self.manager.stacking_order());
+        // Override-redirect X11 windows (menus, tooltips), bottom to top:
+        // drawn, never in `windows` or `stacking` (P-SY-04). `rect` is
+        // where the X server has the window, `owner` the window it shows
+        // with, `shown` whether it is on screen now.
+        #[cfg(feature = "xwayland")]
+        let x11_unmanaged = self
+            .manager
+            .x11_unmanaged_state()
+            .into_iter()
+            .map(|(xid, rect, owner, shown, kind)| {
+                serde_json::json!({
+                    "x11_window_id": xid,
+                    "rect": [rect.loc.x, rect.loc.y, rect.size.w, rect.size.h],
+                    "owner": owner,
+                    "shown": shown,
+                    "type": kind,
+                })
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "xwayland"))]
+        let x11_unmanaged = Vec::<serde_json::Value>::new();
+        doc["x11_unmanaged"] = x11_unmanaged.into();
         let focus_policy = self.manager.focus_policy();
         doc["focus_policy"] = serde_json::json!({
             "focus_mode": focus_policy.mode.as_str(),
@@ -3373,6 +3432,8 @@ impl Runtime {
             })
             .collect::<serde_json::Map<_, _>>()
             .into();
+        doc["orientation"] = self.orientation_diagnostics();
+        doc["touch"] = self.touch_diagnostics();
         doc["color"] = self.color_diagnostics();
         let motion = self.input_settings.motion;
         doc["motion_policy"] = serde_json::json!(motion.level.as_str());
@@ -3447,6 +3508,16 @@ impl Runtime {
                     |field| serde_json::json!({ "purpose": field.purpose, "hints": field.hints }),
                 )
         };
+        // gnome-shell's keyboard window slide (#349): which window the
+        // keyboard moved up, by id and frame, for the OSK proof.
+        doc["osk_window_slide"] = match self.manager.osk_slide_window() {
+            Some(id) if !self.is_locked() => serde_json::json!({
+                "window": id,
+                "y": self.manager.geometry(id).map(|g| g.loc.y),
+                "easing": self.manager.osk_slide_running(),
+            }),
+            _ => serde_json::Value::Null,
+        };
         // Owned proof diagnostics only: no credentials, prompts or typed input.
         doc["auth_owner"] = if std::env::var_os("TUNA_LOCK_TRACE").is_some() {
             serde_json::json!({ "outer_pending": self.unlock_worker.is_some(),
@@ -3482,6 +3553,7 @@ impl Runtime {
         #[cfg(feature = "drm")]
         if let Backend::Drm(drm) = &self.backend {
             doc["tablets"] = drm.tablets_introspect();
+            doc["touchscreens"] = drm.touchscreens_introspect();
         }
         let doc = crate::grid_trace::operation(&self.state, "state_serialize", || doc.to_string());
         publisher.publish(doc);
@@ -4290,6 +4362,67 @@ impl Runtime {
                 y: rect.loc.y,
                 width: rect.size.w,
                 height: rect.size.h,
+                path,
+            });
+        }
+        shots
+    }
+
+    /// GNOME's stage screenshot as the screenshot UI freezes it
+    /// (screenshot.js `screenshot_stage_to_content`), one picture per
+    /// output so the shell can lay one `UIMonitorBin` and screen
+    /// selector over each: every output in layout order, rendered at its
+    /// own scale and saved into `directory`, with its global logical
+    /// rectangle and whether it is the primary. Never while locked.
+    pub fn capture_outputs(
+        &mut self,
+        directory: &std::path::Path,
+    ) -> Vec<crate::screenshot::OutputShot> {
+        if self.is_locked() || crate::screenshot::private_directory(directory).is_err() {
+            return Vec::new();
+        }
+        let primary = self.state.primary_output_name();
+        let entries: Vec<_> = self
+            .state
+            .outputs
+            .iter()
+            .map(|e| (e.name.clone(), e.loc, e.size))
+            .collect();
+        let mut shots = Vec::new();
+        for (index, (name, loc, size)) in entries.into_iter().enumerate() {
+            let (connector, scale): (Option<String>, f64) = match &self.backend {
+                // The nested window is the one output.
+                Backend::Winit(_) if index > 0 => continue,
+                Backend::Winit(_) => (None, self.scale),
+                #[cfg(feature = "drm")]
+                Backend::Drm(drm) => {
+                    let Some(out) = drm.outputs.iter().find(|o| o.enabled && o.name == name) else {
+                        continue;
+                    };
+                    (Some(name.clone()), out.scale)
+                }
+            };
+            let Some((w, h, rgba)) = self.render_pixels(
+                connector.as_deref(),
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                // The UI shows the frozen screen without the pointer,
+                // as GNOME's stage screenshot leaves it out.
+                false,
+            ) else {
+                continue;
+            };
+            let path = directory.join(format!("output-{index}.png"));
+            if crate::screenshot::save_png(&path, w as u32, h as u32, &rgba).is_err() {
+                continue;
+            }
+            shots.push(crate::screenshot::OutputShot {
+                primary: primary.as_deref() == Some(name.as_str()),
+                name,
+                x: loc.0,
+                y: loc.1,
+                width: size.w,
+                height: size.h,
+                scale,
                 path,
             });
         }
@@ -5235,11 +5368,8 @@ impl Runtime {
             crate::mutter::ToLoop::SensorSample {
                 present,
                 orientation,
-            } => {
-                self.orientation.sensor_present = present;
-                self.orientation.sensor = orientation;
-                self.apply_orientation_policy();
-            }
+                claimed,
+            } => self.on_sensor_sample(present, orientation, claimed),
             crate::mutter::ToLoop::ApplyMonitors {
                 config,
                 method,
@@ -5309,13 +5439,7 @@ impl Runtime {
         else {
             return;
         };
-        let Some(size) = self
-            .state
-            .layer_surfaces()
-            .into_iter()
-            .find(|s| *s.wl_surface() == surface)
-            .and_then(|s| s.current_state().size)
-        else {
+        let Some(size) = crate::layer::placed_size(&self.state, &surface) else {
             return;
         };
         if x >= size.w || y >= size.h {
@@ -5391,60 +5515,10 @@ impl Runtime {
         if let Backend::Drm(drm) = &mut self.backend {
             drm.apply_input_settings(&settings);
         }
-        // Orientation lock (#345): stop sensor rotation live (and tell
-        // the sensor thread to release its claim, as mutter does).
-        if self.orientation.lock != settings.orientation_lock {
-            self.orientation.lock = settings.orientation_lock;
-            self.orientation_share
-                .set_inhibited(settings.orientation_lock);
-            self.apply_orientation_policy();
-        }
+        // Orientation lock (#345): tracking stops (the sensor thread
+        // releases its claim, as mutter does); the rotation stays.
+        self.set_orientation_lock(settings.orientation_lock);
         self.input_settings = settings;
-    }
-
-    /// Recompute sensor management and rotate unlocked built-in panels
-    /// to the accelerometer reading (live only: manual transforms in
-    /// monitors.xml are never rewritten). Called on every sensor
-    /// sample and every orientation-lock change.
-    fn apply_orientation_policy(&mut self) {
-        let entries = self.state.output_entries();
-        let has_builtin = entries
-            .iter()
-            .any(|(name, _, _, _)| crate::orientation::is_builtin_panel(name));
-        self.orientation_share
-            .set_managed(self.orientation.managed(has_builtin));
-        #[cfg(feature = "drm")]
-        {
-            let wants: Vec<(String, u32)> = entries
-                .iter()
-                .filter(|(name, _, _, _)| crate::orientation::is_builtin_panel(name))
-                .map(|(name, _, _, _)| {
-                    let manual = self.manual_transforms.get(name).copied().unwrap_or(0);
-                    (name.clone(), self.orientation.effective(name, manual))
-                })
-                .collect();
-            if let Backend::Drm(drm) = &mut self.backend {
-                for (name, want) in wants {
-                    let Some(out) = drm.outputs.iter_mut().find(|o| o.name == name) else {
-                        continue;
-                    };
-                    if out.transform == want {
-                        continue;
-                    }
-                    out.transform = want;
-                    out.output.change_current_state(
-                        None,
-                        Some(crate::orientation::smithay_transform(want)),
-                        None,
-                        None,
-                    );
-                    let (lw, lh) = out.logical_size();
-                    self.state
-                        .add_output(&name, Some(out.output.clone()), lw, lh);
-                    eprintln!("tuna-compositor: orientation: {name} rotated to transform {want}");
-                }
-            }
-        }
     }
 
     /// Each output's current picture (`None`: the nested window), for
@@ -5606,6 +5680,7 @@ impl Runtime {
             || self.manager.workspace_slide().running()
             || self.manager.strip_animating()
             || self.manager.size_changes().in_flight()
+            || self.manager.osk_slide_running()
             || self.manager.window_lifecycle().running()
             || self.manager.modal_dim().running()
             || self.cursor.animating(clock)
@@ -5733,6 +5808,18 @@ impl Runtime {
                 .filter(|_| self.state.xwm.is_some())
             {
                 due(retry.saturating_duration_since(now));
+            }
+            // The frames client's restart gate and its offers of unframed
+            // windows, and the end of a window's wait for its frame.
+            let frame_deadline = self.manager.x11_frame_deadline();
+            if let Some(ms) = self
+                .x11_frames
+                .next_wake_ms(system_now, frame_deadline.is_some())
+            {
+                due(Duration::from_millis(ms));
+            }
+            if let Some(deadline) = frame_deadline {
+                due(deadline.saturating_duration_since(now));
             }
         }
         if let Some(ms) = self
@@ -6262,6 +6349,10 @@ impl Runtime {
         if let Some(ime) = &mut self.ime {
             ime.set_ready_x11_display(ready_x11_display);
         }
+        // The frames client is an X11 client too, and X11 windows keep
+        // their title bars while the session is locked.
+        #[cfg(feature = "xwayland")]
+        self.x11_frames_tick(ready_x11_display);
         // Overview focus follows the hub flag (shell commands and
         // runtime triggers converge here); the next reconcile parks
         // or restores keyboard focus.
@@ -6379,6 +6470,8 @@ impl Runtime {
                 if let Some(ime) = &mut self.ime {
                     ime.set_ready_x11_display(None);
                 }
+                self.x11_frames.set_ready_x11_display(None);
+                self.manager.set_x11_frames_client(false);
                 self.manager.clear_x11_windows(&mut self.state);
                 self.x11_icon_reader.reset();
                 self.xwayland.disconnected(now);
@@ -6565,7 +6658,7 @@ impl Runtime {
         }
         #[cfg(feature = "drm")]
         if let (Some(snapshot), Backend::Drm(drm)) = (snapshot, &mut self.backend) {
-            drm.set_tablet_settings(snapshot);
+            drm.set_peripheral_settings(snapshot);
             self.pad_osd_tick();
         }
     }
@@ -6806,10 +6899,32 @@ impl Runtime {
         }
     }
 
+    /// Supervise the X11 frames client (P-WM-10) and serve it: publish the
+    /// title-bar settings its header bars read as XSETTINGS, and offer it
+    /// the windows that still want a frame (see [`crate::x11_frames`]).
+    #[cfg(feature = "xwayland")]
+    fn x11_frames_tick(&mut self, ready_x11_display: Option<u32>) {
+        let now_ms = crate::state::system_millis();
+        self.x11_frames.set_ready_x11_display(ready_x11_display);
+        self.x11_frames.poll(now_ms);
+        self.manager
+            .set_x11_frames_client(self.x11_frames.running());
+        let Some(xwm) = self.state.xwm.as_ref() else {
+            return;
+        };
+        let window_waits = self.manager.x11_frame_deadline().is_some();
+        if self.x11_frames.offer_due(now_ms, window_waits) {
+            if let Err(error) = xwm.request_frames() {
+                eprintln!("tuna-compositor: x11 frames: offer refused: {error}");
+            }
+        }
+    }
+
     /// GNOME's focus policy (P-WM-09): install a completed settings read,
     /// then repick the pointer window (a crossing without motion) and run
-    /// the pointer-rest and auto-raise timers. Native reads stay on the
-    /// owned GIO worker; a missing schema keeps GNOME 51's defaults.
+    /// the pointer-rest and auto-raise timers. The same read carries the
+    /// Xwayland grab access rules. Native reads stay on the owned GIO
+    /// worker; a missing schema keeps GNOME 51's defaults.
     fn focus_policy_tick(&mut self) {
         let now = Instant::now();
         let raw = self.wm_preferences.poll(now);
@@ -6828,11 +6943,18 @@ impl Runtime {
         }
         if let Some(raw) = raw {
             let mut policy = self.manager.focus_policy();
-            policy.apply(&raw);
+            policy.apply(&raw.focus);
             self.manager.set_focus_policy(policy);
-            if let Some(ms) = raw.check_alive_timeout_ms {
+            if let Some(ms) = raw.focus.check_alive_timeout_ms {
                 self.manager.set_check_alive_timeout(ms);
             }
+            #[cfg(feature = "xwayland")]
+            self.state
+                .set_xwayland_grab_access_rules(crate::xwayland_grab::AccessRules::new(
+                    raw.xwayland_grab_access_rules
+                        .as_deref()
+                        .unwrap_or_default(),
+                ));
         }
         if !self.is_locked() {
             self.manager.repick_pointer_window(&mut self.state);
@@ -7274,7 +7396,7 @@ impl Runtime {
                             .chain(wellbeing.bits())
                             .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
                             .collect(),
-                        groups: FrameSignature::groups(&passes),
+                        groups: FrameSignature::groups(&passes, Rectangle::from_size(size)),
                     };
                     let mut roots: Vec<_> =
                         crate::frame_timing::drawn_roots(&self.state, &self.manager, locked)
@@ -7495,6 +7617,18 @@ impl Runtime {
                 let owner = |at: &smithay::utils::Point<i32, Logical>| {
                     rects.iter().position(|r| r.contains(*at)).unwrap_or(0)
                 };
+                // What clients are owed counts per output: a frame request
+                // repaints the output drawing its surface, not every one.
+                let mut drawn_anywhere: Vec<_> =
+                    drawn.iter().map(|(surface, _)| surface.clone()).collect();
+                if locked {
+                    drawn_anywhere.extend(self.state.lock_surfaces());
+                }
+                let refresh_work = crate::frame_timing::RefreshWork {
+                    roots: &timing_roots,
+                    drawn: &drawn_anywhere,
+                    throttled: &throttled,
+                };
                 let mut queued = false;
                 let mut owed = false;
                 let mut cursor_presented = false;
@@ -7667,7 +7801,7 @@ impl Runtime {
                             .chain(wellbeing.bits())
                             .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
                             .collect(),
-                        groups: FrameSignature::groups(&passes),
+                        groups: FrameSignature::groups(&passes, Rectangle::from_size(logical)),
                     };
                     let presented_cursor = crate::cursor::presented_surface(
                         &cursor,
@@ -7682,8 +7816,7 @@ impl Runtime {
                         .chain(lock_surface.clone())
                         .chain(presented_cursor.clone())
                         .collect();
-                    let timing_work =
-                        crate::frame_timing::pending_output_work(&timing_roots, &mine, &throttled);
+                    let timing_work = refresh_work.owed_by(&mine, index == 0);
                     if !crate::native_repaint::needs_repaint(
                         out.last_frame.as_ref(),
                         &signature,
@@ -8817,9 +8950,22 @@ fn scene_elements(
                 .map(|e| (elements.len(), e, 1.0)),
         );
     }
+    // Unmanaged X11 windows (menus, tooltips) sit above every window and
+    // the shell's Top layer (the top bar), below its Overlay layer, where
+    // GNOME Shell stacks Mutter's top window group (windows/unmanaged.rs).
+    #[cfg(feature = "xwayland")]
+    let mut unmanaged = manager.x11_unmanaged_entries();
     // Layer shell above windows: panel strip, then overview, each with
     // its popups (toolkit popovers hang off layer surfaces).
-    for (surface, (x, y), _) in crate::layer::layer_layout(state) {
+    for (surface, (x, y), layer) in crate::layer::layer_layout(state) {
+        #[cfg(feature = "xwayland")]
+        if layer == smithay::wayland::shell::wlr_layer::Layer::Overlay {
+            for (surface, rect) in unmanaged.drain(..) {
+                tree(renderer, &mut elements, &surface, rect.loc, 1.0, 1.0);
+            }
+        }
+        #[cfg(not(feature = "xwayland"))]
+        let _ = layer;
         tree(renderer, &mut elements, &surface, (x, y).into(), 1.0, 1.0);
         for popup in crate::popup::placed_popups(&surface, (x, y).into(), false) {
             tree(
@@ -8839,6 +8985,10 @@ fn scene_elements(
                     .map(|e| (elements.len(), e, 1.0)),
             );
         }
+    }
+    #[cfg(feature = "xwayland")]
+    for (surface, rect) in unmanaged {
+        tree(renderer, &mut elements, &surface, rect.loc, 1.0, 1.0);
     }
     // `elements` accumulates bottom-to-top (windows, then
     // background-to-overlay layers); Smithay 0.7 draws the first
@@ -9405,6 +9555,10 @@ fn send_surface_scales(state: &State, manager: &WindowManager) {
             send(&surface, state.scale_for(geometry));
         }
     }
+    #[cfg(feature = "xwayland")]
+    for (surface, rect) in manager.x11_unmanaged_entries() {
+        send(&surface, state.scale_for(rect));
+    }
     for (surface, (x, y), _) in crate::layer::layer_layout(state) {
         send(
             &surface,
@@ -9828,7 +9982,12 @@ fn input_time(input: &ManagerInput) -> u64 {
         | ManagerInput::Axis { time, .. }
         | ManagerInput::SwipeBegin { time, .. }
         | ManagerInput::SwipeUpdate { time, .. }
-        | ManagerInput::SwipeEnd { time, .. } => u64::from(time),
+        | ManagerInput::SwipeEnd { time, .. }
+        | ManagerInput::TouchDown { time, .. }
+        | ManagerInput::TouchMotion { time, .. }
+        | ManagerInput::TouchUp { time, .. }
+        | ManagerInput::TouchFrame { time }
+        | ManagerInput::TouchCancel { time } => u64::from(time),
         ManagerInput::RelativeMotion { utime, .. } => utime / 1000,
     }
 }

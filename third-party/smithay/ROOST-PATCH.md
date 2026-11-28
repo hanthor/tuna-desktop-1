@@ -224,6 +224,21 @@ drm-smoke's D-LEASE leases the vkms connector through it with a real
 client. The isolated diff is retained in DRM-LEASE-PATCH.diff; the pinned
 version stays 0.7.0.
 
+Issue #345 additionally changes src/input/touch/grab.rs,
+src/input/touch/mod.rs and src/wayland/selection/data_device/device.rs
+so a touch drag-and-drop can start from any finger, as in Mutter
+(meta_wayland_seat_get_grab_info looks through every touch sequence).
+Upstream accepts only the serial of the touch grab itself, i.e. the first
+finger. TouchGrab gains sequence_start_data(serial), defaulting to None,
+and TouchHandle::sequence_start_data matches the grab's own serial or asks
+the grab; wl_data_device.start_drag uses it and starts the touch DnD from
+that sequence's slot, focus and location. Upstream's touch cancel also
+skipped every sequence whose events had been framed, so a cancel after
+wl_touch.frame (always the case with hardware) reached no client; it now
+cancels every focused sequence, still once per wl_touch for one cancel
+(meta_wayland_touch_cancel). The isolated diff is retained in
+TOUCH-SEQUENCE-API-PATCH.diff; the pinned version stays 0.7.0.
+
 Issue #495 adds `_NET_WM_ICON_GEOMETRY` to src/xwayland/xwm/mod.rs and
 surface.rs. X11Surface reads it at map and on PropertyNotify (reported as
 the new WmWindowProperty::IconGeometry) and exposes it as
@@ -327,6 +342,90 @@ and `subsurface_place` in meta-wayland-subsurface.c. A missing child in
 the parent's list likewise returns an error instead of unwrapping.
 The real-client regression in crates/compositor/tests/popups.rs covers
 both requests and confirms another client is still served afterward.
+
+Issue #1034 changes src/xwayland/xwm/mod.rs and surface.rs for server-side
+frames of X11 windows, with the X11 protocol of Mutter 51's frames client
+(mutter src/x11/meta-x11-frame.c, events.c, window-x11.c; src/frames/). The
+frame handling is additive: without a frames client, and for a compositor
+that never calls set_needs_frame, a window is wrapped, mapped, configured
+and unmapped as before, with one correction found while proving the frames
+against a live Xwayland. The bare wrapper is created with the client's depth
+and visual (create_wrapper; a window of another depth than the root gets
+the client's colormap and a border pixel): in a wrapper of the root's depth
+the X server composited a 32-bit client without alpha, so a client-decorated
+GTK window showed an opaque black box where its shadow is transparent. New atoms:
+_MUTTER_NEEDS_FRAME, _MUTTER_FRAME_FOR, _MUTTER_FRAME_EXTENTS,
+_GTK_FRAME_EXTENTS, _NET_FRAME_EXTENTS,
+_GTK_SHOW_WINDOW_MENU and _NET_CLOSE_WINDOW; _NET_SUPPORTED lists the last
+four of them, as Mutter's set_supported_hint does, because GTK draws
+client-side shadows only with _GTK_FRAME_EXTENTS supported and asks for the
+window menu only with _GTK_SHOW_WINDOW_MENU supported.
+X11Surface::set_needs_frame is meta_window_ensure_frame and
+meta_window_destroy_frame. A MapRequest for a window whose _MUTTER_FRAME_FOR
+names a managed window that wants a frame adopts it
+(meta_window_x11_set_frame_xwindow): the client is reparented from the bare
+wrapper into the frame at the extents offset, the wrapper is destroyed, and
+the frame becomes mapped_window_id, so WL_SURFACE_SERIAL on the frame
+associates the Wayland surface. Such a window is never passed to
+map_window_request; its own handle from new_window is retired through
+destroyed_window. The frame's borders are read as meta_frame_query_borders
+reads them and re-read on PropertyNotify; X11Surface::frame_extents returns
+them (or, without a frame, the window's own _GTK_FRAME_EXTENTS as invisible
+borders), with the Mutter rectangle conversions on the new FrameExtents and
+FrameBorder types. X11Surface::configure and geometry keep meaning the
+window that carries the surface; under a frame the client is placed inside
+it at the extents offset, _NET_FRAME_EXTENTS is published on the client, and
+_NET_WM_STATE is mirrored onto the frame. A client keeps its size when a
+frame is adopted or lost: the buffer rectangle grows or shrinks by the
+borders around the same frame rectangle origin
+(FrameExtents::bare_rect_to_buffer_rect, buffer_rect_to_bare_rect), as
+Mutter grows the frame around the client; a change of borders before the
+map was granted does the same, and afterwards keeps the buffer rectangle
+until the compositor lays the window out. A managed client is always mapped
+inside what it is mapped onto (adopt_frame and unframe map it after the
+reparent): the save-set's own MapWindow for a client handed back to the
+root is redirected to this window manager as a MapRequest for a window it
+already manages, and the client would stay unmapped in its new wrapper and
+in its next frame. The frame's own ConfigureRequest is answered with a
+synthetic ConfigureNotify. _NET_WM_STATE, WM_CHANGE_STATE
+and _NET_WM_MOVERESIZE messages are accepted for the client or its frame
+(X11Surface::is_message_target); XwmHandler gains close_request
+(_NET_CLOSE_WINDOW), show_window_menu_request (_GTK_SHOW_WINDOW_MENU) and
+frame_changed, each with a default body. Reparents by the window manager
+are told from withdrawals by an unmaps_pending count, as in Mutter. Two
+things differ from Mutter because an unframed window lives in a wrapper
+here, not on the root: when the frames client dies and the X server's
+save-set returns a client to the root, the window is wrapped bare again in
+place (Mutter unmanages and re-manages it), and X11Wm::request_frames
+re-announces unframed windows to a frames client that started after they
+were wrapped (_MUTTER_NEEDS_FRAME again plus a synthetic root
+ConfigureNotify, which the tracker treats like a configured root child).
+The frame keeps the wrapper's event mask (SubstructureNotify,
+SubstructureRedirect, PropertyChange) instead of Mutter's EVENT_MASK, since
+structure events of root children already arrive through the root.
+_NET_WM_ALLOWED_ACTIONS and _NET_WM_SYNC_REQUEST_COUNTER on the frame are
+not handled. Pure tests of the border arithmetic, the property parsing and
+the frame-id message predicate are in crates/compositor/src/xwayland.rs
+(frame_tests). The handshake itself needs a live X server and frames
+client; no cargo test covers it. The nested session's X11 frame gates do
+(scripts/tuna-gtk-shell-proof G-X11-FRAME, G-X11-FRAME-ACTIONS,
+G-X11-FRAME-CSD, G-X11-FRAME-RECOVERY, G-X11-RESTART), against a real
+Xwayland and tuna-x11-frames. The isolated diff is retained in
+X11-FRAMES-API-PATCH.diff; the pinned version stays 0.7.0.
+
+Issues #1076 and #1078 additionally change src/xwayland/xwm/mod.rs and
+surface.rs, additively. X11Wm::pointer_grabbed says whether an X11 client
+holds an active pointer grab (an open menu): a GrabPointer on the window
+manager's own never-mapped window answers AlreadyGrabbed when another
+client holds the pointer and NotViewable otherwise (dix GrabDevice tests
+them in that order), so the request never takes a grab. Roost uses it to
+hand a press outside every Xwayland surface to the X server while an
+override-redirect window shows, so the grabbing client learns of the click
+that dismisses its menu. The live paths are gated
+by scripts/tuna-gtk-shell-proof (G-X11-MENU's clicks outside the menu,
+G-X11-FRAME-ACTIONS' minimize and restore). The isolated diff, on top of
+X11-FRAMES-API-PATCH.diff, is retained in X11-UNMANAGED-API-PATCH.diff;
+the pinned version stays 0.7.0.
 
 Issue #1084 changes src/backend/renderer/utils/wayland.rs: the additive
 RendererSurfaceState::release_imported_shm_buffer sends wl_buffer.release
@@ -460,6 +559,19 @@ crates/compositor/src/explicit_sync.rs cover every case; real socketpair
 tests in crates/compositor/tests/protocol_gaps.rs cover surface_exists,
 invalid_timeline, unsupported_buffer and no_acquire_point. The isolated
 diff is retained in DRM-SYNCOBJ-PATCH.diff; the pinned version stays 0.7.0.
+
+Issues #364 and #89 change src/xwayland/xwm/mod.rs and surface.rs: the XWM
+interns `_XWAYLAND_MAY_GRAB_KEYBOARD` and records a client message of that
+type for a known window (data.l[0] non-zero allows, zero revokes), read with
+the additive `X11Surface::xwayland_may_grab_keyboard`. This is Mutter 51's
+`xwayland-may-grab-keyboard` window property, set from the same client
+message in src/x11/events.c; `meta_xwayland_grab_is_granted` grants a
+zwp_xwayland_keyboard_grab_v1 to such a window unless a deny rule matches.
+Smithay's xwayland_keyboard_grab module is used unchanged (its global is
+already visible to the Xwayland client only); Roost overrides its grab
+handler. The real Xwayland test in crates/compositor/src/xwayland_grab.rs
+sends the message from an X11 client. The isolated diff is retained in
+XWAYLAND-MAY-GRAB-PATCH.diff; the pinned version stays 0.7.0.
 
 Issue #503 additionally changes the instanced draws of GlesFrame
 (draw_solid, render_texture, and the custom-program solid draw) in

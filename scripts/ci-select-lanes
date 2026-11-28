@@ -28,10 +28,13 @@ commit, or --changed) can affect:
 - docs and other non-runtime files (including tooling of other workflows,
   see NO_LANE) add no lane;
 - a lane's own proof script, fixtures or packaging runs that lane, and a
-  packaged conffile (share/pam.d/) runs journey's lifecycle and every
-  package consumer; so does a scripts/tests/ file that the lane's job runs
-  (OWNED below; WorkflowSync.test_lane_run_tests_select_their_lane keeps it
-  complete). Tests only the check job runs add no lane;
+  packaged conffile (share/pam.d/) or the login screen's packaged unit and
+  drop-in (share/systemd/user/tuna-greeter.service, share/greeter/) runs
+  journey's lifecycle, the core lanes and every package consumer; so does a
+  scripts/tests/ file that the lane's job runs (OWNED below;
+  WorkflowSync.test_lane_run_tests_select_their_lane keeps it complete), and
+  a scripts/lib/*-tests.py suite the journey job runs. Tests only the check
+  job runs add no lane;
 - anything else (crates, share/, other scripts) runs CORE plus a
   round-robin slice of ROTATION: K lanes starting at
   (run_number * K) mod len(ROTATION), K from --size, $CI_ROUND_ROBIN_SIZE
@@ -162,11 +165,11 @@ OWNED = [
     ("scripts/lib/tuna-osk-pro*.py", ["gtk-shell"]),
     # The login screen (#1164): tuna-compositor --greeter and tuna-greeter
     # against a GDM 51 and AccountsService mock, with GDM's own
-    # org.gnome.login-screen schema.
-    ("scripts/tuna-greeter-proof", ["gtk-shell"]),
-    ("scripts/lib/tuna-gdm-mock.py", ["gtk-shell"]),
-
-    ("scripts/lib/org.gnome.login-screen.gschema.xml", ["gtk-shell"]),
+    # org.gnome.login-screen schema, from the source build (gtk-shell) and
+    # from the installed .deb (journey).
+    ("scripts/tuna-greeter-proof", ["gtk-shell", "journey"]),
+    ("scripts/lib/tuna-gdm-mock.py", ["gtk-shell", "journey"]),
+    ("scripts/lib/org.gnome.login-screen.gschema.xml", ["gtk-shell", "journey"]),
     # Lock-screen verification through GDM's reauthentication channel and
     # the GDM client it shares with the greeter: check runs them against a
     # GDM fixture, only marlin-vm's V-LOCK-FAILLOCK against GDM itself; the
@@ -218,8 +221,10 @@ OWNED = [
     ("scripts/tuna-release", ["journey"]),
     ("scripts/check-release-package", ["journey"]),
     ("scripts/check-deb-clean-install", ["journey"]),
-    ("scripts/lib/installed-deb-proof.py", ["journey"]),
-    ("scripts/lib/release-deb-ownership.py", ["journey"]),
+    # Suites only the journey job runs (WorkflowSync keeps this complete).
+    ("scripts/lib/deb-clean-install-tests.py", ["journey"]),
+    ("scripts/lib/installed-deb-proof*", ["journey"]),
+    ("scripts/lib/release-deb-ownership*", ["journey"]),
     ("scripts/lib/transition-package-policy*", ["journey"]),
     ("scripts/lib/legacy-upgrade-*", ["journey"]),
     ("share/compat/*", ["journey", *PACKAGE_CONSUMERS]),
@@ -227,6 +232,10 @@ OWNED = [
     # file: journey's Debian lifecycle prompts on any byte change (#899), the
     # images ship it, and the lock screen authenticates through it.
     ("share/pam.d/*", ["journey", *CORE, *PACKAGE_CONSUMERS]),
+    # The login screen's user unit and its inactive gnome-login drop-in ship
+    # in both packages and the images; journey checks the installed layout.
+    ("share/systemd/user/tuna-greeter.service", ["journey", *CORE, *PACKAGE_CONSUMERS]),
+    ("share/greeter/*", ["journey", *CORE, *PACKAGE_CONSUMERS]),
     ("scripts/tuna-app-content", ["desktop-proofs"]),
     ("scripts/tuna-scroll-proof", ["desktop-proofs"]),
     ("scripts/tuna-drm-smoke", ["drm-smoke"]),
@@ -235,7 +244,17 @@ OWNED = [
     ("scripts/lib/drm_dual.py", ["drm-smoke"]),
     ("scripts/lib/drm_kms_readback.py", ["drm-smoke"]),
     ("scripts/lib/drm_input_startup.py", ["drm-smoke"]),
+    # The screenshot UI's per-monitor screen selectors: the two-output leg's
+    # D-SCREENSHOT-KEYS-MULTI proves them, the GTK shell proof its keys.
+    ("crates/shell-gtk/src/screenshot_ui.rs", [*CORE, "drm-smoke"]),
+    ("crates/shell-gtk/src/screenshot_screens.rs", [*CORE, "drm-smoke"]),
     ("scripts/lib/colord-startup.sh", ["drm-smoke"]),
+    # D-TOUCH, D-ORIENT and G-AUTOROTATE's emulated touchscreen, GTK touch
+    # client, mock iio-sensor-proxy and GNOME touchscreen schema (P-DS-04).
+    ("scripts/lib/tuna-uinput-touchscreen.py", ["drm-smoke"]),
+    ("scripts/lib/tuna-touch-client.py", ["drm-smoke"]),
+    ("scripts/lib/tuna-mock-sensor-proxy.py", ["drm-smoke"]),
+    ("tests/settings/gnome51-peripherals-touchscreen.gschema.xml", ["drm-smoke"]),
     # Sourced by the GTK shell (and journey's installed run), DRM and Orca proofs.
     ("scripts/lib/tuna-state-snapshot.sh", ["gtk-shell", "journey", "drm-smoke", "orca-speech"]),
     # The uinput keyboard, touchpad and tablet emulators tuna-drm-smoke drives.
@@ -266,12 +285,18 @@ OWNED = [
     ("scripts/tuna-vm-lane", ["marlin-vm"]),
     ("scripts/lib/vm_unlock_wake.py", ["marlin-vm"]),
     ("scripts/lib/vm_guest_agent.py", ["marlin-vm"]),
+    # The fresh-accounts journey (tuna-vm-lane --fresh-accounts).
+    ("scripts/lib/fresh_accounts.py", ["marlin-vm"]),
     # The native-desktop driver: marlin-vm's autotz profile drives it (#1013).
     ("scripts/lib/vm_native_desktop.py", ["marlin-vm"]),
     ("scripts/lib/vm_gnome_reference.py", ["marlin-vm"]),
     ("scripts/lib/vm_strip_*", ["marlin-vm"]),
     ("scripts/lib/vm_app_integration.py", ["marlin-vm"]),
     ("scripts/lib/vm_desktop_gates.py", ["marlin-vm"]),
+    ("scripts/lib/vm_wm_gates.py", ["marlin-vm"]),
+    ("scripts/lib/vm_shell_gates.py", ["marlin-vm"]),
+    # The nested AT-SPI goldens are also V-A11Y-TREE's baseline on the installed image.
+    ("tests/a11y/*.txt", [*CORE, "marlin-vm"]),
     # The nested tray proof's stub, also V-TRAY's fixture in the VM images.
     ("scripts/lib/tuna-tray-item-stub.py", ["gtk-shell", "journey", "marlin-vm"]),
     # Both marlin images ship it as /usr/libexec/tuna-datetime-proof; the

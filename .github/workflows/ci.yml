@@ -155,8 +155,9 @@ jobs:
             third-party/reis -> target
             third-party/smithay -> target
       # smithay links system libxkbcommon via the xkbcommon crate;
-      # the GTK shell needs GTK4/libadwaita dev files.
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get install -y libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev pkg-config libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev libpam-wrapper libpam0g-dev zstd libglib2.0-dev libglib2.0-bin libglib2.0-dev-bin python3-yaml gsettings-desktop-schemas libegl1 libgl1-mesa-dri libgbm1 libxkbcommon-x11-dev xvfb xdotool ffmpeg python3-pil
+      # the GTK shell needs GTK4/libadwaita dev files; the Xwayland
+      # keyboard grab test spawns a real Xwayland.
+      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get install -y libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev pkg-config libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev libpam-wrapper libpam0g-dev zstd libglib2.0-dev libglib2.0-bin libglib2.0-dev-bin python3-yaml gsettings-desktop-schemas libegl1 libgl1-mesa-dri libgbm1 libxkbcommon-x11-dev xvfb xdotool ffmpeg python3-pil xwayland
       # The GTK shell (ADR 0006) links gtk4-layer-shell, which Ubuntu
       # 24.04 does not package.
       - run: sudo apt-get install -y meson ninja-build libwayland-dev wayland-protocols
@@ -228,6 +229,8 @@ jobs:
       - run: python3 scripts/tests/test_vm_strip_image.py
       - run: python3 scripts/tests/test_vm_strip_stationary_edge.py
       - run: python3 scripts/tests/test_vm_desktop_gates.py
+      - run: python3 scripts/tests/test_vm_wm_gates.py
+      - run: python3 scripts/tests/test_vm_shell_gates.py
       # The image policy is checked with sudo's own visudo and cvtsudoers,
       # as on the Fedora image. Ubuntu 26.04 (hosted runners for fork pull
       # requests) defaults to sudo-rs, which has no cvtsudoers and owns the
@@ -438,7 +441,8 @@ jobs:
     # behind check: they check out its tested_sha output.)
     needs: [select-lanes]
     if: contains(fromJSON(needs.select-lanes.outputs.lanes), 'journey')
-    timeout-minutes: 60
+    # Main runs took up to 51 min before the installed greeter proof (~2 min).
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -543,6 +547,19 @@ jobs:
           TUNA_REQUIRE_PAM_WRAPPER: "1"
           TUNA_REQUIRE_IBUS: "1"
           TUNA_REQUIRE_WAYLAND_INFO: "1"
+      # The login screen (#1164, P-LK-03) from the installed package's own
+      # binaries: /usr/bin/tuna-compositor --greeter supervises the
+      # /usr/bin/tuna-greeter beside it against the GDM 51 mock. Independent
+      # of the installed GTK session above, so it runs (and gates) even when
+      # that one already failed the job.
+      - name: Prove the installed Tuna greeter on GDM's greeter API
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          dpkg-query -S /usr/bin/tuna-compositor /usr/bin/tuna-greeter
+          scripts/tuna-greeter-proof --artifacts journey-artifacts/greeter
+        env:
+          TUNA_PROOF_BIN_DIR: /usr/bin
       # FIFOs and sockets left by the proofs make the zipper warn
       # ENTRYNOTSUPPORTED and drop them (#484); list and remove them first.
       - if: always()
@@ -615,8 +632,13 @@ jobs:
       # among them).
       # D-HOT-CORNER-RTL: the he_IL.UTF-8 locale and GTK 4's Hebrew
       # translations (which give GTK its right-to-left default direction).
-      # D-LEASE: acl grants the card's seat ACL (setfacl).
-      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1 libgl1-mesa-dri libgbm1 pkg-config libwayland-dev wayland-protocols seatd jq ffmpeg shellcheck kmod dbus libglib2.0-bin libglib2.0-dev libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev python3-gi gir1.2-gtk-4.0 python3-evdev libwacom-common meson ninja-build colord language-pack-he-base language-pack-gnome-he-base gsettings-desktop-schemas acl
+      # D-TOUCH/G-AUTOROTATE: the shell's Auto Rotate toggle is driven over
+      # AT-SPI (at-spi2-core's bus launcher, pyatspi).
+      # D-LEASE: acl grants the card's seat ACL (setfacl). gdb reads the
+      # backtrace of a core tuna-drm-dual collects. python3-gi-cairo lets
+      # tuna-drm-dual's clients paint (D-SCREENSHOT-KEYS-MULTI's magenta
+      # marker): without it every draw raises TypeError and paints nothing.
+      - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1 libgl1-mesa-dri libgbm1 pkg-config libwayland-dev wayland-protocols seatd jq ffmpeg shellcheck kmod dbus libglib2.0-bin libglib2.0-dev libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev python3-gi python3-gi-cairo gir1.2-gtk-4.0 python3-evdev libwacom-common meson ninja-build colord language-pack-he-base language-pack-gnome-he-base gsettings-desktop-schemas at-spi2-core python3-pyatspi acl gdb
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
@@ -632,7 +654,8 @@ jobs:
       - run: python3 scripts/tests/test_drm_input_startup.py
       - run: scripts/ci-install-vkms
       - run: scripts/tuna-drm-smoke --artifacts drm-smoke-artifacts
-      # D-MIRROR-DISABLE, D-LAYOUT-KEEP, D-WORKSPACES-PRIMARY, D-SCALE-MIXED:
+      # D-MIRROR-DISABLE, D-LAYOUT-KEEP, D-WORKSPACES-PRIMARY,
+      # D-WORKSPACE-SLIDE-MULTI, D-SCALE-MIXED, D-SCREENSHOT-KEYS-MULTI:
       # two connectors of a vkms configfs device; the lines join drm-smoke's
       # assertions.txt, the parity ledger's input.
       - run: scripts/tuna-drm-dual --artifacts drm-smoke-artifacts/dual --assertions drm-smoke-artifacts/assertions.txt
@@ -1164,7 +1187,7 @@ jobs:
         id: proof-binaries
         if: ${{ !cancelled() }}
         run: |
-          cargo build --locked -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host
+          cargo build --locked -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames
           cargo build --locked -p tuna-compositor --example icon-probe --example shortcut-inhibit-client
       # Qualify sound gates before unrelated full-shell stages can stop them.
       - name: Prove visual bells and output-slider feedback independently
@@ -1213,6 +1236,16 @@ jobs:
         env:
           TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
         run: scripts/tuna-gtk-shell-proof --grid-hover-only --artifacts gtk-shell-artifacts/grid-hover
+      # Server-side frames for X11 windows (P-WM-10): the handshake with
+      # tuna-x11-frames, real pointer input on the title bar, undecorated
+      # windows left alone and recovery from a dead frames client. The same
+      # gates as in the full proof, independently of its earlier stages.
+      - name: X11 window frames
+        if: ${{ !cancelled() && steps.proof-binaries.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
+        run: scripts/tuna-gtk-shell-proof --x11-frames-only --artifacts gtk-shell-artifacts/x11-frames
       # Searches with results must hand their shm buffers back (#1084):
       # the shell's GDK mappings and both processes' descriptors stay put.
       - name: Overview searches leave no shm buffers behind
@@ -1237,8 +1270,9 @@ jobs:
           LANG=he_IL.UTF-8 LC_ALL=he_IL.UTF-8 scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts gtk-shell-artifacts/panel-dash/rtl
           cat gtk-shell-artifacts/panel-dash/*/assertions.txt > gtk-shell-artifacts/panel-dash/assertions.txt
       # Mutter 51's protocols (#364, #588), each answering a real client:
-      # xdg_wm_base 7 edge states, xdg-foreign v1, wl_fixes and the
-      # background blur drawn behind a clear window.
+      # xdg_wm_base 7 edge states, xdg-foreign v1, wl_fixes, the
+      # background blur drawn behind a clear window and an X11 client's
+      # keyboard grab under Mutter's Xwayland access rules.
       - name: Mutter 51 protocols answer a real client
         if: ${{ !cancelled() && steps.proof-binaries.outcome == 'success' }}
         timeout-minutes: 6
@@ -1314,7 +1348,7 @@ jobs:
           [ ${#layer_shell[@]} -gt 0 ] || layer_shell=(/usr/local/lib/libgtk4-layer-shell.so*)
           [ ${#layer_shell[@]} -gt 0 ] || layer_shell=(/usr/local/lib/libgtk4-layer-shell.so)
           missing=0
-          for file in target/debug/tuna-compositor target/debug/tuna-shell-gtk target/debug/tuna-wallpaper-svg "${layer_shell[@]}"; do
+          for file in target/debug/tuna-compositor target/debug/tuna-shell-gtk target/debug/tuna-wallpaper-svg target/debug/tuna-x11-frames "${layer_shell[@]}"; do
             if [ -e "$file" ]; then
               cp "$file" gtk-shell-artifacts/bin/
             else
@@ -1674,8 +1708,13 @@ jobs:
           pkg=$(ls packaging/arch/tuna-desktop-[0-9]*.pkg.tar.zst)
           namcap "$pkg" || true
           pacman -U --noconfirm "$pkg"
-          for bin in tuna-compositor tuna-session tuna-shell-host tuna-wallpaper-svg; do "$bin" --version; done
+          for bin in tuna-compositor tuna-session tuna-shell-host tuna-wallpaper-svg tuna-x11-frames tuna-greeter; do "$bin" --version; done
           test -f /usr/share/wayland-sessions/tuna.desktop
+          # The login screen ships inactive: its unit and the drop-in an
+          # image copies over GDM's, never a file at GDM's own path.
+          test -f /usr/lib/systemd/user/tuna-greeter.service
+          test -f /usr/share/tuna-desktop/greeter/gnome-login.session.conf
+          test ! -e /etc/systemd/user/gnome-session@gnome-login.target.d
           # Exact temporary bridge: installed-layout proof, not an upgrade test.
           for path in /usr/share/wayland-sessions/roost.desktop /etc/pam.d/roost-lock; do  # tuna-rename: keep
             test -f "$path" && test ! -L "$path"
@@ -2475,6 +2514,7 @@ jobs:
           --assertions ledger-in/gtk-shell/greeter/assertions.txt
           --assertions ledger-in/gtk-shell/ibus-owner/assertions.txt
           --assertions ledger-in/gtk-shell/lock-idle-frames/assertions.txt
+          --assertions ledger-in/journey/greeter/assertions.txt
           --assertions ledger-in/orca-speech/assertions.txt
           --assertions ledger-in/drm-smoke/assertions.txt
           --assertions ledger-in/hotplug/assertions.txt
