@@ -10067,8 +10067,11 @@ WWW_DESKTOP
     "$PY" -c 'import sys; from gi.repository import Gio; a = Gio.AppInfo.get_default_for_uri_scheme("http"); sys.exit(not a or a.get_id() != sys.argv[1])' \
         tuna-gsd-www-probe.desktop ||
         fail G-GSD-LAUNCHER "the probe is not the default http handler"
-    # Witness every org.gnome.Shell call, reply and signal on the bus.
-    gsd_bus monitor "$GSD_DIR/bus.jsonl" "$GSD_DIR/bus-ready" 600 >"$GSD_DIR/bus-monitor.log" 2>&1 &
+    # Witness every org.gnome.Shell call, reply and signal on the bus. Started
+    # directly, not through gsd_bus: a backgrounded function is a subshell,
+    # so $! would name that subshell and killing it would orphan the monitor.
+    "$PY" "$ROOT/scripts/lib/gsd-media-keys-bus.py" monitor "$GSD_DIR/bus.jsonl" "$GSD_DIR/bus-ready" 600 \
+        >"$GSD_DIR/bus-monitor.log" 2>&1 &
     GSD_BUS_PID=$!
     gsd_until 10 test -s "$GSD_DIR/bus-ready" || fail G-GSD-MEDIA-OWNER "the session bus monitor did not start"
     "$PY" "$ROOT/scripts/lib/tuna-mpris-player-stub.py" "$GSD_DIR/mpris-calls" 600 >"$GSD_DIR/mpris.log" 2>&1 &
