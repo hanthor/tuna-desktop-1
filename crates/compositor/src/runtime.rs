@@ -3260,6 +3260,9 @@ impl Runtime {
                 let x11_frame = self.manager.x11_frame_state(w.id);
                 let surface = self.manager.surface_input_state(w.id);
                 serde_json::json!({
+                    // Mutter's `demands-attention` and `urgent` flags.
+                    "demands_attention": self.manager.demands_attention(w.id),
+                    "urgent": self.manager.is_urgent(w.id),
                     // The window's surface, shadow included (null while
                     // it has no buffer: an X11 window whose frame just
                     // came or went), and the bounding box of its input
@@ -5778,6 +5781,12 @@ impl Runtime {
         self.control.set_window_near_panel(near);
     }
 
+    /// The flagged windows' attention flags (`WindowAttention`), for
+    /// gnome-shell's "“%s” is ready" notification.
+    fn publish_window_attention(&mut self) {
+        self.control.set_window_attention(self.manager.attention());
+    }
+
     fn publish_cast_outputs(&self) {
         self.introspect
             .publish_screen_size(self.state.desktop_size());
@@ -6737,6 +6746,7 @@ impl Runtime {
         crate::grid_trace::stage(&self.state, "publish_overview_previews");
         self.publish_panel_proximity();
         crate::grid_trace::stage(&self.state, "publish_panel_proximity");
+        self.publish_window_attention();
         if !idle
             || arrived
             || self.overlay.visible != overlay_shown
