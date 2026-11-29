@@ -1,7 +1,7 @@
 //! Window surfaces drawn scaled, as Mutter paints a transformed window.
 //!
 //! Clutter places a scaled window actor (an overview preview, a
-//! workspace thumbnail's clone, a window in its minimize animation) at a
+//! workspace thumbnail's clone, an Alt+Tab thumbnail) at a
 //! fractional position and size; GL then shades the pixels whose centres
 //! fall inside that quad, sampling the texture linearly. Below half size
 //! Mutter samples a mipmap instead (`meta-shaped-texture.c`
@@ -338,8 +338,10 @@ pub struct Mipmaps {
 
 #[derive(Debug)]
 struct Mipmap {
-    /// The surface commit the copy shows.
+    /// The surface commit and attached buffer the copy shows: a new
+    /// buffer invalidates it even when the commit counter has not moved.
     commit: CommitCounter,
+    buffer: Option<smithay::reexports::wayland_server::backend::ObjectId>,
     base: Size<i32, Buffer>,
     texture: GlesTexture,
     used: Instant,
@@ -353,15 +355,20 @@ impl Mipmaps {
         renderer: &mut GlesRenderer,
         element: &WaylandSurfaceRenderElement<GlesRenderer>,
     ) -> Option<GlesTexture> {
+        use smithay::reexports::wayland_server::Resource;
         let WaylandSurfaceTexture::Texture(base) = element.texture() else {
             return None;
         };
         let now = Instant::now();
         let commit = element.current_commit();
+        let buffer = match element.underlying_storage(renderer) {
+            Some(UnderlyingStorage::Wayland(buffer)) => Some(buffer.id()),
+            _ => None,
+        };
         let base_size = base.size();
         let half: Size<i32, Buffer> = ((base_size.w / 2).max(1), (base_size.h / 2).max(1)).into();
         if let Some(entry) = self.entries.get_mut(element.id()) {
-            if entry.commit == commit && entry.base == base_size {
+            if entry.commit == commit && entry.buffer == buffer && entry.base == base_size {
                 entry.used = now;
                 return Some(entry.texture.clone());
             }
@@ -385,6 +392,7 @@ impl Mipmaps {
             element.id().clone(),
             Mipmap {
                 commit,
+                buffer,
                 base: base_size,
                 texture: texture.clone(),
                 used: now,

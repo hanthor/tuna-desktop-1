@@ -4690,7 +4690,6 @@ impl Runtime {
             renderer.create_buffer(fourcc, buffer_size).ok()?;
         let mut elements = scene_elements(
             renderer,
-            &mut self.mipmaps,
             &self.manager,
             &self.menu_close,
             &self.state,
@@ -7262,7 +7261,6 @@ impl Runtime {
                         .and_then(|name| self.state.lock_surface_for(&name));
                     let mut elements = scene_elements(
                         renderer,
-                        &mut self.mipmaps,
                         &self.manager,
                         &self.menu_close,
                         &self.state,
@@ -7681,7 +7679,6 @@ impl Runtime {
                     let logical = output_transform.transform_size(size);
                     let mut elements = scene_elements(
                         renderer,
-                        &mut self.mipmaps,
                         &self.manager,
                         &self.menu_close,
                         &self.state,
@@ -8752,7 +8749,6 @@ fn focus_ring_elements(
 #[allow(clippy::too_many_arguments)]
 fn scene_elements(
     renderer: &mut GlesRenderer,
-    mipmaps: &mut crate::scaled_surface::Mipmaps,
     manager: &WindowManager,
     menu_close: &crate::menu_close::MenuClose,
     state: &State,
@@ -8863,7 +8859,7 @@ fn scene_elements(
                     r.size.w / f64::from(buffer_size.w),
                     r.size.h / f64::from(buffer_size.h),
                 );
-                let placement = fractional(view, r.loc, scale);
+                let placement = lifecycle_placement(view, r.loc, scale);
                 for e in surface_tree_bottom_to_top(
                     renderer,
                     &surface,
@@ -8871,9 +8867,7 @@ fn scene_elements(
                     view.scale,
                     fade,
                 ) {
-                    elements.push(crate::scaled_surface::ScaledSurface::minified(
-                        e, placement, renderer, mipmaps,
-                    ));
+                    elements.push(crate::scaled_surface::ScaledSurface::new(e, placement));
                 }
                 owners.resize(elements.len(), Some(id));
                 continue;
@@ -8892,7 +8886,7 @@ fn scene_elements(
                 if frame.live_visible {
                     let geo = crate::popup::window_geometry_loc(&surface);
                     let (sx, sy) = frame.live_scale;
-                    let placement = fractional(
+                    let placement = lifecycle_placement(
                         view,
                         (
                             frame.live.loc.x - f64::from(geo.x) * sx,
@@ -8908,9 +8902,7 @@ fn scene_elements(
                         view.scale,
                         alpha,
                     ) {
-                        elements.push(crate::scaled_surface::ScaledSurface::minified(
-                            e, placement, renderer, mipmaps,
-                        ));
+                        elements.push(crate::scaled_surface::ScaledSurface::new(e, placement));
                     }
                 }
                 snapshots.extend(
@@ -8935,7 +8927,7 @@ fn scene_elements(
                     r.size.w / f64::from(buffer_size.w),
                     r.size.h / f64::from(buffer_size.h),
                 );
-                let placement = fractional(view, r.loc, scale);
+                let placement = lifecycle_placement(view, r.loc, scale);
                 let alpha = fade * manager.render_alpha(&window);
                 for e in surface_tree_bottom_to_top(
                     renderer,
@@ -8944,9 +8936,7 @@ fn scene_elements(
                     view.scale,
                     alpha,
                 ) {
-                    elements.push(crate::scaled_surface::ScaledSurface::minified(
-                        e, placement, renderer, mipmaps,
-                    ));
+                    elements.push(crate::scaled_surface::ScaledSurface::new(e, placement));
                 }
                 owners.resize(elements.len(), Some(id));
                 continue;
@@ -8955,7 +8945,7 @@ fn scene_elements(
                 // GNOME scales the whole actor, client shadows included, so
                 // the pivot sits on the buffer rect (windowManager.js:1514).
                 let r = crate::window_lifecycle::rect(buffer_geometry, frame);
-                let placement = fractional(view, r.loc, frame.scale);
+                let placement = lifecycle_placement(view, r.loc, frame.scale);
                 let alpha = frame.alpha * manager.render_alpha(&window);
                 for e in surface_tree_bottom_to_top(
                     renderer,
@@ -8964,9 +8954,7 @@ fn scene_elements(
                     view.scale,
                     alpha,
                 ) {
-                    elements.push(crate::scaled_surface::ScaledSurface::minified(
-                        e, placement, renderer, mipmaps,
-                    ));
+                    elements.push(crate::scaled_surface::ScaledSurface::new(e, placement));
                 }
                 owners.resize(elements.len(), Some(id));
                 continue;
@@ -9090,20 +9078,15 @@ fn scene_elements(
 }
 
 /// A window's surface tree drawn scaled by `scale` with its buffer
-/// origin at the global logical point `at`, unrounded (Clutter's
-/// fractional actor placement).
-fn fractional(
+/// origin at the global logical point `at`, rounded to the pixel as the
+/// window lifecycle's retained snapshots are drawn: a window that dies
+/// mid-animation hands over to its snapshot without a visible change.
+fn lifecycle_placement(
     view: View,
     at: Point<f64, Logical>,
     scale: impl Into<smithay::utils::Scale<f64>>,
 ) -> crate::scaled_surface::Placement {
-    let origin = view.physical_f64(at.x, at.y);
-    crate::scaled_surface::Placement {
-        anchor: origin.to_i32_round(),
-        origin,
-        scale: scale.into(),
-        output_scale: view.scale.into(),
-    }
+    crate::scaled_surface::Placement::about(view.physical(at.x, at.y), scale, view.scale)
 }
 
 fn background_geometry(
