@@ -107,9 +107,10 @@ class Selection(unittest.TestCase):
                 with self.subTest(path=path, run=run):
                     self.assertEqual(pr(path, run=run), ["drm-smoke"])
         self.assertEqual(pr("docs/walkthrough.tsv"), ["gtk-shell"])
-        self.assertEqual(pr("scripts/tuna-greeter-proof"), ["journey", "gtk-shell"])
-        self.assertEqual(pr("scripts/lib/tuna-gdm-mock.py"), ["journey", "gtk-shell"])
-        self.assertEqual(pr("scripts/lib/org.gnome.login-screen.gschema.xml"), ["journey", "gtk-shell"])
+        self.assertEqual(pr("scripts/tuna-greeter-proof"), ["journey", "gtk-shell", "orca-speech"])
+        self.assertEqual(pr("scripts/lib/tuna-gdm-mock.py"), ["journey", "gtk-shell", "orca-speech"])
+        self.assertEqual(pr("scripts/lib/org.gnome.login-screen.gschema.xml"),
+                         ["journey", "gtk-shell", "orca-speech"])
         # The greeter's unit tests run in check; its proof in gtk-shell.
         self.assertIn("gtk-shell", pr("crates/greeter/src/main.rs"))
         self.assertEqual(pr("packaging/marlin/vm-lane/Containerfile"),
@@ -221,19 +222,18 @@ class Selection(unittest.TestCase):
                          "third-party/smithay/src/wayland/text_input/text_input_handle.rs"):
                 self.assertIn("gtk-shell", pr(path, run=run), (path, run))
 
-    def test_vm_legs_follow_the_event_and_the_ledger(self):
-        def legs(event, lanes):
-            return [leg["artifact"] for leg in m.vm_matrix(event, lanes)["include"]]
+    def test_vm_legs_follow_the_event(self):
+        def legs(event):
+            return [leg["artifact"] for leg in m.vm_matrix(event)["include"]]
         primary = ["marlin-vm", "marlin-vm-autotz"]
-        self.assertEqual(legs("pull_request", pr("packaging/marlin/vm-lane/Containerfile")), primary)
-        self.assertEqual(legs("pull_request", []), primary)
-        # The ledger cites the Orca 51 leg's V-ORCA-* gates, so a pull request
-        # running it builds that leg too; the references stay off pull requests.
-        for lanes in (pr("docs/parity-ledger.md"), pr("scripts/tuna-ledger"), pr("Cargo.lock")):
-            self.assertEqual(legs("pull_request", lanes), primary + ["marlin-vm-orca51"])
+        # The primary lifecycle leg carries the V-ORCA-* gates the ledger
+        # cites, so a pull request running parity-ledger adds no leg; the
+        # references stay off pull requests.
+        self.assertEqual(legs("pull_request"), primary)
         for event in ("push", "schedule", "workflow_dispatch"):
-            self.assertEqual(legs(event, m.LANES), primary + ["marlin-vm-orca51", "native-gnome51-reference",
-                                                              "native-tuna-reference"])
+            self.assertEqual(legs(event), primary + ["native-gnome51-reference", "native-tuna-reference"])
+        self.assertFalse(any("orca" in leg for event in ("pull_request", "push")
+                             for leg in m.vm_matrix(event)["include"]))
 
     def test_cli_prints_lanes_and_vm_matrix(self):
         def run(*argv):
@@ -242,12 +242,44 @@ class Selection(unittest.TestCase):
             self.assertEqual([line.split("=", 1)[0] for line in out], ["lanes", "vm_matrix"])
             return [json.loads(line.split("=", 1)[1]) for line in out]
         lanes, matrix = run("--event", "pull_request", "--draft")
-        self.assertEqual((lanes, matrix), ([], m.vm_matrix("pull_request", [])))
+        self.assertEqual((lanes, matrix), ([], m.vm_matrix("pull_request")))
         lanes, matrix = run("--event", "push")
         battery = [lane for lane in m.LANES if lane not in m.MERGE_QUEUE]
-        self.assertEqual((lanes, matrix), (battery, m.vm_matrix("push", battery)))
+        self.assertEqual((lanes, matrix), (battery, m.vm_matrix("push")))
         lanes, _ = run("--event", "merge_group")
         self.assertEqual(lanes, ["gtk-shell-smoke"])
+
+    def test_greeter_code_and_fixtures_always_run_its_orca_gate(self):
+        # G-GREETER-ORCA runs only in orca-speech (--orca-only), a rotated
+        # lane: a change to what it proves must select it on every run.
+        for run in range(len(m.ROTATION)):
+            for path in ("crates/greeter/src/a11y.rs", "crates/greeter/src/control.rs",
+                         "crates/greeter/Cargo.toml",
+                         "crates/compositor/src/login_services.rs"):
+                with self.subTest(path=path, run=run):
+                    self.assertEqual(pr(path, run=run, size=0),
+                                     ["desktop-proofs", "gtk-shell", "orca-speech"])
+                    self.assertIn("orca-speech", pr(path, run=run))
+            with self.subTest(run=run):
+                self.assertEqual(pr("scripts/lib/org.gnome.login-screen.gschema.xml", run=run),
+                                 ["journey", "gtk-shell", "orca-speech"])
+                self.assertEqual(pr("scripts/lib/tuna-a11y-dump.py", run=run),
+                                 ["journey", "desktop-proofs", "gtk-shell", "orca-speech"])
+        # The rest of the compositor keeps the code rule.
+        self.assertNotIn("orca-speech", pr("crates/compositor/src/lib.rs", run=0, size=0))
+
+    def test_gdm_reauthentication_always_runs_the_vm_lifecycle(self):
+        # V-LOCK-FAILLOCK is the only gate that runs it against GDM itself;
+        # a change never waits for the round-robin to pick marlin-vm.
+        for path in ("crates/compositor/src/gdm_reauth.rs", "crates/gdm/src/lib.rs",
+                     "crates/gdm/Cargo.toml"):
+            for run in range(len(m.ROTATION)):
+                with self.subTest(path=path, run=run):
+                    self.assertEqual(pr(path, run=run),
+                                     ["desktop-proofs", "gtk-shell",
+                                      "arch-package", "marlin-vm"])
+        self.assertIn("marlin-vm", pr("crates/compositor/src/gdm_reauth.rs",
+                                      "crates/compositor/src/lib.rs", run=0))
 
 
     def test_transition_policy_and_suite_always_run_journey(self):
@@ -675,9 +707,10 @@ class WorkflowSync(unittest.TestCase):
         self.assertIn("scripts/ci-select-lanes --draft", step["run"])
 
     def test_parity_ledger_reads_every_vm_leg_assertion_file_it_cites(self):
-        # The ledger cites V-AUTOTZ (marlin-vm-autotz) and the Orca 51 V-ORCA-*
-        # gates (marlin-vm-orca51): each leg's artifact must be downloaded,
-        # passed with --assertions, and built whenever parity-ledger runs.
+        # The ledger cites V-AUTOTZ (marlin-vm-autotz) and the V-ORCA-* gates
+        # of the primary lifecycle leg (marlin-vm): each leg's artifact must
+        # be downloaded, passed with --assertions, and built whenever
+        # parity-ledger runs.
         job = self.jobs["parity-ledger"]
         self.assertIn("marlin-vm", self.needs(job))
         downloads = {step["with"]["name"]: step["with"]["path"] for step in job["steps"]
@@ -685,16 +718,13 @@ class WorkflowSync(unittest.TestCase):
                      and "name" in step.get("with", {})}
         command = next(step["run"] for step in job["steps"] if "tuna-ledger check" in str(step.get("run", "")))
         inputs = re.findall(r"--assertions (\S+)", command)
-        legs = {leg["artifact"] for leg in [*m.VM_PRIMARY, m.VM_ORCA51, *m.VM_REFERENCES]}
+        legs = {leg["artifact"] for leg in [*m.VM_PRIMARY, *m.VM_REFERENCES]}
         read = {name for name in downloads if name in legs}
-        self.assertEqual(read, {"marlin-vm", "marlin-vm-autotz", "marlin-vm-orca51"})
+        self.assertEqual(read, {"marlin-vm", "marlin-vm-autotz"})
         for name in read:
             self.assertIn(f"{downloads[name]}/assertions.txt", inputs, name)
-        for lanes in (pr("docs/parity-ledger.md"), pr("scripts/tuna-ledger"), pr("Cargo.lock")):
-            built = {leg["artifact"] for leg in m.vm_matrix("pull_request", lanes)["include"]}
-            self.assertLessEqual(read, built, lanes)
-        for event in ("push", "schedule", "workflow_dispatch"):
-            built = {leg["artifact"] for leg in m.vm_matrix(event, m.LANES)["include"]}
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            built = {leg["artifact"] for leg in m.vm_matrix(event)["include"]}
             self.assertLessEqual(read, built, event)
 
     def test_vm_matrix_names_the_artifacts_the_vm_job_uploads(self):
