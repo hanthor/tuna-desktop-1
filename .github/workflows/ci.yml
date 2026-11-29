@@ -153,6 +153,9 @@ jobs:
             . -> target
             third-party/reis -> target
             third-party/smithay -> target
+      # Workspace crate layering (#784, .crate-boundaries.toml): reads
+      # `cargo metadata`, builds nothing, takes about a second.
+      - run: scripts/tuna-crate-boundaries
       # smithay links system libxkbcommon via the xkbcommon crate;
       # the GTK shell needs GTK4/libadwaita dev files; the Xwayland
       # keyboard grab test spawns a real Xwayland.
@@ -184,6 +187,8 @@ jobs:
       # a guard that no branch brings the old name back.
       - run: python3 scripts/lib/rename-to-tuna-tests.py
       - run: scripts/rename-to-tuna --check --no-cargo
+      # The crate layering checker's self-test (its run is above, #784).
+      - run: python3 scripts/tests/test_crate_boundaries.py
       # Relative links and repo paths in the Markdown this change edits
       # resolve (#1219); a schedule run has no base and checks against main.
       - run: python3 scripts/lib/tuna-doc-refs-tests.py

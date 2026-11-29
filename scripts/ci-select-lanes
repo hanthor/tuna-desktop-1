@@ -342,6 +342,11 @@ NO_LANE = [
     # them (#1219).
     "scripts/tuna-doc-refs",
     "scripts/lib/tuna-doc-refs-allowlist.txt",
+    # The crate layering rules and their checker: the check job runs them
+    # on every pull request and merge group (#784). A crate manifest edit
+    # is code and still selects lanes; check enforces its layering.
+    ".crate-boundaries.toml",
+    "scripts/tuna-crate-boundaries",
     # Products and workflows of their own, never run by a ci.yml lane
     # (WorkflowSync.test_no_lane_scripts_are_not_run_by_a_lane keeps this
     # true): corral installed-image tooling, variant qualification, hero
