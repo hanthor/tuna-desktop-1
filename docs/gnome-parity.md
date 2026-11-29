@@ -141,6 +141,18 @@ size and are placed on their first commit, as Mutter does: a new window
 is centred, and later ones cascade by Mutter's 50px. The switcher is
 centred on the whole monitor, top bar included.
 
+The window switcher (`switch-windows`) follows GNOME's WindowSwitcher in
+`altTab.js`: square 140px items around 128px previews, the app's 48px
+icon over each preview's bottom-right corner and one title under the
+list, the selected window's. GNOME stacks the icon on the window's clone;
+Tuna Desktop draws the window images over every surface, so the icons
+sit on their own surface (`tuna-shell-switcher-icons`), the popup's size
+and place, which the compositor draws over the images. Window images,
+here and in the app switcher's thumbnails, fit the window with its
+client shadows, as `_createWindowClone` fits the window actor. On the
+paired `wm-windows-held` capture at 1280x800 the popup (405,301 to
+874,497), the items and the icons land on GNOME's pixels.
+
 GTK and St differ in a few ways that matter when matching numbers:
 
 - GTK's `min-width` excludes padding, St's does not.
