@@ -2326,6 +2326,15 @@ class BootApi(unittest.TestCase):
         self.assertEqual(wire, {"execute": "trace-event-set-state", "arguments": {
             "name": "virtio_gpu_cmd_set_scanout", "enable": True}})
 
+    def test_qmp_raises_connect_error_when_qemu_never_creates_its_socket(self):
+        # Run 44851956404: QEMU aborted before -qmp existed and the old loop
+        # fell through to a read on an unconnected socket (Errno 22 EINVAL).
+        with tempfile.TemporaryDirectory() as scratch, \
+                patch.object(lane.baseline.time, "sleep") as sleep:
+            with self.assertRaises(FileNotFoundError):
+                lane.baseline.Qmp(os.path.join(scratch, "qmp.sock"))
+        self.assertEqual(sleep.call_count, 99)
+
     def test_existing_four_value_performance_call_keeps_original_devices(self):
         with patch.object(lane.os.path, "exists", return_value=True), patch.object(lane.os, "access", return_value=True), patch.object(lane.subprocess, "Popen") as spawn:
             process, qmp, serial, kvm = lane.boot("disk.raw", "/out", "/scratch", 30)
@@ -4304,11 +4313,17 @@ class FixtureLoginSession(unittest.TestCase):
         # the bounded soak runs only on the published image; the native-session
         # modules (#1003) serve only the current build's `autotz` profile; the
         # app-integration helper serves only the current build's
-        # --app-integration boot (the lane refuses it with --published).
-        unused = {"Containerfile": {"/usr/libexec/tuna-soak/tuna-vm-soak"},
+        # --app-integration boot (the lane refuses it with --published); the
+        # colour consumer serves only the `colour` profile, whose
+        # Containerfile.colour layer installs it from the native colour overlay.
+        colour = "/usr/libexec/tuna-vm-colour"
+        self.assertIn("COPY native-colour-overlay/usr/ /usr/", self.fixture("Containerfile.colour"))
+        overlay = (Path(__file__).resolve().parents[2] / "scripts/tuna-colour-build").read_text()
+        self.assertIn("out / 'usr/libexec/tuna-vm-colour'", overlay)
+        unused = {"Containerfile": {"/usr/libexec/tuna-soak/tuna-vm-soak", colour},
                   "Containerfile.published": {"/usr/libexec/tuna-vm-gdm-trace",
                                               "/usr/libexec/tuna-native-session",
-                                              "/usr/libexec/tuna-vm-app-integration"}}
+                                              "/usr/libexec/tuna-vm-app-integration", colour}}
         # Orca's token-gated test presenter (orca-speech-trigger) reads the
         # runtime token this user environment generator writes.
         generator = "/usr/lib/systemd/user-environment-generators/90-tuna-vm-orca-token"
@@ -5316,6 +5331,106 @@ class InventoryProcessRaces(unittest.TestCase):
                 self.assertEqual(self.transport(output, action="tour-public-ui")[0], generic)
 
 
+COLOUR_HELPER = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane/tuna-vm-colour"
+
+
+class ColourHelper(unittest.TestCase):
+    """tuna-vm-colour's host-socket discovery and its bounded failure record."""
+
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("tuna_vm_colour", str(COLOUR_HELPER))
+        self.helper = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(self.helper)
+
+    def listen(self, path):
+        import socket
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(path))
+        listener.listen()
+        return listener
+
+    def test_host_socket_is_the_compositors_own_not_pipewires(self):
+        # Run 46168714592: PipeWire locks pipewire-0 and pipewire-0-manager
+        # with `.lock` siblings too, so `.lock` alone found three sockets.
+        runtime = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, runtime)
+        self.listen(runtime / "tuna-nested-1775")
+        (runtime / "tuna-nested-1775.lock").touch()
+        self.listen(runtime / "bus")  # Listening, but not a Wayland socket.
+        pipewire = subprocess.Popen(
+            [sys.executable, "-c", "import pathlib, socket, sys\n"
+             "runtime = pathlib.Path(sys.argv[1])\n"
+             "listeners = []\n"
+             "for name in ('pipewire-0', 'pipewire-0-manager'):\n"
+             "    listener = socket.socket(socket.AF_UNIX)\n"
+             "    listener.bind(str(runtime / name))\n"
+             "    listener.listen()\n"
+             "    (runtime / (name + '.lock')).touch()\n"
+             "    listeners.append(listener)\n"
+             "print('ready', flush=True)\n"
+             "sys.stdin.read()\n", str(runtime)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(pipewire.wait, 5)
+        self.addCleanup(pipewire.stdin.close)
+        self.assertEqual(pipewire.stdout.readline(), "ready\n")
+        pipewire.stdout.close()
+        self.assertEqual(self.helper.host_sockets(os.getpid(), runtime), [runtime / "tuna-nested-1775"])
+        self.assertEqual(sorted(self.helper.host_sockets(pipewire.pid, runtime)),
+                         [runtime / "pipewire-0", runtime / "pipewire-0-manager"])
+
+    def transport(self, output):
+        import contextlib
+        actor = lane.guest_agent.GuestAgent.__new__(lane.guest_agent.GuestAgent)
+        failure = {"exited": True, "exitcode": 1, "out-data": base64.b64encode(output.encode()).decode()}
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), patch.object(actor, "command", side_effect=[{"pid": 10}, failure]):
+            with self.assertRaises(RuntimeError) as caught:
+                actor.run("colour", "init", "{}")
+        return str(caught.exception), log.getvalue()
+
+    def test_failure_record_names_the_failing_check_and_the_host_logs_it(self):
+        try:
+            self.helper.parse("init", json.dumps({"nonce": "private"}))
+        except ValueError as error:
+            record = self.helper.failure_record("init", error)
+        self.assertEqual(set(record), {"operation", "exception_type", "frames"})
+        self.assertEqual((record["operation"], record["exception_type"]), ("init", "ValueError"))
+        self.assertEqual([name for name, _ in record["frames"]], ["parse"])
+        lines = COLOUR_HELPER.read_text().splitlines()
+        self.assertIn("exact action schema required", lines[record["frames"][0][1] - 1])
+        self.assertNotIn("private", json.dumps(record))
+        self.assertTrue(lane.guest_agent.valid_colour_error(record))
+        message, log = self.transport(json.dumps({"colour_error": record}))
+        self.assertEqual(message, "guest lifecycle colour failed (exit=1): " + json.dumps(record))
+        self.assertEqual(log, "tuna-vm-lane: colour failure " + json.dumps(record) + "\n")
+
+    def test_failed_helper_prints_only_its_record(self):
+        result = subprocess.run([sys.executable, str(COLOUR_HELPER), "init"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        record = json.loads(result.stdout)["colour_error"]
+        self.assertEqual((record["operation"], record["exception_type"]), ("init", "RuntimeError"))
+        self.assertEqual([name for name, _ in record["frames"]], ["main"])
+        self.assertEqual(json.loads(result.stdout), {"colour_error": record})
+
+    def test_host_rejects_unknown_textual_or_unbounded_records(self):
+        record = {"operation": "init", "exception_type": "FileNotFoundError", "errno": 2,
+                  "frames": [["main", 480], ["initialize", 160]]}
+        self.assertTrue(lane.guest_agent.valid_colour_error(record))
+        generic = "guest lifecycle colour failed (exit=1)"
+        invalid = [None, [], {}, {**record, "message": "private"}, {**record, "operation": "private"},
+                   {**record, "exception_type": "private"}, {**record, "errno": -1}, {**record, "errno": True},
+                   {**{k: v for k, v in record.items() if k != "errno"}, "exception_type": "RuntimeError", "errno": 2},
+                   {k: v for k, v in record.items() if k != "frames"}, {**record, "frames": "private"},
+                   {**record, "frames": [["private text", 1]]}, {**record, "frames": [["main", 0]]},
+                   {**record, "frames": [["main", 1]] * 17}]
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertEqual(self.transport(json.dumps({"colour_error": value}))[0], generic)
+        self.assertEqual(self.transport(json.dumps({"colour_error": record, "extra": "private"}))[0], generic)
+
+
 class OrcaLogoutRetirement(unittest.TestCase):
     """#836: the compositor's session-end receipt for its own Orca group."""
     RECEIPT = ("tuna-compositor: screen reader retired pid=21699 terminated=true "
@@ -5949,6 +6064,68 @@ class ShellMenuEndSession(unittest.TestCase):
             self.assertFalse(lane.countdown_showing([title, countdown(text)], case, 60))
 
 
+class VirglScanoutCapture(unittest.TestCase):
+    """The colour profile's screendump reads the X screen QEMU presented on."""
+
+    def grab(self, size, fmt):
+        def ffmpeg(command, **_):
+            output = command[-1]
+            if "x11grab" in command:
+                self.assertEqual(command[command.index("-i") + 1], ":7")
+                self.assertEqual(command[command.index("-draw_mouse") + 1], "0")
+                Path(output).write_bytes(b"P6\n%d %d\n255\n" % size + bytes(size[0] * size[1] * 3))
+            else:
+                self.assertEqual(command[command.index("-i") + 1], output.replace(".x11.png", ".x11.ppm"))
+                Path(output).write_bytes(b"\x89PNG")
+            return subprocess.CompletedProcess(command, 0)
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "frame." + fmt)
+        with patch.dict(os.environ, {"DISPLAY": ":7"}), patch.object(lane.subprocess, "run", ffmpeg):
+            lane.X11ScanoutQmp.cmd(object.__new__(lane.X11ScanoutQmp), "screendump", filename=path, format=fmt)
+        return path, sorted(os.listdir(directory))
+
+    def test_screendump_writes_the_requested_format_without_staging_leftovers(self):
+        path, files = self.grab((lane.WIDTH, lane.HEIGHT), "ppm")
+        self.assertEqual(lane.read_ppm(path)[:2], (lane.WIDTH, lane.HEIGHT))
+        self.assertEqual(files, ["frame.ppm"])
+        path, files = self.grab((lane.WIDTH, lane.HEIGHT), "png")
+        self.assertEqual(Path(path).read_bytes(), b"\x89PNG")
+        self.assertEqual(files, ["frame.png"])
+
+    def test_a_screen_other_than_the_scanout_mode_is_refused_not_resampled(self):
+        with self.assertRaisesRegex(RuntimeError, "stretched"):
+            self.grab((lane.WIDTH * 2, lane.HEIGHT), "png")
+
+    def test_other_commands_still_go_to_qmp(self):
+        sent = []
+        with patch.object(lane.baseline.Qmp, "cmd", lambda self, command, **args: sent.append(command)):
+            lane.X11ScanoutQmp.cmd(object.__new__(lane.X11ScanoutQmp), "send-key", keys=[])
+        self.assertEqual(sent, ["send-key"])
+
+    def test_only_the_virgl_profile_reads_the_x_screen(self):
+        source = (Path(__file__).resolve().parents[1] / "tuna-vm-lane").read_text()
+        self.assertIn('display = "gtk,gl=on,full-screen=on"', source)
+        self.assertIn('(X11ScanoutQmp if a.profile == "colour" else baseline.Qmp)(qmp_path)', source)
+        self.assertIn('if profile == "colour":\n        fill_x11_screen(vm)', source)
+
+    def test_the_qemu_window_is_sized_to_the_screen_or_the_vm_is_retired(self):
+        calls, killed = [], []
+        vm = SimpleNamespace(kill=lambda: killed.append(True))
+        with patch.object(lane.subprocess, "run", lambda command, **_: calls.append(command)):
+            lane.fill_x11_screen(vm)
+        self.assertEqual(calls, [["xdotool", "search", "--sync", "--onlyvisible", "--name", "^QEMU",
+                                  "windowmove", "%@", "0", "0",
+                                  "windowsize", "%@", str(lane.WIDTH), str(lane.HEIGHT)]])
+        self.assertEqual(killed, [])
+
+        def never_mapped(command, **_):
+            raise subprocess.TimeoutExpired(command, 30)
+        with patch.object(lane.subprocess, "run", never_mapped), \
+                self.assertRaisesRegex(RuntimeError, "never filled the X screen"):
+            lane.fill_x11_screen(vm)
+        self.assertEqual(killed, [True])
+
+
 class LockFaillock(unittest.TestCase):
     """V-LOCK-FAILLOCK: the lock screen's password goes through GDM's worker,
     so the login service's pam_faillock applies to it."""
@@ -6223,6 +6400,185 @@ class LockFaillock(unittest.TestCase):
             serial.write_text("one\r\ntwo\npart")
             self.assertEqual(lane.complete_serial(serial), "one\r\ntwo\n")
 
+
+class NoUpdater(unittest.TestCase):
+    """V-NO-UPDATER: no gate may depend on the time of day. In marlin-vm run
+    46218930518 Marlin's uupd.timer (OnCalendar=*-*-* 04:00:00) fired in the
+    guest during the gates; its failed update's critical banner broke
+    V-WINDOW-MENU and eight later gates."""
+    FIXTURES = Path(__file__).resolve().parents[2] / "packaging/marlin/vm-lane"
+    # Lines from that run's serial journal.
+    RUN_46218930518 = (
+        "[  657.659942] systemd[1]: Starting Universal Blue Update Oneshot Service...\n"
+        '[  664.249117] uupd[39651]: {"level":"ERROR","msg":"module_fail","module":"system"}\n'
+        "[  664.281873] systemd[1]: uupd.service: Triggering OnFailure= dependencies.\n"
+        "[  664.283997] systemd[1]: Created slice Slice /system/tunaos-uupd-notify.\n"
+        "[  664.349517] (notify-send)[40106]: pam_unix(login:session): session opened for user "
+        "tuna-test(uid=1000) by tuna-test(uid=0)\n")
+    # The lane's own notifications and timers, as every run logs them.
+    QUIET = ("[  729.742998] qemu-ga[695]: info: guest-exec called: \"/usr/libexec/tuna-vm-lifecycle gates-notify "
+             "send 2d34daea Tuna VM Gates first banner\"\n"
+             "[  664.741825] runuser[40137]: pam_unix(runuser:session): session opened for user tuna-test(uid=1000)\n"
+             "[  859.119869] systemd[1]: tuna-vm-suspend.timer: Deactivated successfully.\n"
+             # Run 46226281613 (marlin-vm-autotz): QGA logs the lane's own query.
+             "[  124.179176] qemu-ga[694]: info: guest-exec called: \"/usr/libexec/tuna-vm-lifecycle updaters "
+             "uupd.timer uupd.service tunaos-uupd-notify@uupd.service.service --user podman-auto-update.timer\"\n")
+
+    @staticmethod
+    def unit(name, load="masked", active="inactive", entered="0", exited="0", restarts="0"):
+        row = {"Id": name, "LoadState": load, "ActiveState": active,
+               "ActiveEnterTimestampMonotonic": entered, "InactiveExitTimestampMonotonic": exited}
+        if name.endswith(".service"):
+            row["NRestarts"] = restarts
+        return row
+
+    @staticmethod
+    def timer(name, unit, active="active", fired="0", load="loaded"):
+        return {"Id": name, "Unit": unit, "LoadState": load, "ActiveState": active,
+                "LastTriggerUSecMonotonic": fired}
+
+    def observed(self):
+        """The masked test layer's guest after a lifecycle run."""
+        units = [self.unit(name) for name in lane.UPDATER_UNITS]
+        units += [self.unit(name, load="loaded") for name in lane.UPDATE_NOTIFIER_UNITS]
+        timers = [self.timer(name, name.replace(".timer", ".service")) for name in
+                  ("archlinux-keyring-wkd-sync.timer", "man-db.timer", "shadow.timer", "tunaos-countme.timer")]
+        timers += [self.timer("systemd-tmpfiles-clean.timer", "systemd-tmpfiles-clean.service", fired="900123456"),
+                   self.timer("uupd.timer", "", active="inactive", load="masked")]
+        return {"units": units, "timers": timers, "user_timers": ["podman-auto-update.timer"],
+                "user_units": {"podman-auto-update.service": "masked", "podman-auto-update.timer": "masked"}}
+
+    def test_masked_updaters_and_vetted_timers_pass(self):
+        self.assertEqual(lane.updater_problems(self.observed(), self.QUIET), [])
+
+    def test_run_46218930518_fails(self):
+        observed = self.observed()
+        observed["units"] = [self.unit("uupd.timer", load="loaded", active="active", entered="12388600", exited="12388600"),
+                             self.unit("uupd.service", load="loaded", active="failed", entered="0",
+                                       exited="657659942", restarts="3")]
+        observed["units"] += [row for row in self.observed()["units"] if row["Id"] not in ("uupd.timer", "uupd.service")]
+        observed["timers"][-1] = self.timer("uupd.timer", "uupd.service", fired="657000000")
+        problems = lane.updater_problems(observed, self.QUIET + self.RUN_46218930518)
+        for expected in ("uupd.timer is loaded, not masked", "uupd.timer ran", "uupd.service ran",
+                         "unvetted timer uupd.timer (starts uupd.service) fired", "3 updater journal line(s)"):
+            self.assertTrue(any(expected in problem for problem in problems), (expected, problems))
+
+    def test_the_journal_alone_fails(self):
+        """An update notification in the journal fails even when systemd's
+        state looks clean, whichever line shows it."""
+        for line in self.RUN_46218930518.splitlines(keepends=True)[1:]:
+            if "Triggering OnFailure" in line:
+                continue
+            with self.subTest(line=line):
+                problems = lane.updater_problems(self.observed(), self.QUIET + line)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("1 updater journal line(s)", problems[0])
+
+    def test_a_slipped_in_timer_fails_whether_armed_or_fired(self):
+        for row in (self.timer("flatpak-system-update.timer", "flatpak-system-update.service"),
+                    self.timer("rpm-ostreed-automatic.timer", "rpm-ostreed-automatic.service",
+                               active="inactive", fired="4000000")):
+            with self.subTest(timer=row["Id"]):
+                observed = self.observed()
+                observed["timers"].append(row)
+                problems = lane.updater_problems(observed, self.QUIET)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"unvetted timer {row['Id']}", problems[0])
+        # An unvetted timer that is neither armed nor fired runs nothing.
+        observed = self.observed()
+        observed["timers"].append(self.timer("fstrim.timer", "fstrim.service", active="inactive"))
+        self.assertEqual(lane.updater_problems(observed, self.QUIET), [])
+
+    def test_user_timers_must_be_masked_or_vetted(self):
+        observed = self.observed()
+        observed["user_timers"].append("bluefin-dynamic-wallpaper.timer")
+        observed["user_units"]["bluefin-dynamic-wallpaper.timer"] = "enabled"
+        self.assertIn("unvetted user timer bluefin-dynamic-wallpaper.timer is enabled",
+                      lane.updater_problems(observed, self.QUIET))
+        observed = self.observed()
+        observed["user_units"]["podman-auto-update.timer"] = "enabled"
+        self.assertEqual(lane.updater_problems(observed, self.QUIET),
+                         ["user podman-auto-update.timer is enabled, not masked",
+                          "unvetted user timer podman-auto-update.timer is enabled"])
+
+    def test_missing_evidence_is_never_a_pass(self):
+        self.assertTrue(lane.updater_problems({}, self.QUIET))
+        observed = self.observed()
+        observed["units"] = observed["units"][1:]
+        self.assertEqual(lane.updater_problems(observed, self.QUIET), [f"{lane.UPDATER_UNITS[0]} was not read"])
+        observed = self.observed()
+        observed["timers"] = []
+        self.assertEqual(lane.updater_problems(observed, self.QUIET), ["no system timers were read"])
+        records = {}
+        with tempfile.TemporaryDirectory() as out:
+            lane.record_updaters({"error": "RuntimeError: guest-agent command guest-exec rejected"}, self.QUIET, out,
+                                 lambda name, ok, detail: records.__setitem__(name, (ok, detail)))
+            self.assertIn("error", json.loads(Path(out, "updaters.json").read_text()))
+        self.assertFalse(records["V-NO-UPDATER"][0])
+        self.assertIn("not read", records["V-NO-UPDATER"][1])
+        with tempfile.TemporaryDirectory() as out:
+            lane.record_updaters(self.observed(), self.QUIET, out,
+                                 lambda name, ok, detail: records.__setitem__(name, (ok, detail)))
+        self.assertTrue(records["V-NO-UPDATER"][0], records)
+
+    def test_both_test_layers_mask_every_checked_updater(self):
+        for name in ("Containerfile", "Containerfile.published"):
+            with self.subTest(fixture=name):
+                source = (self.FIXTURES / name).read_text()
+                system = re.findall(r"&& systemctl mask ([^\\\n]+)", source)
+                user = re.findall(r"&& systemctl --global mask ([^\\\n]+)", source)
+                masked = {unit for line in system for unit in line.split()}
+                self.assertLessEqual(set(lane.UPDATER_UNITS), masked)
+                self.assertEqual([tuple(line.split()) for line in user], [lane.USER_UPDATER_UNITS])
+
+    def test_the_lane_asks_the_guest_for_every_checked_unit(self):
+        agent = unittest.mock.Mock()
+        agent.run.return_value = {"units": []}
+        with patch.object(lane.guest_agent, "GuestAgent", return_value=agent):
+            self.assertEqual(lane.observe_updaters("/agent"), {"units": []})
+        agent.run.assert_called_once_with("updaters", *lane.UPDATER_UNITS, *lane.UPDATE_NOTIFIER_UNITS,
+                                          "--user", *lane.USER_UPDATER_UNITS)
+        agent.close.assert_called_once_with()
+        with patch.object(lane.guest_agent, "GuestAgent", side_effect=OSError("no socket")):
+            self.assertEqual(lane.observe_updaters("/agent"), {"error": "OSError: no socket"})
+
+    def test_guest_reads_systemd_state(self):
+        source = self.FIXTURES / "tuna-vm-lifecycle"
+        tree = ast.parse(source.read_text())
+        wanted = {"UNIT_NAME", "UPDATER_PROPERTIES", "TIMER_PROPERTIES", "USER_UNIT_DIRS"}
+        body = [node for node in tree.body
+                if (isinstance(node, ast.Assign) and {getattr(t, "id", None) for t in node.targets} & wanted)
+                or (isinstance(node, ast.FunctionDef) and node.name in ("systemctl_show", "updater_state"))]
+        calls = []
+
+        def call(*argv, check=True):
+            calls.append(argv)
+            if argv[:2] == ("systemctl", "list-units"):
+                return json.dumps([{"unit": "man-db.timer"}, {"unit": "uupd.timer"}])
+            if argv[:2] == ("systemctl", "show"):
+                return "\n\n".join(f"Id={name}\nLoadState=masked\nNRestarts=0" for name in argv[3:])
+            if argv[:3] == ("systemctl", "--global", "is-enabled"):
+                self.assertFalse(check)
+                return "masked" if argv[3].startswith("podman") else ""
+            raise AssertionError(argv)
+        with tempfile.TemporaryDirectory() as root:
+            wants = Path(root, "etc/timers.target.wants")
+            wants.mkdir(parents=True)
+            (wants / "podman-auto-update.timer").symlink_to("/usr/lib/systemd/user/podman-auto-update.timer")
+            Path(root, "lib/default.target.requires").mkdir(parents=True)
+            (Path(root, "lib/default.target.requires") / "other.timer").touch()
+            scope = {"re": re, "json": json, "pathlib": __import__("pathlib"), "call": call}
+            exec(compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), scope)
+            scope["USER_UNIT_DIRS"] = (str(Path(root, "etc")), str(Path(root, "lib")), str(Path(root, "absent")))
+            state = scope["updater_state"](["uupd.service"], ["podman-auto-update.service"])
+            self.assertTrue(scope["UNIT_NAME"].fullmatch("tunaos-uupd-notify@uupd.service.service"))
+            self.assertFalse(scope["UNIT_NAME"].fullmatch("uupd.service; reboot"))
+        self.assertEqual(state["units"], [{"Id": "uupd.service", "LoadState": "masked", "NRestarts": "0"}])
+        self.assertEqual([row["Id"] for row in state["timers"]], ["man-db.timer", "uupd.timer"])
+        self.assertEqual(state["user_timers"], ["other.timer", "podman-auto-update.timer"])
+        self.assertEqual(state["user_units"], {"other.timer": "unknown", "podman-auto-update.service": "masked",
+                                               "podman-auto-update.timer": "masked"})
+        self.assertIn(("systemctl", "list-units", "--all", "--type=timer", "--output=json"), calls)
 
 
 if __name__ == "__main__":

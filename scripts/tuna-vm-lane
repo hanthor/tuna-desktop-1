@@ -17,6 +17,9 @@ then asserts from outside the guest:
              width at y=5, over a non-uniform desktop (not a blank or
              splash screen)
   V-NOPANIC  no "panicked" anywhere in the serial log
+  V-NO-UPDATER  the test layer's masked updaters never started, only vetted
+             timers armed or fired, and the serial journal shows no updater
+             or update notification (no gate depends on the time of day)
 
 Writes to --out: serial.log, tuna-lines.log (every tuna-* line),
 boot-NNN.png frames, V-OVERVIEW.png (the login overview),
@@ -944,6 +947,108 @@ def record_datetime_gates(result, published, record):
     if not result["assertions"] or failed:
         raise RuntimeError(f"Date & Time gates failed: {', '.join(failed) or 'no assertions'}")
 
+
+# V-NO-UPDATER. The lane proves Tuna Desktop on the installed image, not the
+# image's updater, and no gate may depend on the time of day. Marlin's
+# uupd.timer (OnCalendar=*-*-* 04:00:00, RandomizedDelaySec=15m) started uupd
+# in the guest of marlin-vm run 46218930518 at about 04:09 UTC. The update
+# failed without registry access, and uupd.service's OnFailure= companion,
+# tunaos-uupd-notify@, posted a critical "Updates failed" banner that never
+# times out, 8 s before V-WINDOW-MENU, then again on each of uupd's restarts.
+# The CI test layers (packaging/marlin/vm-lane/Containerfile and
+# Containerfile.published) mask the image's updaters, never the shipped image.
+UPDATER_UNITS = ("uupd.timer", "uupd.service", "bootc-fetch-apply-updates.timer",
+                 "bootc-fetch-apply-updates.service", "podman-auto-update.timer", "podman-auto-update.service")
+USER_UPDATER_UNITS = ("podman-auto-update.timer", "podman-auto-update.service")
+# uupd.service's OnFailure= notifier (uupd.service.d/20-tunaos.conf).
+UPDATE_NOTIFIER_UNITS = ("tunaos-uupd-notify@uupd.service.service",)
+# Timers that may arm and fire during the lane: none updates anything or
+# posts a notification. Any other armed or fired timer fails V-NO-UPDATER
+# until it is masked in the test layers or vetted here.
+VETTED_TIMERS = (
+    "archlinux-keyring-wkd-sync.timer",  # refreshes the keyring's PGP keys
+    "man-db.timer",
+    "shadow.timer",
+    "systemd-tmpfiles-clean.timer",  # OnBootSec=15min: fires during the lifecycle
+    "tunaos-countme.timer",  # anonymous adoption estimate; no notification
+    "tuna-vm-suspend.timer",  # the lifecycle's own transient V-SUSPEND trigger
+)
+VETTED_USER_TIMERS = ()
+# What the updater and its notifier write to the serial journal: uupd's own
+# log, systemd's lines for the notifier unit, and notify-send started as a
+# PAM session by a system service (machinectl shell). The lane's own
+# notifications come from runuser, and QGA's log of the lane's `updaters`
+# call names the notifier unit only as an argument.
+UPDATER_JOURNAL_RE = re.compile(r"\buupd\[\d+\]:|\bsystemd\[\d+\]: .*tunaos-uupd-notify|\(notify-send\)\[\d+\]:")
+
+
+def unit_ran(row):
+    """Whether systemd started the unit this boot (monotonic stamps are zero
+    until it does)."""
+    return any((row.get(key) or "0") != "0" for key in
+               ("ActiveEnterTimestampMonotonic", "InactiveExitTimestampMonotonic", "NRestarts"))
+
+
+def updater_problems(observed, serial):
+    """V-NO-UPDATER: the guest's `updaters` evidence and the serial journal
+    show every updater masked and idle, only vetted timers armed or fired,
+    and no updater or update notification in the journal."""
+    problems = []
+    units = {row.get("Id"): row for row in observed.get("units") or []}
+    for unit in UPDATER_UNITS + UPDATE_NOTIFIER_UNITS:
+        row = units.get(unit)
+        if row is None:
+            problems.append(f"{unit} was not read")
+            continue
+        if unit in UPDATER_UNITS and row.get("LoadState") != "masked":
+            problems.append(f"{unit} is {row.get('LoadState')}, not masked")
+        if unit_ran(row):
+            problems.append(f"{unit} ran ({row.get('ActiveState')})")
+    user = observed.get("user_units") or {}
+    for unit in USER_UPDATER_UNITS:
+        if user.get(unit) != "masked":
+            problems.append(f"user {unit} is {user.get(unit)}, not masked")
+    for timer in observed.get("user_timers") or []:
+        if timer not in VETTED_USER_TIMERS and user.get(timer) != "masked":
+            problems.append(f"unvetted user timer {timer} is {user.get(timer)}")
+    timers = observed.get("timers") or []
+    if not timers:
+        problems.append("no system timers were read")
+    for row in timers:
+        fired = (row.get("LastTriggerUSecMonotonic") or "0") != "0"
+        if row.get("Id") not in VETTED_TIMERS and (fired or row.get("ActiveState") == "active"):
+            problems.append(f"unvetted timer {row.get('Id')} (starts {row.get('Unit')}) "
+                            f"{'fired' if fired else 'is armed'}")
+    journal = [line.strip() for line in serial.splitlines() if UPDATER_JOURNAL_RE.search(line)]
+    if journal:
+        problems.append(f"{len(journal)} updater journal line(s), first: {journal[0][:240]}")
+    return problems
+
+
+def observe_updaters(agent_path):
+    """The guest's `updaters` evidence, or the error that kept it unread."""
+    agent = None
+    try:
+        agent = guest_agent.GuestAgent(agent_path)
+        return agent.run("updaters", *UPDATER_UNITS, *UPDATE_NOTIFIER_UNITS, "--user", *USER_UPDATER_UNITS)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+    finally:
+        if agent is not None:
+            agent.close()
+
+
+def record_updaters(observed, serial, out, record):
+    with open(os.path.join(out, "updaters.json"), "w") as stream:
+        json.dump(observed, stream, indent=2)
+    if "error" in observed:
+        record("V-NO-UPDATER", False, f"the guest's updater state was not read: {observed['error']}"[:900])
+        return
+    problems = updater_problems(observed, serial)
+    record("V-NO-UPDATER", not problems,
+           "; ".join(problems)[:900] if problems else
+           f"{', '.join(UPDATER_UNITS)} masked and never started, nor {', '.join(UPDATE_NOTIFIER_UNITS)}; "
+           "only vetted timers armed or fired; no updater or update notification in the journal (updaters.json)")
 
 
 def media_volume_ok(text):
@@ -4355,21 +4460,122 @@ def run_soak(qmp, vm, agent_path, out, record, seconds, warmup, interval, revisi
 
 
 
+def native_gpu_devices(profile="lifecycle", outputs=1):
+    if profile == "colour":
+        # The colour consumer is its own boot, never the app-integration one.
+        if outputs != 1:
+            raise ValueError("virgl DEV profile has one scanout")
+        return ["-device", "pcie-root-port,id=tuna-gpu-port,chassis=1,slot=1",
+                "-device", "virtio-vga-gl,bus=tuna-gpu-port,x-pcie-pm-no-soft-reset=on,"
+                           f"xres={WIDTH},yres={HEIGHT}"]
+    # The native automatic-timezone consumer keeps the ordinary GPU topology.
+    if profile not in ("lifecycle", "autotz"):
+        raise ValueError("unknown native VM profile")
+    return baseline.gpu_devices(outputs=outputs)
+
+
+def fill_x11_screen(vm):
+    """Give QEMU's full-screen gtk window the whole WIDTH x HEIGHT X screen.
+
+    gtk_window_fullscreen() only asks an EWMH window manager, and the owned
+    Xvfb screen runs none, so the window kept its first size: QEMU's 640x480
+    placeholder surface plus the menu bar it hides afterwards (ui/gtk.c
+    gd_display_init), 640x505. The gtk display hands its drawing-area size to
+    the guest as the virtio-gpu preferred mode (gd_configure ->
+    dpy_set_ui_info), so the guest compositor drove 640x505 (run
+    46095604445). With no window manager X applies another client's
+    configure request directly: this does the window manager's part, before
+    the guest kernel reads its modes."""
+    try:
+        subprocess.run(["xdotool", "search", "--sync", "--onlyvisible", "--name", "^QEMU",
+                        "windowmove", "%@", "0", "0", "windowsize", "%@", str(WIDTH), str(HEIGHT)],
+                       check=True, capture_output=True, timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        vm.kill()
+        raise RuntimeError(f"QEMU's gtk window never filled the X screen: {error}") from error
+
+
+def grab_x11_scanout(path, fmt="ppm"):
+    """Write the virgl DEV profile's presented scanout to `path` as PPM or PNG.
+
+    QEMU's `-display gtk,gl=on,full-screen=on` blits the guest's GL scanout
+    over its window (ui/gtk-egl.c gd_egl_scanout_flush: egl_fb_blit into the
+    window framebuffer), which fill_x11_screen sized to the whole WIDTH x
+    HEIGHT Xvfb screen; the guest takes that size as its mode, so the blit is
+    1:1 and the X screen holds exactly the frame QEMU presented. A screen of
+    any other size would stretch the scanout: refused, not resampled. V-DRM
+    requires the guest's lit mode to be WIDTH x HEIGHT on this profile."""
+    if fmt not in ("ppm", "png"):
+        raise ValueError(f"unsupported scanout format {fmt}")
+    ffmpeg = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    staging, encoded = f"{path}.x11.ppm", f"{path}.x11.png"
+
+    def run(*arguments):
+        try:
+            subprocess.run([*ffmpeg, *arguments], check=True, capture_output=True, timeout=15)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"x11grab: {error.stderr.decode(errors='replace').strip()}") from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("x11grab timed out") from error
+
+    run("-f", "x11grab", "-draw_mouse", "0", "-i", os.environ["DISPLAY"],
+        "-frames:v", "1", "-c:v", "ppm", "-f", "image2", "-update", "1", staging)
+    w, h, _ = read_ppm(staging)
+    if (w, h) != (WIDTH, HEIGHT):
+        raise RuntimeError(f"X screen is {w}x{h}, not the {WIDTH}x{HEIGHT} scanout: "
+                           "the GL blit would be stretched")
+    if fmt == "ppm":
+        os.replace(staging, path)
+        return
+    run("-i", staging, "-c:v", "png", "-f", "image2", "-update", "1", encoded)
+    os.unlink(staging)
+    os.replace(encoded, path)
+
+
+class X11ScanoutQmp(baseline.Qmp):
+    """QMP for the virgl DEV profile, whose screendump reads the X screen.
+
+    QEMU 10.2 qmp_screendump (ui/ui-qmp-cmds.c) takes qemu_console_surface(),
+    which ui/console.c returns only for a SCANOUT_SURFACE console. A virgl
+    scanout is SCANOUT_TEXTURE, so screendump answers "no surface" under every
+    display backend (gtk, egl-headless and dbus alike); egl-headless and dbus
+    GL also need a DRM render node the runner does not have. The gtk display
+    presents that texture on the owned Xvfb screen (grab_x11_scanout), so
+    screendumps and frames are taken there, after QEMU presented them, never
+    from inside the guest."""
+
+    def cmd(self, command, **args):
+        if command != "screendump":
+            return super().cmd(command, **args)
+        if set(args) - {"filename", "format"}:
+            raise ValueError(f"unsupported screendump arguments {sorted(args)}")
+        grab_x11_scanout(args["filename"], args.get("format", "ppm"))
+        return {}
+
+
 def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, native_relative_mouse=False,
-         observer_records=None, display_bus=None, credentials=()):
+         observer_records=None, display_bus=None, credentials=(), profile="lifecycle"):
     ovmf = next((p for p in OVMF if os.path.exists(p)), None)
     if not ovmf:
         sys.exit("tuna-vm-lane: OVMF firmware not found (install ovmf)")
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     if require_kvm and not kvm:
         sys.exit("tuna-vm-lane: KVM required but /dev/kvm is not accessible; refusing emulation")
+    display = "none"
+    if profile == "colour":
+        if (not os.environ.get("DISPLAY") or os.environ.get("LIBGL_ALWAYS_SOFTWARE") != "1"
+                or os.environ.get("GALLIUM_DRIVER") != "llvmpipe"):
+            raise RuntimeError("virgl DEV profile requires its owned Xvfb/software-GL launcher")
+        # full-screen hides the menu bar and sizes the window to the X screen
+        # (grab_x11_scanout reads the presented scanout from it).
+        display = "gtk,gl=on,full-screen=on"
     qmp_path = os.path.join(scratch, "qmp.sock")
     agent_path = os.path.join(scratch, "qga.sock")
     serial = os.path.join(out, "serial.log")
     qemu = ["qemu-system-x86_64", "-machine", "q35", "-m", "6144", "-smp", "4",
             "-bios", ovmf, "-snapshot",
             "-drive", f"file={disk},format=raw,if=virtio,cache=unsafe",
-            *baseline.gpu_devices(outputs=2 if display_bus else 1),
+            *native_gpu_devices(profile, outputs=2 if display_bus else 1),
             "-device", "qemu-xhci", "-device", "usb-tablet", "-device", "usb-kbd",
             # The virtio keyboard carries multimedia evdev codes; USB's
             # boot-protocol keyboard has no consumer-control usages.
@@ -4380,7 +4586,7 @@ def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, n
             # The app-integration boot exposes QEMU's D-Bus display on a
             # private bus: its Console.SetUIInfo connects/disconnects the
             # second virtio-gpu scanout (real guest DRM hotplug).
-            "-display", f"dbus,addr={display_bus},gl=off" if display_bus else "none",
+            "-display", f"dbus,addr={display_bus},gl=off" if display_bus else display,
             "-serial", f"file:{serial}",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-nic", "user,model=virtio-net-pci"]
@@ -4405,7 +4611,10 @@ def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, n
     if kvm:
         qemu[1:1] = ["-enable-kvm", "-cpu", "host"]
     log(f"booting {disk} (kvm={kvm})")
-    result = subprocess.Popen(qemu), qmp_path, serial, kvm
+    vm = subprocess.Popen(qemu)
+    if profile == "colour":
+        fill_x11_screen(vm)
+    result = vm, qmp_path, serial, kvm
     return (*result, agent_path) if guest_agent else result
 
 
@@ -4652,8 +4861,10 @@ def repeat_boots(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--profile", choices=("lifecycle", "autotz", "gnome-reference", "tuna-reference"), default="lifecycle",
-                    help="ordinary lifecycle (default), required independent native automatic-timezone consumer, or explicit paired DEV member")
+    ap.add_argument("--profile", choices=("lifecycle", "autotz", "colour", "gnome-reference", "tuna-reference"),
+                    default="lifecycle",
+                    help="ordinary lifecycle (default), required independent native automatic-timezone consumer, "
+                         "additional required DEV colour consumer, or explicit paired DEV member")
     ap.add_argument("--reference-base-evidence",
                     help="actual normal-CI raw index and successful platform cosign verification directory")
     ap.add_argument("--disk", required=True)
@@ -4695,6 +4906,10 @@ def main():
         if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1
                 or a.soak or a.fresh_accounts or a.published or a.strip_edge):
             ap.error("native autotz requires KVM, exact installed image admission and one pristine boot")
+    if a.profile == "colour":
+        if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1
+                or a.soak or a.fresh_accounts or a.published or a.strip_edge):
+            ap.error("native colour requires KVM, exact installed image admission and one pristine boot")
     if a.fresh_gdm_trace and not a.fresh_accounts:
         ap.error("--fresh-gdm-trace requires --fresh-accounts")
     if a.profile in ("gnome-reference", "tuna-reference"):
@@ -4723,8 +4938,8 @@ def main():
     if a.strip_edge and not a.strip_image:
         ap.error("--strip-edge requires exact installed image admission")
     if a.strip_image:
-        if not a.tour and a.profile != "autotz":
-            ap.error("--strip-image requires --tour lifecycle or explicit native autotz consumer")
+        if not a.tour and a.profile not in ("autotz", "colour"):
+            ap.error("--strip-image requires --tour lifecycle or explicit native autotz or colour consumer")
         with open(a.strip_image, "rb") as stream:
             raw = stream.read(1048577)
         if len(raw) > 1048576:
@@ -4770,7 +4985,7 @@ def main():
             sys.exit(f"tuna-vm-lane: the QEMU display bus never appeared at {display_socket}")
     vm, qmp_path, serial_path, kvm, agent_path = boot(os.path.abspath(a.disk), out, scratch, a.timeout, a.require_kvm,
                                                       guest_agent=True, native_relative_mouse=True,
-                                                      display_bus=display_bus)
+                                                      display_bus=display_bus, profile=a.profile)
     start = time.time()
     drm = shell = None
     elapsed = 0.0
@@ -4778,8 +4993,9 @@ def main():
     panel_desc = "never checked"
     tour_serial_end = None
     manager_ready = False
+    updaters = {"error": "the lane stopped before reading it"}
     try:
-        qmp = baseline.Qmp(qmp_path)
+        qmp = (X11ScanoutQmp if a.profile == "colour" else baseline.Qmp)(qmp_path)
         try:
             login_ok = gdm_login(qmp, agent_path, out, record, tuna_greeter=not a.published)
         except (OSError, RuntimeError, ValueError) as error:
@@ -4866,6 +5082,16 @@ def main():
             finally:
                 if agent is not None:
                     agent.close()
+            if a.profile == "colour":
+                try:
+                    if not manager_ready:
+                        raise RuntimeError("original installed native session owner admission failed")
+                    from colour_vm import run as run_consumer
+                    factory = lambda *, deadline=None: guest_agent.GuestAgent(agent_path, deadline=deadline)
+                    run_consumer(qmp, factory, os.path.join(out, "colour"), strip_image, owner, vm)
+                    record("V-COLOUR", True, "complete installed DEV virgl consumer; not physical HDR or signed-release qualification")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    record("V-COLOUR", False, str(error))
             if a.profile == "autotz":
                 try:
                     if not manager_ready:
@@ -4922,6 +5148,8 @@ def main():
             if all(f"tuna-vm-health: {name} ready" in text for name in PORTAL_PROBES):
                 break
             time.sleep(2)
+        # V-NO-UPDATER's evidence, from the guest that ran every gate.
+        updaters = observe_updaters(agent_path)
         qmp.cmd("quit")
     finally:
         try:
@@ -4939,11 +5167,19 @@ def main():
     text = read_text(serial_path)
     drm = drm or DRM_RE.search(text)
     shell = shell or SHELL_RE.search(text)
-    record("V-DRM", bool(drm), f"DRM/KMS output lit: {drm.group(0) if drm else 'no drm: output line'}")
+    # The virgl profile's screendumps are 1:1 only at the X screen's mode
+    # (grab_x11_scanout).
+    mode_ok = (not drm or a.profile != "colour"
+               or (int(drm.group(2)), int(drm.group(3))) == (WIDTH, HEIGHT))
+    record("V-DRM", bool(drm) and mode_ok,
+           f"DRM/KMS output lit: {drm.group(0) if drm else 'no drm: output line'}"
+           + ("" if mode_ok else f", not the {WIDTH}x{HEIGHT} X screen scanned out 1:1"))
     record("V-SHELL", bool(shell) and EXHAUSTED not in text,
            "tuna-shell-gtk started under supervision" if shell
            else "no tuna-shell-gtk: keybindings line")
     results.setdefault("V-PANEL", (False, "session never came up, no screendump checked"))
+    if a.profile == "colour":
+        results.setdefault("V-COLOUR", (False, "native session never admitted; required colour consumer did not run"))
     if a.tour:
         from vm_desktop_gates import GATES as DESKTOP_GATES
         from vm_wm_gates import CLEANUP_GATE, GATES as WM_GATES
@@ -4981,6 +5217,7 @@ def main():
                f"Super+L and PAM unlock transitions: {transitions}")
     panics = [ln for ln in text.splitlines() if "panicked" in ln]
     record("V-NOPANIC", not panics, panics[0] if panics else "no panicked in serial log")
+    record_updaters(updaters, text, out, record)
     if a.published:
         record("V-STRICT-PUBLISHED", is_strict_published(mode),
                "published acquisition; no legacy or current-build substituted capability waivers permitted")
