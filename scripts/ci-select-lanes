@@ -102,23 +102,20 @@ NEEDS = {
 # marlin-vm matrix legs; ci.yml names each leg's job and artifact after
 # `artifact`. A marlin-vm run always has the primary lifecycle leg, the
 # required native automatic-timezone leg and the required native DEV virgl
-# colour leg (P-DS-03). The Orca 51 leg runs on push, schedule and
-# dispatch, and on a pull request that runs parity-ledger: the ledger cites its
-# V-ORCA-* gates from `marlin-vm-orca51/assertions.txt`, as it cites V-AUTOTZ
-# from `marlin-vm-autotz/assertions.txt`. The paired GNOME/Tuna references run
+# colour leg (P-DS-03). The primary lifecycle leg runs the V-ORCA-* gates
+# against the image's own Arch Orca 51, and the ledger reads them from
+# `marlin-vm/assertions.txt`, as it reads V-AUTOTZ from
+# `marlin-vm-autotz/assertions.txt`. The paired GNOME/Tuna references run
 # off pull requests only (each leg rebuilds the image and boots a VM for ~30
 # hosted minutes).
 VM_PRIMARY = [
-    {"profile": "lifecycle", "orca": "distribution", "artifact": "marlin-vm"},
-    {"profile": "autotz", "orca": "distribution", "artifact": "marlin-vm-autotz"},
-    {"profile": "colour", "orca": "distribution", "artifact": "native-colour"},
+    {"profile": "lifecycle", "artifact": "marlin-vm"},
+    {"profile": "autotz", "artifact": "marlin-vm-autotz"},
+    {"profile": "colour", "artifact": "native-colour"},
 ]
-VM_ORCA51 = {"profile": "lifecycle", "orca": "upstream51", "artifact": "marlin-vm-orca51"}
 VM_REFERENCES = [
-    {"profile": "gnome-reference", "session": "gnome", "orca": "distribution",
-     "artifact": "native-gnome51-reference"},
-    {"profile": "tuna-reference", "session": "tuna", "orca": "distribution",
-     "artifact": "native-tuna-reference"},
+    {"profile": "gnome-reference", "session": "gnome", "artifact": "native-gnome51-reference"},
+    {"profile": "tuna-reference", "session": "tuna", "artifact": "native-tuna-reference"},
 ]
 
 # Code (still CORE plus the rotation) whose only end-to-end proof is one
@@ -537,11 +534,9 @@ def select(event, run_number, size, changed, wf_lanes=None):
     return [lane for lane in LANES if lane in chosen], "; ".join(reasons)
 
 
-def vm_matrix(event, lanes):
-    """The marlin-vm strategy matrix for this event and lane selection."""
+def vm_matrix(event):
+    """The marlin-vm strategy matrix for this event."""
     legs = list(VM_PRIMARY)
-    if event != "pull_request" or "parity-ledger" in lanes:
-        legs.append(VM_ORCA51)
     if event != "pull_request":
         legs += VM_REFERENCES
     return {"include": legs}
@@ -580,7 +575,7 @@ def main():
             wf_lanes = workflow_lanes(*workflow_texts(args.base))
         lanes, reason = select(args.event, args.run_number, args.size, changed, wf_lanes)
     print("lanes=" + json.dumps(lanes, separators=(",", ":")))
-    print("vm_matrix=" + json.dumps(vm_matrix(args.event, lanes), separators=(",", ":")))
+    print("vm_matrix=" + json.dumps(vm_matrix(args.event), separators=(",", ":")))
     message = f"ci lanes: {', '.join(lanes) or 'none'}\nreason: {reason}\n"
     sys.stderr.write(message)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

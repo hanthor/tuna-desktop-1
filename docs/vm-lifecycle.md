@@ -1,6 +1,6 @@
 # Marlin VM lifecycle proof
 
-The `marlin-vm` and `marlin-vm-orca51` CI jobs install the ordinary Marlin
+The `marlin-vm` CI job's lifecycle leg installs the ordinary Marlin
 preview image built from source, then a CI-only fixture layer
 (`packaging/marlin/vm-lane/Containerfile`). The layer gives the image the
 published `marlin:tuna` login path: stock GDM with tunaOS's tuna-flavor GDM
@@ -13,8 +13,8 @@ No autologin or initial session exists: the lane drives GDM's user list and
 types the fixture password exactly as the published-flavor nightly does
 (`V-GREETER-LIST`, `V-GDM-FALLBACK`, `V-GDM-LOGIN`;
 `docs/marlin-tuna-nightly.md`), from the same `scripts/tuna-vm-lane` code.
-Logout must return to that GDM greeter. The ordinary two lifecycle/Orca rows
-retain five pristine boots, the default GPU, fresh-account journeys and all
+Logout must return to that GDM greeter. The ordinary lifecycle row
+retains five pristine boots, the default GPU, fresh-account journeys and all
 aggregate gates. These ordinary lifecycle fixtures do not change the shipped
 preview image; the independent paired DEV profiles and the separate required
 DEV colour row below are separate members of the same existing VM producer.
@@ -23,9 +23,22 @@ forwarded to the serial port. The fixture's session environment comes from
 `environment.d`,
 which gdm-wayland-session imports from the user manager; the per-login Orca
 test secret comes from a user environment generator.
-The ordinary CLI profile is `--profile lifecycle` (the default); its two
-matrix members keep their original distribution/upstream51 Orca contracts
-and `marlin-vm`/`marlin-vm-orca51` artifact identities.
+The ordinary CLI profile is `--profile lifecycle` (the default); its matrix
+member is the `marlin-vm` artifact.
+
+The lifecycle leg drives the image's own Arch Orca 51 through every
+V-ORCA-* gate the parity ledger cites. The fixture layer refuses to build
+unless the coherently upgraded image has `orca` 51 or newer, `at-spi2-core`
+2.58.6 or newer and AT-SPI's genuine Python overrides. Before the native
+keyboard, shell navigation and lock-privacy gates, the guest's
+`orca-provenance` receipt (`lifecycle/orca-runtime-provenance.json`)
+requires the live reader's `org.gnome.Orca1.Service` version to be the
+installed package's (Arch builds the signed git tag, so it appends
+`(rev <short hash>)`), and the loaded AT-SPI version and override package
+to match. Arch `extra` has shipped `orca 51.2-1` since 2026-11-21, so the
+separate `marlin-vm-orca51` leg, which built upstream Orca 51.0 from source
+while Arch shipped Orca 50, is retired. The published-flavor nightly keeps
+its activation and logout Orca scope.
 
 The speech lane invokes the pinned package factory through `bash`; the
 factory checkout's script execute bit is not an admission prerequisite.
@@ -385,7 +398,7 @@ unchanged native gates above can qualify the fix. No setup script may
 create the fresh accounts' records or invoke a cache operation to do so.
 
 Receipts are in `fresh-accounts-receipts.json`; frames per attempt and
-session. Both native VM jobs must complete the standard and administrator
+session. The native lifecycle job must complete the standard and administrator
 first login, real record creation, sudo policy, logout, manual second
 login, reboot, record retention and post-reboot login gates. Only Arch/GDM
 51 is covered by this native lane; helper-execution tests also cover
@@ -564,7 +577,7 @@ The artifact has package hashes and the source identity.
 Those hashes need not equal the local hashes above.
 The manifest also binds the package members to their hashes.
 
-The final `gdm51` overlay runs after every `pacman -Syu` and Orca step.
+The final `gdm51` overlay runs after every `pacman -Syu`.
 It checks both archive hashes and package metadata.
 It installs both packages in one transaction.
 It checks their versions, owners and installed bytes.
@@ -949,8 +962,8 @@ value; existing performance callers keep working without a guest agent.
 The independent DEV profiles `--profile gnome-reference` and
 `--profile tuna-reference` use the existing `scripts/tuna-vm-lane.boot()`,
 raw-disk installer, QMP/QGA transport, native KVM requirement and unchanged
-1280×800 GPU topology. They do not replace either ordinary five-boot Tuna
-lifecycle/Orca row, its tour, fresh-account journey or any existing gate.
+1280×800 GPU topology. They do not replace the ordinary five-boot Tuna
+lifecycle row, its tour, fresh-account journey or any existing gate.
 Whenever lane selection includes `marlin-vm`, both paired DEV members and
 their artifact-context consumer are required by the normal aggregate gate.
 There is no dispatch-only, repository-variable or credential skip for them.

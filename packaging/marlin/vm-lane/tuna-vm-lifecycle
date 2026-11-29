@@ -1422,7 +1422,7 @@ def owned_orca_observation(result, state, pid, contracts):
 
 def speech_selection(actual):
     """Read live SSIP-backed properties on the original genuine 51 connection."""
-    if not actual["ready"] or actual["state"] != "active" or actual["version"] != ["s", "51.0"]:
+    if not actual["ready"] or actual["state"] != "active" or not actual["version"][1].startswith("51."):
         raise RuntimeError("original genuine Orca 51 is required for speech selection")
     values = {}
     for name in ("CurrentServer", "CurrentSynthesizer"):
@@ -2993,11 +2993,10 @@ def main():
             print(json.dumps({"strip_stop_error": strip_stop_error(error)}))
             raise SystemExit(1) from None
     elif action == "orca-provenance":
+        # The image's own Arch Orca 51: the live reader's bus version must be
+        # the installed package's (Arch builds from the signed git tag, so it
+        # appends the short revision), with a genuine AT-SPI override.
         actual = orca_observation()
-        directory = pathlib.Path("/usr/share/tuna-vm-orca51")
-        documents = {p.name: p.read_text() for p in directory.iterdir() if p.is_file()}
-        if sum(len(text) for text in documents.values()) > 256 * 1024:
-            raise RuntimeError("package provenance exceeds bound")
         runtime = json.loads(call("python", "-c",
             "import json,gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi; "
             "import gi.overrides.Atspi as override; print(json.dumps({'version': list(Atspi.get_version()), "
@@ -3005,19 +3004,21 @@ def main():
         library_version = shlex.split(call("busctl", "--user", "call", actual["owner"],
             "/org/gnome/Orca1/Service", "org.gnome.Orca1.Service", "GetAtspiVersion", user=True))
         override = pathlib.Path(runtime["override_file"])
-        result = {"orca": actual, "documents": documents, "runtime": runtime,
+        packages = dict(line.split(" ", 1) for line in call("pacman", "-Q", "orca", "at-spi2-core").splitlines())
+        # pacman version: [epoch:]pkgver-pkgrel.
+        orca_pkgver = packages["orca"].rsplit("-", 1)[0].rpartition(":")[2]
+        result = {"orca": actual, "packages": packages, "runtime": runtime,
                   "loaded_atspi_version": library_version,
                   "override_package": call("pacman", "-Qqo", str(override)),
                   "override_sha256": hashlib.sha256(override.read_bytes()).hexdigest(),
                   "installed": call("pacman", "-Qi", "orca", "at-spi2-core")}
-        result["qualified"] = (actual["ready"] and actual["version"][1].startswith("51.0")
+        result["qualified"] = (actual["ready"] and orca_pkgver.startswith("51.")
+            and re.fullmatch(re.escape(orca_pkgver) + r"(?: \(rev [0-9a-f]+\))?", actual["version"][1]) is not None
             and actual["bus_name"] == "org.gnome.Orca1.Service"
             and runtime["override"] == "gi.overrides.Atspi"
             and result["override_package"] == "at-spi2-core"
             and tuple(runtime["version"]) >= (2, 58, 6)
-            and library_version == ["s", ".".join(str(part) for part in runtime["version"])]
-            and "8bc3e44bc5b7b66ec7e0cc5c82695c0075661922745d25724f5fc84a25602108" in documents["source-sha256.txt"]
-            and actual["launcher_sha256"] in documents["launcher-sha256.txt"])
+            and library_version == ["s", ".".join(str(part) for part in runtime["version"])])
     elif action == "orca-rapid-toggle":
         samples = []
         for enabled in [True, False] * 10:
