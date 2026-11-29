@@ -132,6 +132,7 @@ pub mod layer;
 pub mod lock;
 pub mod lockdown;
 pub(crate) mod lockdown_settings;
+mod login_screen_saver;
 pub mod login_services;
 mod logind_session;
 pub mod magnifier;
