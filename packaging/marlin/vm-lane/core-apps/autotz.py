@@ -1,7 +1,6 @@
 """Original-session automatic-timezone observations and owned D-Bus monitor."""
 import hashlib
 import importlib
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -366,12 +365,9 @@ def _mapped_libraries(context, gsd):
             with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as code:
                 if code.find(b'https://nominatim.gnome.org\0') < 0:
                     raise RuntimeError('actual mapped geocode default provider was not identified')
-                if code.find(b'zeeshanak@gnome.org\0') < 0:
-                    raise RuntimeError('actual mapped geocode default maintainer email was not identified')
             mapping['default_reverse_backend'] = {
                 'base_url': 'https://nominatim.gnome.org',
-                'maintainer_email': 'zeeshanak@gnome.org',
-                'source': 'literals in original mapped packaged GeocodeNominatim ELF',
+                'source': 'literal in original mapped packaged GeocodeNominatim ELF',
                 'provider_overridden': False,
                 'scope': 'backend-provenance-not-a-substitute-for-original-daemon-outcome'}
         ownership = _command(context, ['pacman', '-Qqo', filename])
@@ -435,7 +431,6 @@ def _zone_tab(text):
 
 
 def _gweather_cities(country_code):
-    """gsd 51.1 weather-tz.c weather_tz_db_get_locations() through the mapped libgweather."""
     """gsd 51.1 weather-tz.c weather_tz_db_get_locations() through the installed libgweather."""
     import gi
     gi.require_version('GWeather', '4.0')
@@ -462,8 +457,6 @@ def _gweather_cities(country_code):
     return {'country_found': True, 'incomplete': incomplete, 'entries': entries}
 
 
-def _reverse_geocode(context, state):
-    """Ask the daemon's real reverse geocoder what it answers on this guest's egress.
 # The reverse geocoder the daemon reaches during the stage is this owned stub.
 # nominatim.gnome.org/reverse answers from the requester's IP geolocation and
 # ignores lat/lon, so the real service makes the zone follow the runner's
@@ -481,32 +474,10 @@ STUB_COUNTRY = 'us'
 STUB_RADIUS_METRES = 50000
 HOSTS = Path('/etc/hosts')
 
-    GNOME 51.1 gsd-timezone-monitor.c takes only the country code from the
-    reverse lookup and then picks the zone nearest the GeoClue location among
-    that country's zone.tab and libgweather entries. nominatim.gnome.org's
-    /reverse answers with the requester's IP geolocation and ignores lat/lon,
-    so the country, and hence the zone, follows the runner's egress, not the
-    fixture. This independent same-egress request records that country and
-    the installed candidate data; it never redirects the daemon.
-    """
-    import urllib.parse
-    import urllib.request
-    gsd = _gsd(context)
-    if gsd != state['gsd']:
-        raise RuntimeError('original datetime unit PID/start/executable/bus owner changed')
-    mapped = _mapped_libraries(context, gsd)
-    libraries = {row['component']: row for row in mapped['libraries']}
-    backend = libraries['geocode_glib']['default_reverse_backend']
 
 def _stub_answer():
     """The real service's /reverse JSON shape, fixed for the fixture's point."""
     emulation = importlib.import_module('geoclue_fixture')._EMULATION
-    # geocode-nominatim.c geocode_nominatim_reverse_resolve(): g_ascii_dtostr
-    # coordinates plus format, email and addressdetails.
-    parameters = {'lat': '%.17g' % emulation['latitude'], 'lon': '%.17g' % emulation['longitude'],
-                  'format': 'json', 'email': backend['maintainer_email'], 'addressdetails': '1'}
-    url = backend['base_url'] + '/reverse?' + urllib.parse.urlencode(parameters)
-    request = urllib.request.Request(url, headers={'User-Agent': 'tuna-vm-lane autotz provider probe'})
     return {'lat': repr(emulation['latitude']), 'lon': repr(emulation['longitude']),
             'display_name': 'New York, New York, United States',
             'address': {'city': 'New York', 'state': 'New York', 'country': 'United States',
@@ -567,35 +538,6 @@ def _geocode_stub(nonce):
     import urllib.parse
     signal.alarm(STUB_SECONDS)
     started = time.monotonic()
-    with urllib.request.urlopen(request, timeout=10) as response:
-        status, content_type = response.status, response.headers.get('Content-Type')
-        body = response.read(65537)
-    provider = {'url': url, 'parameters': parameters, 'status': status, 'content_type': content_type,
-                'body': body.decode('utf-8', errors='replace'),
-                'body_sha256': hashlib.sha256(body).hexdigest(), 'epoch': time.time(),
-                'started_monotonic': started, 'completed_monotonic': time.monotonic(),
-                'source': 'independent same-egress request to the mapped default backend'}
-    if status != 200 or len(body) > 65536:
-        raise RuntimeError('actual reverse geocoder did not answer: ' + json.dumps(provider))
-    answer = json.loads(body)
-    address = answer.get('address') if isinstance(answer, dict) else None
-    country_code = address.get('country_code') if isinstance(address, dict) else None
-    if not isinstance(country_code, str) or re.fullmatch('[A-Za-z]{2}', country_code) is None:
-        raise RuntimeError('actual reverse geocoder answered no country code: ' + json.dumps(provider))
-    zone_tab = Path(TZ_DATA_FILE)
-    tzdb = {'path': TZ_DATA_FILE, 'sha256': _digest(zone_tab),
-            'package': _command(context, ['pacman', '-Qqo', TZ_DATA_FILE]).stdout.strip(),
-            'entries': _zone_tab(zone_tab.read_text(encoding='utf-8'))}
-    gweather = _gweather_cities(country_code) | {
-        'library': libraries['gweather']['path'], 'library_sha256': libraries['gweather']['sha256'],
-        'package': libraries['gweather']['package']}
-    if _gsd(context) != gsd:
-        raise RuntimeError('original datetime unit changed during reverse-geocode observation')
-    return {'gsd': gsd, 'provider': provider, 'country_code': country_code,
-            'probe_point': {'latitude': emulation['latitude'], 'longitude': emulation['longitude'],
-                            'source': emulation['name']},
-            'tzdb': tzdb, 'gweather': gweather,
-            'algorithm': 'gnome-settings-daemon 51.1 gsd-timezone-monitor.c find_timezone'}
     directory = _directory(nonce)
     state = _read_json(directory / 'state.json')
     if state['nonce'] != nonce or state['boot_id'] != _boot():
@@ -1724,7 +1666,7 @@ def dispatch(operation, arguments, context):
         observed['save_reused'] = False
         return observed
     if operation not in ('configure', 'manual-baseline', 'snapshot', 'watch-start',
-                         'reverse-geocode', 'restore'):
+                         'geocode-stub-start', 'geocode-stub-stop', 'restore'):
         raise ValueError('unknown automatic-timezone operation')
     directory, state = _load(context)
     if operation == 'restore':
@@ -1744,8 +1686,6 @@ def dispatch(operation, arguments, context):
         return result
     elif operation == 'watch-start':
         return _watch_start(context, directory, state)
-    elif operation == 'reverse-geocode':
-        return _reverse_geocode(context, state)
     elif operation == 'geocode-stub-start':
         return _geocode_stub_start(context, directory, state)
     elif operation == 'geocode-stub-stop':
