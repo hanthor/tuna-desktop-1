@@ -2,7 +2,7 @@
 # Inside the blur reference container: Tuna's opt-in shell blur
 # (org.tuna.shell.blur) on the candidate compositor and its GTK 4.24
 # shell, nested on Xvfb at 1920x1200, scale 1, over a wallpaper of
-# one-pixel black and white columns. Run under dbus-run-session: the
+# one-pixel black and white columns. It runs its own session bus: the
 # shell and gsettings share one dconf, so every step changes the key live.
 # Writes, in OUT, shell-<step>.png (the Xvfb frame) and shell-<step>.json
 # (the compositor's layer surfaces with their committed blur regions):
@@ -16,6 +16,8 @@
 # plus shell-off.offset, the size the compositor log (the shell's
 # WAYLAND_DEBUG=client requests among it) had when the key was set.
 set -eu
+# A session bus of its own, inside this throwaway container.
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || exec dbus-run-session -- "$0" "$@"
 OUT="${OUT:-/out}"
 BREF="${BREF:-/bref}"
 CANDIDATE="${CANDIDATE:-/candidate}"

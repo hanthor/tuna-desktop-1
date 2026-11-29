@@ -73,7 +73,7 @@ run /bref/run-tuna.sh >"$OUT/tuna.log" 2>&1 || {
 }
 rm -rf "$OUT/tuna-home" "$OUT/tuna-runtime"
 # Tuna's opt-in shell blur, on the candidate's own GTK shell.
-run dbus-run-session -- /bref/run-shell.sh >"$OUT/shell.log" 2>&1 || {
+run /bref/run-shell.sh >"$OUT/shell.log" 2>&1 || {
     tail -n 40 "$OUT/shell.log" >&2
     echo 'tuna-blur-parity: the shell blur capture failed' >&2
     exit 1
