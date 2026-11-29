@@ -84,6 +84,11 @@ class Selection(unittest.TestCase):
         # lanes still run; the workspace manifest still runs every lane.
         self.assertIn("gtk-shell", pr(".crate-boundaries.toml", "crates/output/Cargo.toml"))
         self.assertEqual(pr(".crate-boundaries.toml", "Cargo.toml"), m.LANES)
+        # #1366: the wallpaper drop's background record is shell and
+        # compositor runtime code, so it runs the core lanes like any crate.
+        for path in ("crates/background/Cargo.toml", "crates/background/src/lib.rs"):
+            lanes = pr(path)
+            self.assertTrue(set(m.CORE) <= set(lanes), (path, lanes))
 
     def test_code_runs_gtk_shell_and_a_rotating_slice_with_producers(self):
         seen = set()
