@@ -38,7 +38,9 @@ the PR against its base, and picks the proof lanes the change can affect:
 - `ci.yml`, `.github/actions/ci-tool/`, `scripts/ci-*`, `Cargo.toml`,
   `Cargo.lock`, `third-party/` or `scripts/tuna-nested`: every lane,
   `gtk-shell-smoke` included.
-- most documentation, other workflows, `fuzz/` and the script self-tests: no
+- most documentation, other workflows, `fuzz/`, the script self-tests and
+  the crate layering rules (`.crate-boundaries.toml`,
+  `scripts/tuna-crate-boundaries`, which `check` runs): no
   proof lanes. The selector-owned documentation exceptions are
   `docs/nested-session.md` (`arch-package`), `docs/walkthrough*`
   (`gtk-shell`) and `docs/parity-ledger.md` (`parity-ledger`), each plus the
@@ -562,6 +564,7 @@ Run the workspace checks locally before opening a PR (`just check`):
 
 ```sh
 cargo fmt --all -- --check
+scripts/tuna-crate-boundaries
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
@@ -571,6 +574,15 @@ the same open descriptor. A membership change rejects the receipt even when
 directory timestamps do not change. This is not an atomic filesystem snapshot.
 
 Clippy runs with `-D warnings`, so any warning fails CI.
+
+`scripts/tuna-crate-boundaries` checks the workspace crate layering in
+`.crate-boundaries.toml` ([crate layers](architecture.md#crate-layers)):
+for example, `tuna-output` must never reach Wayland, GTK, GLib or the
+shell-control wire schema, directly or transitively. It reads `cargo
+metadata` and builds nothing (under a second), so `check` runs it right
+after the Rust toolchain is installed. A failure prints the crate, the
+forbidden package, the dependency path that pulls it in and the rule's
+reason; `python3 scripts/tests/test_crate_boundaries.py` is its self-test.
 
 `cargo test --workspace` includes the 100-run shell fault harness
 (`hundred_fault_runs_keep_apps_alive_and_resync` in

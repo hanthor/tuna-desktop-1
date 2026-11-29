@@ -74,6 +74,17 @@ class Selection(unittest.TestCase):
             self.assertEqual(pr("scripts/tuna-doc-refs", "scripts/lib/tuna-doc-refs-tests.py",
                                 "scripts/lib/tuna-doc-refs-allowlist.txt", run=run), [])
 
+    def test_crate_boundary_rules_run_no_lane_and_manifests_keep_their_lanes(self):
+        # #784: check runs the layering checker and its self-test on every
+        # pull request and merge group; no proof lane reads the rules.
+        for run in (0, 4):
+            self.assertEqual(pr(".crate-boundaries.toml", "scripts/tuna-crate-boundaries",
+                                "scripts/tests/test_crate_boundaries.py", run=run), [])
+        # A crate manifest is code: check enforces its layering and its
+        # lanes still run; the workspace manifest still runs every lane.
+        self.assertIn("gtk-shell", pr(".crate-boundaries.toml", "crates/output/Cargo.toml"))
+        self.assertEqual(pr(".crate-boundaries.toml", "Cargo.toml"), m.LANES)
+
     def test_code_runs_gtk_shell_and_a_rotating_slice_with_producers(self):
         seen = set()
         for run in range(len(m.ROTATION)):
