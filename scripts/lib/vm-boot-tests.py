@@ -3638,30 +3638,49 @@ class PrivatePamSleepControls(unittest.TestCase):
         self.assertEqual(lane.stale_sleep_auth_retirement(self.legacy.trace(),self.expected,8),self.legacy.event)
 
 
-class PamRefusalMilestones(unittest.TestCase):
-    RETIRED = {'event': 'retired', 'service': 'password', 'request': 31, 'connection': 2,
-               'epoch': 5, 'locked': True, 'retired': True, 'authenticated': False, 'canceled': False}
-    RESULT = 'tuna-shell-gtk: lock auth result service=password request=31 applied=false'
+class AuthFailClosedRefusal(unittest.TestCase):
+    """V-AUTH-FAIL-CLOSED: the correct password answers a question of the
+    deny stack's own conversation, pam_unix accepts it and pam_deny refuses."""
 
-    def records(self, event=None, result=None):
-        return ['tuna-compositor: lock conversation ' + json.dumps(self.RETIRED if event is None else event),
-                self.RESULT if result is None else result]
+    PREFIX = "[  984.7] /usr/lib/gdm-wayland-session[1661]: tuna-compositor: lock conversation "
+    DENIED = ("[  987.7] /usr/lib/gdm-wayland-session[1772]: tuna-shell-gtk: lock auth result "
+              "service=password request=252 applied=false\n")
 
-    def test_single_password_and_conversation_refusals_accepted(self):
-        self.assertTrue(lane.pam_refusal_observed(['tuna-shell-gtk: lock password submitted',
-                                                   'tuna-shell-gtk: lock command result applied=false request_id=4']))
-        self.assertTrue(lane.pam_refusal_observed(self.records()))
+    def event(self, **fields):
+        return self.PREFIX + json.dumps({"service": "password", "request": 252, "connection": 1,
+                                         "epoch": 23, "locked": True, **fields}) + "\n"
 
-    def test_cancelled_authenticated_unretired_other_request_or_missing_denial_refused(self):
-        for key, value in [('canceled', True), ('authenticated', True), ('retired', False),
-                           ('service', 'fingerprint'), ('event', 'begin'), ('request', 32)]:
-            with self.subTest(key=key):
-                self.assertFalse(lane.pam_refusal_observed(self.records({**self.RETIRED, key: value})))
-        for result in ['', self.RESULT.replace('false', 'true'), self.RESULT.replace('31', '30')]:
-            with self.subTest(result=result):
-                self.assertFalse(lane.pam_refusal_observed(self.records(result=result)))
-        self.assertFalse(lane.pam_refusal_observed(['tuna-shell-gtk: lock password submitted']))
-        self.assertFalse(lane.pam_refusal_observed(['tuna-compositor: lock conversation {broken', self.RESULT]))
+    def serial(self, *middle, asked=True):
+        lines = [self.event(event="begin")]
+        if asked:
+            lines += [self.event(event="query", secret=True, sent=True, sequence=1),
+                      self.event(event="answer", sequence=1)]
+        return "".join(lines + list(middle) + [
+            self.event(event="retired", retired=True, authenticated=False, canceled=False),
+            self.event(event="problem", sent=True), self.DENIED])
+
+    def test_the_answered_correct_password_refused_by_policy_passes(self):
+        self.assertIs(lane.correct_password_denied(self.serial(), 252), True)
+
+    def test_a_refusal_without_the_password_reaching_pam_fails(self):
+        # Run 46213539801: `pam_deny` alone asked nothing, so requests
+        # 252..260 were refused before any password was answered.
+        self.assertIs(lane.correct_password_denied(self.serial(asked=False), 252), False)
+        self.assertIs(lane.correct_password_denied(self.serial(), 254), False)
+
+    def test_a_failed_password_check_fails(self):
+        for check in ("[  985.0] gdm-password][48001]: pam_unix(gdm-password:auth): authentication failure; "
+                      "logname=tuna-test uid=0 euid=0 tty=/dev/tty1 ruser= rhost=  user=tuna-test\n",
+                      "[  985.0] unix_chkpwd[48002]: password check failed for user (tuna-test)\n"):
+            with self.subTest(check=check):
+                self.assertIs(lane.correct_password_denied(self.serial(check), 252), False)
+
+    def test_a_cancelled_or_authenticated_conversation_or_a_malformed_receipt_fails(self):
+        cancelled = self.serial().replace('"canceled": false', '"canceled": true')
+        accepted = self.serial().replace('"authenticated": false', '"authenticated": true')
+        self.assertIs(lane.correct_password_denied(cancelled, 252), False)
+        self.assertIs(lane.correct_password_denied(accepted, 252), False)
+        self.assertIsNone(lane.correct_password_denied(self.PREFIX + "{\n" + self.serial(), 252))
 
 
 
@@ -6017,14 +6036,18 @@ class LockFaillock(unittest.TestCase):
         self.assertIsNone(lane.password_refused(["tuna-compositor: lock conversation [4]"], 4))
 
     def test_a_password_is_typed_only_into_an_unanswered_question(self):
+        begin = lambda request: self.event(event="begin", request=request)
         query = lambda request, service="password": self.event(event="query", request=request,
                                                                service=service, secret=True, sequence=1)
         answer = lambda request: self.event(event="answer", request=request, sequence=1)
-        self.assertEqual(lane.open_password_question([query(9)]), 9)
-        self.assertEqual(lane.open_password_question([query(9), answer(9)]), 0)
-        self.assertEqual(lane.open_password_question([query(9), self.event(event="retired", request=9)]), 0)
-        self.assertEqual(lane.open_password_question([query(9), answer(9), query(12)]), 12)
-        self.assertEqual(lane.open_password_question([query(9, "fingerprint")]), 0)
+        self.assertEqual(lane.open_password_question([begin(9), query(9)]), 9)
+        self.assertEqual(lane.open_password_question([begin(9), query(9), answer(9)]), 0)
+        self.assertEqual(lane.open_password_question([begin(9), query(9),
+                                                      self.event(event="retired", request=9)]), 0)
+        self.assertEqual(lane.open_password_question([begin(9), query(9), answer(9), begin(12), query(12)]), 12)
+        self.assertEqual(lane.open_password_question([begin(9), query(9, "fingerprint")]), 0)
+        # A conversation begun before the mark may run another PAM stack.
+        self.assertEqual(lane.open_password_question([query(9)]), 0)
         self.assertEqual(lane.open_password_question(["tuna-shell-gtk: lock auth query service=password"]), 0)
         self.assertIsNone(lane.open_password_question(["tuna-compositor: lock conversation {"]))
 
@@ -6159,6 +6182,13 @@ class LockFaillock(unittest.TestCase):
         self.assertIn("(pathlib.Path(LOCK_PAM).name, LOGIN_SERVICE)", restore)
         self.assertIn("restore_pam_service(name)", restore)
         self.assertIn("raise RuntimeError", restore)
+
+    def test_the_deny_stack_checks_the_password_before_it_refuses(self):
+        stack = self.guest("DENY_STACK")["DENY_STACK"].splitlines()
+        auth = [line.split()[2] for line in stack if line.split()[0] == "auth"]
+        self.assertEqual(auth, ["pam_unix.so", "pam_deny.so"])
+        self.assertTrue(all(line.split()[1] == "required" for line in stack))
+        self.assertIn("account required pam_deny.so", stack)
 
     def test_guest_overrides_a_vendor_service_through_etc_and_restores_it(self):
         with tempfile.TemporaryDirectory() as root:
