@@ -24,6 +24,27 @@ GUEST_SPEC = importlib.util.spec_from_file_location("guest_autotz_controls", GUE
 GUEST = importlib.util.module_from_spec(GUEST_SPEC)
 GUEST_SPEC.loader.exec_module(GUEST)
 
+# Verbatim tzdata zone.tab rows, parsed by the guest's gsd tz.c port.
+ZONE_TAB = "\n".join((
+    "# tzdb timezone descriptions (deprecated version)",
+    "CL\t-3327-07040\tAmerica/Santiago\tmost of Chile",
+    "CL\t-5309-07055\tAmerica/Punta_Arenas\tMagallanes Region",
+    "CL\t-2709-10926\tPacific/Easter\tEaster Island",
+    "NZ\t-3652+17446\tPacific/Auckland\tmost of New Zealand",
+    "NZ\t-4357-17633\tPacific/Chatham\tChatham Islands",
+    "US\t+404251-0740023\tAmerica/New_York\tEastern (most areas)",
+    "US\t+421953-0830245\tAmerica/Detroit\tEastern - MI (most areas)",
+    "US\t+415100-0873900\tAmerica/Chicago\tCentral (most areas)",
+)) + "\n"
+
+
+def provider(country_code, entries=None, gweather=()):
+    """A guest reverse-geocode answer; nominatim.gnome.org keys the country on egress IP."""
+    return {"gsd": observation()["gsd"], "country_code": country_code,
+            "tzdb": {"sha256": "e" * 64,
+                     "entries": GUEST._zone_tab(ZONE_TAB) if entries is None else entries},
+            "gweather": {"country_found": bool(gweather), "entries": list(gweather)}}
+
 
 def observation():
     daemon = {"active": True, "pid": 102, "uid": 1000, "start_ticks": 500,
@@ -59,36 +80,39 @@ def observation():
     }
 
 
+PROVIDER_US = provider("us")
+
+
 class AutomaticTimezoneSemanticControls(unittest.TestCase):
     def setUp(self):
         self.value = observation()
         self.original = copy.deepcopy(self.value["gsd"])
 
     def test_complete_payload_is_admitted(self):
-        self.assertTrue(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertTrue(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_no_registration_errors_does_not_prove_actual_agent_admission(self):
         self.value["location_agent_registration"] = {"records": []}
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_another_or_root_agent_cannot_replace_original_shell_registration(self):
         for field, changed in (("pid", 103), ("uid", 0), ("unique_owner", "gnome-shell")):
             with self.subTest(field=field):
                 value = observation()
                 value["location_agent_registration"]["original_shell_agent_export"][field] = changed
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_rejected_agent_cannot_be_replaced_with_a_matching_export(self):
         self.value["location_agent_registration"]["registered"] = False
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_root_timezone_write_cannot_stand_in_for_daemon(self):
         self.value["timezone_calls"][0]["sender_uid"] = 0
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_another_user_process_cannot_stand_in_for_daemon(self):
         self.value["timezone_calls"][0]["sender_pid"] = 103
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_daemon_restart_or_executable_change_invalidates_caller(self):
         for field, changed in (("start_ticks", 501), ("exe_sha256", "c" * 64),
@@ -96,15 +120,15 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
             with self.subTest(field=field):
                 value = observation()
                 value["gsd"][field] = changed
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_timezone_string_without_matching_localtime_is_not_evidence(self):
         self.value["timedate"]["localtime"]["matches_zone"] = False
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_weather_client_is_not_datetime_client(self):
         self.value["geoclue"]["interval_observation"]["clients"][0]["desktop_id"] = "org.gnome.Weather"
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_matching_desktop_id_does_not_replace_actual_client_owner(self):
         for field, changed in (("owner_pid", 103), ("owner_uid", 0),
@@ -113,32 +137,32 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
             with self.subTest(field=field):
                 value = observation()
                 value["geoclue"]["interval_observation"]["clients"][0][field] = changed
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_unready_location_is_not_a_pass_or_a_malformed_payload(self):
         self.value["geoclue"]["interval_observation"]["clients"][0]["location"] = None
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_inactive_or_stale_location_cannot_pass(self):
         for field, changed in (("active", False), ("desktop_id", "unrelated")):
             with self.subTest(field=field):
                 value = observation()
                 value["geoclue"]["interval_observation"]["clients"][0][field] = changed
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
         self.value["geoclue"]["interval_observation"]["clients"][0]["location"]["longitude"] = 139.6503
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_unbounded_or_nonfinite_accuracy_cannot_pass(self):
         for accuracy in (0, -1, 50001, float("inf"), float("nan"), True):
             with self.subTest(accuracy=accuracy):
                 value = observation()
                 value["geoclue"]["interval_observation"]["clients"][0]["location"]["accuracy"] = accuracy
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_private_current_read_does_not_substitute_for_owner_bound_interval(self):
         interval = self.value["geoclue"].pop("interval_observation")
         self.value["geoclue"]["clients"] = interval["clients"]
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_interval_source_and_semantics_cannot_claim_current_private_properties(self):
         for field, changed in (("source", "observer-root-GetAll"),
@@ -146,7 +170,7 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
             with self.subTest(field=field):
                 value = observation()
                 value["geoclue"]["interval_observation"][field] = changed
-                self.assertFalse(AUTOTZ.positive_ready(value, self.original))
+                self.assertFalse(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_guest_computed_deadline_is_admitted_despite_float_rounding(self):
         # Monitor start instants from failing CI runs 43499426523 and 43472149760,
@@ -163,7 +187,7 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
                     started_monotonic=started, acknowledged_monotonic=started + 0.05,
                     observed_through_monotonic=started + 3, deadline_monotonic=deadline)
                 value["timezone_calls"][0]["monotonic"] = started + 1
-                self.assertTrue(AUTOTZ.positive_ready(value, self.original))
+                self.assertTrue(AUTOTZ.positive_ready(value, self.original, PROVIDER_US))
 
     def test_interval_longer_than_monitor_lifetime_is_rejected(self):
         started = 97.618143743
@@ -174,11 +198,11 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
             started_monotonic=started, acknowledged_monotonic=started + 0.05,
             observed_through_monotonic=started + 3, deadline_monotonic=deadline)
         self.value["timezone_calls"][0]["monotonic"] = started + 1
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_no_method_call_means_no_automatic_positive(self):
         self.value["timezone_calls"] = []
-        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original))
+        self.assertFalse(AUTOTZ.positive_ready(self.value, self.original, PROVIDER_US))
 
     def test_negative_control_rejects_mutation_of_zone_or_localtime(self):
         baseline = observation()
@@ -202,6 +226,102 @@ class AutomaticTimezoneSemanticControls(unittest.TestCase):
             {"delta_seconds": 25, "stale_delta_seconds": 3600}, exclude_stale=True))
         self.assertFalse(AUTOTZ.clock_matches(
             {"delta_seconds": 121, "stale_delta_seconds": 3600}, exclude_stale=True))
+
+
+class ReverseGeocodeProviderControls(unittest.TestCase):
+    """GNOME 51.1 find_timezone() over provider answers; not native evidence."""
+
+    def setUp(self):
+        self.original = observation()["gsd"]
+
+    def chilean_run(self):
+        # Run 46200338200: the daemon held the fixture location, the
+        # provider answered Chile for the runner's egress, and gsd-datetime
+        # called SetTimezone("America/Santiago").
+        value = observation()
+        value["geoclue"]["interval_observation"]["clients"][0]["location"] = {
+            "latitude": 40.68246557554223, "longitude": -74.0445531, "accuracy": 3001.83}
+        value["timedate"]["zone"] = "America/Santiago"
+        value["timezone_calls"][0]["zone"] = "America/Santiago"
+        return value
+
+    def test_zone_tab_positions_follow_gsd_convert_pos(self):
+        rows = {row[1]: row for row in GUEST._zone_tab(ZONE_TAB)}
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows["America/New_York"][0], "US")
+        self.assertAlmostEqual(rows["America/New_York"][2], 40 + 42 / 60 + 51 / 3600)
+        self.assertAlmostEqual(rows["America/New_York"][3], -(74 + 0 / 60 + 23 / 3600))
+        self.assertAlmostEqual(rows["America/Santiago"][2], -(33 + 27 / 60))
+        self.assertAlmostEqual(rows["Pacific/Auckland"][3], 174 + 46 / 60)
+
+    def test_united_states_answer_gives_the_fixture_new_york(self):
+        self.assertEqual(AUTOTZ.provider_expectation(PROVIDER_US, self.original), "America/New_York")
+        self.assertTrue(AUTOTZ.positive_ready(observation(), self.original, PROVIDER_US))
+
+    def test_chilean_egress_makes_gnome_choose_santiago(self):
+        chile = provider("cl")
+        self.assertEqual(AUTOTZ.provider_expectation(chile, self.original), "America/Santiago")
+        self.assertTrue(AUTOTZ.positive_ready(self.chilean_run(), self.original, chile))
+        self.assertEqual(AUTOTZ.automatic_zone(self.chilean_run(), chile), "America/Santiago")
+
+    def test_zone_must_match_the_provider_answer(self):
+        self.assertFalse(AUTOTZ.positive_ready(self.chilean_run(), self.original, PROVIDER_US))
+        self.assertFalse(AUTOTZ.positive_ready(observation(), self.original, provider("cl")))
+
+    def test_unmatched_country_ranks_every_location(self):
+        self.assertEqual(AUTOTZ.native_zone(provider("xx"), AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE),
+                         "America/New_York")
+
+    def test_gweather_cities_join_the_country(self):
+        city = ["US", "America/Indiana/Marengo", 40.6893, -74.0445]
+        self.assertEqual(AUTOTZ.native_zone(provider("us", gweather=[city]),
+                                            AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE),
+                         "America/Indiana/Marengo")
+        city[0] = None
+        self.assertEqual(AUTOTZ.native_zone(provider("us", gweather=[city]),
+                                            AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE),
+                         "America/New_York")
+
+    def test_tie_between_different_zones_is_refused(self):
+        tied = provider("us", entries=[["US", "America/New_York", 40.0, -74.0],
+                                       ["US", "America/Detroit", 40.0, -74.0]])
+        with self.assertRaisesRegex(RuntimeError, "tie"):
+            AUTOTZ.native_zone(tied, AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE)
+        same = provider("us", entries=[["US", "America/New_York", 40.0, -74.0]] * 2)
+        self.assertEqual(AUTOTZ.native_zone(same, AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE),
+                         "America/New_York")
+
+    def test_answer_giving_the_manual_zone_is_refused(self):
+        auckland = provider("nz", entries=[["NZ", "Pacific/Auckland", -36.87, 174.77]])
+        with self.assertRaisesRegex(RuntimeError, "indistinguishable"):
+            AUTOTZ.provider_expectation(auckland, self.original)
+
+    def test_united_states_answer_must_give_new_york(self):
+        chicago = provider("us", entries=[["US", "America/Chicago", 41.85, -87.65]])
+        with self.assertRaisesRegex(RuntimeError, "America/New_York"):
+            AUTOTZ.provider_expectation(chicago, self.original)
+
+    def test_probe_of_another_daemon_is_refused(self):
+        answer = provider("us")
+        answer["gsd"]["start_ticks"] = 501
+        with self.assertRaisesRegex(RuntimeError, "another datetime daemon"):
+            AUTOTZ.provider_expectation(answer, self.original)
+
+    def test_malformed_answer_or_candidate_is_refused(self):
+        for country in (None, "usa", "", 1):
+            with self.subTest(country=country), self.assertRaisesRegex(RuntimeError, "country code"):
+                AUTOTZ.native_zone(provider(country), AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE)
+        for row in (["US", "America/New_York", float("nan"), -74.0], ["US", "", 40.0, -74.0],
+                    ["US", "America/New_York", True, -74.0], ["US", "America/New_York", 40.0]):
+            with self.subTest(row=row), self.assertRaisesRegex(RuntimeError, "malformed"):
+                AUTOTZ.native_zone(provider("us", entries=[row]), AUTOTZ.LATITUDE, AUTOTZ.LONGITUDE)
+
+    def test_answer_must_hold_across_the_observation(self):
+        self.assertTrue(AUTOTZ.same_provider_answer(provider("us"), provider("us")))
+        self.assertFalse(AUTOTZ.same_provider_answer(provider("us"), provider("cl")))
+        changed = provider("us")
+        changed["tzdb"]["sha256"] = "f" * 64
+        self.assertFalse(AUTOTZ.same_provider_answer(provider("us"), changed))
 
 
 class LocaltimeStateControls(unittest.TestCase):
@@ -258,7 +378,7 @@ class LocaltimeStateControls(unittest.TestCase):
         for zone in (AUTOTZ.MANUAL_ZONE, AUTOTZ.AUTOMATIC_ZONE):
             observed["timedate"] = dict(self.snapshot(), zone=zone)
             self.assertFalse(AUTOTZ.local_zone(observed, zone))
-        self.assertFalse(AUTOTZ.positive_ready(observed, observed["gsd"]))
+        self.assertFalse(AUTOTZ.positive_ready(observed, observed["gsd"], PROVIDER_US))
 
     def test_absence_disagreeing_with_timedate1_fails(self):
         for zone in ("Etc/UTC", "America/New_York", "Pacific/Auckland"):

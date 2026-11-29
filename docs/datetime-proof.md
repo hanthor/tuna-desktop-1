@@ -142,9 +142,11 @@ ready, bounded system-bus observer records the real datetime daemon's
 `SetTimezone` sender PID/UID while both settings are enabled. Within the
 initially specified 30-second external-service budget, the original daemon
 must receive the real New York location and timedate1 plus `/etc/localtime`
-must agree on `America/New_York`. The original shell's owner-bound AT-SPI clock
-and captured frame must follow within the existing ten-second/120-second
-clock bounds and exclude the old Auckland reading.
+must agree on the zone GNOME derives for it from the real provider's answer
+(below): `America/New_York` whenever that answer is the United States. The
+original shell's owner-bound AT-SPI clock and captured frame must follow
+within the existing ten-second/120-second clock bounds and exclude the old
+Auckland reading.
 
 Root never sets the timezone as the automatic positive; its only timezone
 write is cleanup restoring the saved original state. Cleanup first disables
@@ -217,6 +219,45 @@ such as 97.618143743 and 104.999872142. Readiness then never held, and the
 30-second budget expired mid-snapshot. The host now bounds `deadline` with the
 same expression the guest used, so the bound stays exactly 44 s and any
 longer interval is still rejected.
+
+### The provider's country follows the runner's egress (#1355)
+
+PR #1355 run
+[46200338200](https://github.com/tuna-os/tuna-desktop/actions/runs/46200338200)
+failed `V-AUTOTZ`: the original `gsd-datetime` called
+`SetTimezone("America/Santiago")` while every snapshot showed its GeoClue
+client holding the fixture point (40.682, -74.045, accuracy 3001.83 m, the
+city-level blur of the static source). The location source was the fixture
+alone; the zone came from the reverse geocoder. GNOME 51.1's
+`find_timezone` keeps only the provider's `country_code`, filters
+`/usr/share/zoneinfo/zone.tab` (`TZ_DATA_FILE` in
+[`tz.h`](https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/blob/51.1/plugins/datetime/tz.h))
+and libgweather's cities of that country, and applies the one nearest the
+GeoClue location. `nominatim.gnome.org/reverse` answers with the
+requester's IP geolocation and ignores `lat`/`lon`: the New York point, Santiago
+and London all return the same city for one client, and a request carrying
+`X-Forwarded-For: 200.68.0.1` returns Santiago, Chile. A runner whose egress
+geolocates to Chile therefore gets `cl`, and the Chilean zone.tab entry nearest
+New York is `America/Santiago` (8252 km; `Pacific/Easter` is 8383 km).
+libgweather's `find_by_country_code` is an exact lookup, so the provider's
+lower-case code adds no cities. Passing runs egressed from US addresses.
+
+The stage keeps the real provider and never redirects the daemon. Before
+enabling the switches it makes an independent request from the guest, on the
+same egress, to the backend URL and maintainer email read from the daemon's
+mapped geocode-glib ELF, with the request parameters geocode-glib sends. That
+receipt retains the answer and the installed zone.tab and libgweather
+candidates. The host repeats `find_timezone` over them: nearest by
+geocode-glib's haversine, with a tie between different zones refused rather
+than resolved by list order. The positive requires the daemon's own
+`SetTimezone` and timedate1/`/etc/localtime` to equal the zone derived from the
+daemon's observed GeoClue location, a United States answer must yield
+`America/New_York`, a zone equal to the Auckland negative control is refused,
+and a second request after the clock observation must return the same country
+and candidates. The snapshots' GeoClue `source` label used to say "no clients
+created" even when it listed the daemon's client; it now reports the observed
+client count. The final snapshot in that run timed out only because the
+30-second readiness deadline expired during it.
 
 ## Running
 

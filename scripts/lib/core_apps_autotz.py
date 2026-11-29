@@ -2,6 +2,12 @@
 
 The fixture is GeoClue's documented static source, not GPS or a replacement
 service. The positive operation is performed only by packaged gsd-datetime.
+
+GNOME 51.1 takes only the country code from its real reverse geocoder, and
+nominatim.gnome.org answers that from the requester's IP geolocation, not the
+coordinates. The applied zone is therefore the nearest zone to the fixture's
+GeoClue location *within the provider's country for this runner's egress*, so
+the stage derives it from an independent same-egress provider answer.
 """
 from __future__ import annotations
 
@@ -9,13 +15,17 @@ import functools
 import importlib.util
 import math
 from pathlib import Path
+import re
 import time
 
 
 MANUAL_ZONE = "Pacific/Auckland"
+# The fixture's zone when the reverse geocoder answers the United States.
 AUTOMATIC_ZONE = "America/New_York"
 LATITUDE = 40.6893129
 LONGITUDE = -74.0445531
+# geocode-glib 3.26.4 geocode-location.c EARTH_RADIUS_KM.
+EARTH_RADIUS_KM = 6372.795
 NEGATIVE_SECONDS = 10
 LOCATION_SECONDS = 30
 PANEL_SECONDS = 10
@@ -65,6 +75,65 @@ def location_distance(latitude, longitude):
                  + math.cos(first) * math.cos(second)
                  * math.sin(delta_longitude / 2) ** 2)
     return 6371000 * 2 * math.asin(math.sqrt(min(1, max(0, haversine))))
+
+
+def geocode_distance(latitude, longitude, other_latitude, other_longitude):
+    """geocode-glib 3.26.4 geocode_location_get_distance_from(), in kilometres."""
+    delta_latitude = math.radians(other_latitude - latitude)
+    delta_longitude = math.radians(other_longitude - longitude)
+    haversine = (math.sin(delta_latitude / 2) ** 2
+                 + math.sin(delta_longitude / 2) ** 2
+                 * math.cos(math.radians(latitude)) * math.cos(math.radians(other_latitude)))
+    return EARTH_RADIUS_KM * 2 * math.atan2(math.sqrt(haversine), math.sqrt(1 - haversine))
+
+
+def native_zone(provider, latitude, longitude):
+    """GNOME 51.1 gsd-timezone-monitor.c find_timezone() over the guest's installed data.
+
+    zone.tab and libgweather locations of the provider's country (all of them
+    when none match) are ranked by distance from the daemon's location; the
+    nearest zone wins. A tie between different zones is refused rather than
+    resolved by list order.
+    """
+    country = provider.get("country_code")
+    require(isinstance(country, str) and re.fullmatch("[A-Za-z]{2}", country) is not None,
+            "reverse-geocode provider answer has no country code")
+    rows = list(provider["tzdb"]["entries"]) + list(provider["gweather"]["entries"])
+    for row in rows:
+        require(isinstance(row, list) and len(row) == 4
+                and (row[0] is None or isinstance(row[0], str))
+                and isinstance(row[1], str) and row[1]
+                and all(type(value) in (int, float) and math.isfinite(value) for value in row[2:]),
+                "native timezone candidate is malformed")
+    require(bool(provider["tzdb"]["entries"]), "installed zone.tab yielded no locations")
+    filtered = [row for row in rows if row[0] is not None and row[0].lower() == country.lower()]
+    ranked = sorted((geocode_distance(row[2], row[3], latitude, longitude), row[1])
+                    for row in filtered or rows)
+    nearest, zone = ranked[0]
+    rival = next((distance for distance, other in ranked if other != zone), None)
+    require(rival is None or rival - nearest > 1e-6,
+            "nearest native timezone candidates tie; GNOME's choice would depend on list order")
+    return zone
+
+
+def provider_expectation(provider, original):
+    """The zone the real provider's country gives the fixture point on this egress."""
+    require(same_service(provider.get("gsd", {}), original),
+            "reverse-geocode probe ran against another datetime daemon")
+    zone = native_zone(provider, LATITUDE, LONGITUDE)
+    require(provider["country_code"].lower() != "us" or zone == AUTOMATIC_ZONE,
+            f"United States provider answer must give the fixture's {AUTOMATIC_ZONE}, not {zone}")
+    require(zone != MANUAL_ZONE,
+            f"provider country {provider['country_code']!r} gives the manual control zone {MANUAL_ZONE}; "
+            "the automatic positive would be indistinguishable")
+    return zone
+
+
+def same_provider_answer(before, after):
+    return (before.get("country_code") == after.get("country_code")
+            and before["tzdb"]["sha256"] == after["tzdb"]["sha256"]
+            and before["tzdb"]["entries"] == after["tzdb"]["entries"]
+            and before["gweather"]["entries"] == after["gweather"]["entries"])
 
 
 def live_interval(observed):
@@ -130,12 +199,12 @@ def datetime_location(observed):
     return matches
 
 
-def daemon_timezone_call(observed, original):
+def daemon_timezone_call(observed, original, zone):
     interval = live_interval(observed)
     if interval is None:
         return []
     return [call for call in observed.get("timezone_calls", [])
-            if call.get("zone") == AUTOMATIC_ZONE
+            if call.get("zone") == zone
             and call.get("interactive") is True
             and isinstance(call.get("sender"), str)
             and call["sender"].startswith(":")
@@ -159,13 +228,21 @@ def registered_original_agent(observed):
             and exported["unique_owner"].startswith(":"))
 
 
-def positive_ready(observed, original):
-    return (observed.get("settings") == {"master": True, "automatic": True}
+def automatic_zone(observed, provider):
+    """The zone GNOME 51.1 derives from the daemon's own fixture locations, if unambiguous."""
+    zones = {native_zone(provider, client["location"]["latitude"], client["location"]["longitude"])
+             for client in datetime_location(observed)}
+    return zones.pop() if len(zones) == 1 else None
+
+
+def positive_ready(observed, original, provider):
+    zone = automatic_zone(observed, provider)
+    return (zone is not None
+            and observed.get("settings") == {"master": True, "automatic": True}
             and same_service(observed.get("gsd", {}), original)
             and registered_original_agent(observed)
-            and local_zone(observed, AUTOMATIC_ZONE)
-            and bool(datetime_location(observed))
-            and bool(daemon_timezone_call(observed, original)))
+            and local_zone(observed, zone)
+            and bool(daemon_timezone_call(observed, original, zone)))
 
 
 def panel_reading(tree, epoch, zone, stale_zone=None):
@@ -219,7 +296,7 @@ def hold_manual(desktop, label, baseline, original, master, automatic):
 def run(desktop, *, manage_fixture=True):
     """Use the original boot; the Core profile may own the shared fixture."""
     result = {"scope": "actual-gsd-datetime-geoclue-static-source",
-              "static_emulation_not_gps": True, "source_timezone": AUTOMATIC_ZONE,
+              "static_emulation_not_gps": True, "fixture_united_states_zone": AUTOMATIC_ZONE,
               "manual_timezone": MANUAL_ZONE, "qualified": False,
               "fixture_restoration_owner": "stage" if manage_fixture else "profile",
               "profile_restoration_required": not manage_fixture}
@@ -266,6 +343,11 @@ def run(desktop, *, manage_fixture=True):
         result["automatic_off"] = hold_manual(
             desktop, "autotz-automatic-off", baseline, gsd, True, False)
 
+        # The provider answers from this egress; the zone it implies is known
+        # before the daemon is allowed to act, and must hold until it has.
+        provider = desktop.guest("autotz", "reverse-geocode")
+        result["provider"] = {"before": provider,
+                              "fixture_zone": provider_expectation(provider, gsd)}
         monitor = desktop.guest("autotz", "watch-start")
         require(monitor.get("monitor", {}).get("ready") is True,
                 "actual timedate1 caller monitor did not acknowledge readiness")
@@ -274,22 +356,28 @@ def run(desktop, *, manage_fixture=True):
         actual = desktop.await_state(
             "autotz-geoclue-daemon-timezone",
             lambda: desktop.guest("autotz", "snapshot"),
-            lambda value: positive_ready(value, gsd), timeout=LOCATION_SECONDS)
+            lambda value: positive_ready(value, gsd, provider), timeout=LOCATION_SECONDS)
         result["automatic"] = actual
+        zone = result["automatic_zone"] = automatic_zone(actual, provider)
 
         def read_changed_clock():
             observed = desktop.guest("autotz", "snapshot")
-            require(positive_ready(observed, gsd),
+            require(positive_ready(observed, gsd, provider)
+                    and automatic_zone(observed, provider) == zone,
                     "automatic-timezone provenance changed before clock observation")
             tree = desktop.tree(shell)
             return {"clock": panel_reading(tree, observed["timedate"]["epoch"],
-                                           AUTOMATIC_ZONE, MANUAL_ZONE),
+                                           zone, MANUAL_ZONE),
                     "snapshot": observed, "tree": tree}
         result["panel"] = desktop.await_state(
             "autotz-panel-follows-service", read_changed_clock,
             lambda value: clock_matches(value["clock"], exclude_stale=True),
             timeout=PANEL_SECONDS)
-        result["frame"] = desktop.observe("autotz-automatic-new-york", shell)
+        result["frame"] = desktop.observe("autotz-automatic-zone", shell)
+        after = desktop.guest("autotz", "reverse-geocode")
+        result["provider"]["after"] = after
+        require(same_provider_answer(provider, after),
+                "reverse-geocode provider answer changed during the automatic observation")
     except Exception as error:
         failure = error
         result["failure"] = {"type": type(error).__name__, "detail": str(error)}
