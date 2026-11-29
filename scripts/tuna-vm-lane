@@ -1081,7 +1081,7 @@ def retain_amplification_sample(case, actual, checks):
 
 
 def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconnect=None, strip_edge=False,
-                  published=False, orca_contract="distribution"):
+                  published=False):
     """Actual DRM/logind lifecycle on the final boot, with unchanged app identities."""
     evidence = os.path.join(out, "lifecycle")
     os.makedirs(evidence, exist_ok=True)
@@ -1728,12 +1728,16 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                 json.dump(negative, stream, indent=2)
             if not negative["denied"] or negative["before"] != negative["after"]:
                 raise RuntimeError("same-user non-reader obtained or changed native keyboard authority")
-            if orca_contract == "upstream51":
+            # The current-build image carries Arch's own Orca 51 (the published
+            # nightly keeps its activation/logout scope): its package, bus
+            # version and AT-SPI integration must qualify before the native
+            # keyboard, shell navigation and lock privacy gates below.
+            if not published:
                 provenance = agent.run("orca-provenance")
-                with open(os.path.join(evidence, "orca51-runtime-provenance.json"), "w") as stream:
+                with open(os.path.join(evidence, "orca-runtime-provenance.json"), "w") as stream:
                     json.dump(provenance, stream, indent=2)
                 if not provenance["qualified"]:
-                    raise RuntimeError("upstream51 lane lacks actual packaged 51/AT-SPI override/version provenance")
+                    raise RuntimeError("image lacks distribution Orca 51 with genuine AT-SPI override/version provenance")
                 identity_fields = ("pid", "start_ticks", "owner", "uid", "bus_pid", "bus_uid",
                                    "version", "display", "parent_pid", "compositor_pid", "bus_name")
                 original = {field: reader[field] for field in identity_fields}
@@ -4538,7 +4542,6 @@ def repeat_boots(args):
             command.append("--published")
         if args.require_kvm:
             command.append("--require-kvm")
-        command.extend(["--orca-contract", args.orca_contract])
         for value in args.meta:
             command.extend(["--meta", value])
         result = subprocess.run(command, check=False)
@@ -4612,8 +4615,6 @@ def main():
     ap.add_argument("--require-kvm", action="store_true",
                     help="refuse emulation when the qualification profile requires KVM")
     ap.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE")
-    ap.add_argument("--orca-contract", choices=("distribution", "upstream51"), default="distribution",
-                    help="required reader qualification variant; upstream51 requires genuine packaged 51 principal/speech proof")
     ap.add_argument("--boots", type=int, default=1,
                     help="repeat pristine snapshot boots; tour only on the last boot")
     ap.add_argument("--soak", type=int, default=0, metavar="SECONDS",
@@ -4838,7 +4839,7 @@ def main():
                     try:
                         run_lifecycle(qmp, agent, out, serial_path, record, strip_image=strip_image,
                                       reconnect=lambda: guest_agent.GuestAgent(agent_path), strip_edge=a.strip_edge,
-                                      published=a.published, orca_contract=a.orca_contract)
+                                      published=a.published)
                     finally:
                         agent.close()
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
@@ -4942,7 +4943,6 @@ def main():
         "lane": "marlin-vm",
         "profile": a.profile,
         **mode,
-        "orca_contract": a.orca_contract,
         "session": ("published Tuna Desktop flavor" if a.published else "source-built Tuna Desktop")
                    + " via shipped GDM PAM login, DRM/KMS backend",
         "disk": os.path.basename(a.disk),
