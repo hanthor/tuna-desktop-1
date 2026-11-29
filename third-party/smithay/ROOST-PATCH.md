@@ -711,3 +711,23 @@ level selection against the GL rule with the bias, and check that an
 unscaled draw of a mipmapped texture stays texel for pixel. The isolated
 diff is retained in MIPMAP-MINIFY-PATCH.diff; the pinned version stays
 0.7.0.
+
+The G-SCROLL focus-ring fix additionally changes src/xwayland/xwm/mod.rs
+and surface.rs, additively. X11Surface::set_edge_constraints writes
+_GTK_EDGE_CONSTRAINTS as Mutter's update_gtk_edge_constraints does
+(window-x11.c): per edge from the top, a tiled bit then a resizable bit,
+from the new EdgeConstraints (Mutter's MetaEdgeConstraint none, window or
+monitor per edge), on the frame of a framed window and on the window
+itself otherwise. adopt_frame copies the last value onto a new frame,
+unframe back onto the window, and a withdrawal forgets it so the next map
+is told again; X11Surface::edge_constraints returns it. The window manager
+now lists _GTK_EDGE_CONSTRAINTS in _NET_SUPPORTED, as Mutter's
+set_supported_hint does, without which GDK ignores the property; with it,
+GDK takes a window lacking the property for one without resizable edges,
+so Roost tells every managed window. Roost tells a scroll-mode strip
+column it is tiled on every edge, as a native column's xdg tiled states,
+so a tuna-x11-frames frame drops the shadow that covered niri's focus
+ring. Covered by cargo:x11_edge_constraints_are_gtks_bits_for_each_layout
+and scripts/tuna-gtk-shell-proof's G-SCROLL-X11. The isolated diff is
+retained in X11-EDGE-CONSTRAINTS-API-PATCH.diff; the pinned version stays
+0.7.0.
