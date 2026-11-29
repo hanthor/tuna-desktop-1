@@ -6212,7 +6212,10 @@ class NoUpdater(unittest.TestCase):
     QUIET = ("[  729.742998] qemu-ga[695]: info: guest-exec called: \"/usr/libexec/tuna-vm-lifecycle gates-notify "
              "send 2d34daea Tuna VM Gates first banner\"\n"
              "[  664.741825] runuser[40137]: pam_unix(runuser:session): session opened for user tuna-test(uid=1000)\n"
-             "[  859.119869] systemd[1]: tuna-vm-suspend.timer: Deactivated successfully.\n")
+             "[  859.119869] systemd[1]: tuna-vm-suspend.timer: Deactivated successfully.\n"
+             # Run 46226281613 (marlin-vm-autotz): QGA logs the lane's own query.
+             "[  124.179176] qemu-ga[694]: info: guest-exec called: \"/usr/libexec/tuna-vm-lifecycle updaters "
+             "uupd.timer uupd.service tunaos-uupd-notify@uupd.service.service --user podman-auto-update.timer\"\n")
 
     @staticmethod
     def unit(name, load="masked", active="inactive", entered="0", exited="0", restarts="0"):

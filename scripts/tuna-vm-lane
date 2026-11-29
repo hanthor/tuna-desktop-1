@@ -980,9 +980,11 @@ VETTED_TIMERS = (
 )
 VETTED_USER_TIMERS = ()
 # What the updater and its notifier write to the serial journal: uupd's own
-# log, the notifier unit, and notify-send started as a PAM session by a system
-# service (machinectl shell). The lane's notifications come from runuser.
-UPDATER_JOURNAL_RE = re.compile(r"\buupd\[\d+\]:|tunaos-uupd-notify|\(notify-send\)\[\d+\]:")
+# log, systemd's lines for the notifier unit, and notify-send started as a
+# PAM session by a system service (machinectl shell). The lane's own
+# notifications come from runuser, and QGA's log of the lane's `updaters`
+# call names the notifier unit only as an argument.
+UPDATER_JOURNAL_RE = re.compile(r"\buupd\[\d+\]:|\bsystemd\[\d+\]: .*tunaos-uupd-notify|\(notify-send\)\[\d+\]:")
 
 
 def unit_ran(row):
