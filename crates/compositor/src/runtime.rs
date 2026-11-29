@@ -3338,6 +3338,12 @@ impl Runtime {
                     Some(serde_json::json!({
                         "namespace": record.namespace,
                         "rect": [x, y, size.w, size.h],
+                        // The committed ext-background-effect blur region,
+                        // surface-local (null: none), as for windows.
+                        "blur_region": crate::background_effect::blur_region(surface)
+                            .map(|rects| rects.iter()
+                                .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h])
+                                .collect::<Vec<_>>()),
                     }))
                 })
                 .collect::<Vec<_>>(),
@@ -5758,6 +5764,20 @@ impl Runtime {
         self.control.set_overview_previews(previews, hovered);
     }
 
+    /// Whether a window reaches the GTK top bar (`WindowNearPanel`), for
+    /// the shell's opt-in blur: false while no GTK bar is placed.
+    fn publish_panel_proximity(&mut self) {
+        let near = crate::layer::layer_layout(&self.state)
+            .into_iter()
+            .find(|(surface, _, _)| self.state.is_gtk_panel(surface))
+            .and_then(|(surface, (x, y), _)| {
+                let size = crate::layer::placed_size(&self.state, &surface)?;
+                Some(Rectangle::new((x, y).into(), size))
+            })
+            .is_some_and(|panel| self.manager.window_near_panel(panel));
+        self.control.set_window_near_panel(near);
+    }
+
     fn publish_cast_outputs(&self) {
         self.introspect
             .publish_screen_size(self.state.desktop_size());
@@ -6715,6 +6735,8 @@ impl Runtime {
         crate::grid_trace::stage(&self.state, "publish_display_state");
         self.publish_overview_previews();
         crate::grid_trace::stage(&self.state, "publish_overview_previews");
+        self.publish_panel_proximity();
+        crate::grid_trace::stage(&self.state, "publish_panel_proximity");
         if !idle
             || arrived
             || self.overlay.visible != overlay_shown
