@@ -77,6 +77,23 @@ types each password into a question nothing answered yet, and counts it
 refused only when that same request was answered, retired unauthenticated
 and uncancelled, and denied to the shell, with four distinct requests.
 
+### A refusal is not a refused password (run 46213539801)
+
+`V-AUTH-FAIL-CLOSED` swapped the unlock services to `auth required
+pam_deny.so` and passed on any refused conversation. `pam_deny` asks no
+question, so each conversation (requests 252 to 260) was refused at its
+begin. Escape cancelled the conversation the earlier "probe" keys had
+begun, the Return reached the prompt on its way off, Control lifted the
+curtain again, and the typed `tuna` sat in the entry as an answer no
+question ever took: no password reached PAM. The claim that the correct
+password is refused was unproven. The deny stack now runs `pam_unix`
+before `pam_deny`, so the correct password is asked for, checked and
+accepted, then refused by policy. The gate types it only into an
+unanswered question of a conversation begun after the swap (one begun
+before runs the real stack) and needs that request answered, retired
+unauthenticated and uncancelled, and denied to the shell, with no
+password-check failure logged.
+
 ## Wire (shell protocol 0.44)
 
 `BeginVerification { service }` starts one conversation for the session's
@@ -220,7 +237,8 @@ idle or sleep lock), origin loss or unlock cancels the conversation.
 - `scripts/tuna-vm-lane` V-SLEEP-AUTH-FAIL-CLOSED and V-AUTH-FAIL-CLOSED
   (marlin-vm, KVM, CI only): a real delayed PAM helper of an open
   conversation is cancelled and physically retired by real S3 without
-  unlocking, and a real `pam_deny` stack refuses a conversation.
+  unlocking, and a real `pam_unix` then `pam_deny` stack refuses the
+  correct password that answered its question.
 
 Not covered: real readers and the installed `pam_fprintd`, smartcards and
 PIN pads (`pam_pkcs11` or `pam_sss` smartcard), web login (GDM's `eidp`

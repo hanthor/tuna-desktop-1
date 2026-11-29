@@ -395,33 +395,6 @@ def shell_denied_requests(text):
     return {int(match.group(1) or match.group(2)) for match in SHELL_DENIAL_RE.finditer(text)}
 
 
-def pam_refusal_observed(records):
-    """A fresh PAM refusal reached the shell as a denial.
-
-    Single-password `Unlock`: the shell submitted and the command was
-    refused. Lock conversation: the compositor retired a password
-    conversation unauthenticated and uncancelled (PAM itself refused) and
-    the shell received that same request's denied result.
-    """
-    if (any("tuna-shell-gtk: lock password submitted" in line for line in records)
-            and any("tuna-shell-gtk: lock command result applied=false" in line for line in records)):
-        return True
-    prefix = 'tuna-compositor: lock conversation '
-    refused = set()
-    for line in records:
-        if prefix not in line:
-            continue
-        try:
-            event = json.loads(line.split(prefix, 1)[1])
-        except (ValueError, TypeError):
-            return False
-        if (type(event) is dict and event.get('event') == 'retired' and event.get('service') == 'password'
-                and event.get('retired') is True and event.get('authenticated') is False
-                and event.get('canceled') is False and auth_uint(event.get('request'))):
-            refused.add(event['request'])
-    return bool(refused & shell_denied_requests('\n'.join(records)))
-
-
 def lock_conversation_events(records):
     """The compositor's lock conversation receipts in serial order. None
     when one is malformed: callers fail closed."""
@@ -443,15 +416,19 @@ def lock_conversation_events(records):
 def open_password_question(records):
     """The request whose password question the shell holds unanswered: a
     compositor password `query` that no `answer` or retirement of the same
-    request follows. 0 when there is none; None for a malformed record."""
+    request follows, of a conversation begun within `records` (a
+    conversation begun before the caller's mark may run another PAM stack).
+    0 when there is none; None for a malformed record."""
     events = lock_conversation_events(records)
     if events is None:
         return None
-    request = 0
+    begun, request = set(), 0
     for event in events:
         if event.get('service') != 'password' or not auth_uint(event.get('request')):
             continue
-        if event.get('event') == 'query':
+        if event.get('event') == 'begin':
+            begun.add(event['request'])
+        elif event.get('event') == 'query' and event['request'] in begun:
             request = event['request']
         elif event.get('event') in ('answer', 'retired') and event['request'] == request:
             request = 0
@@ -476,6 +453,24 @@ def password_refused(records, request):
             refused = (answered and event.get('retired') is True and event.get('authenticated') is False
                        and event.get('canceled') is False)
     return refused and request in shell_denied_requests('\n'.join(records))
+
+
+# A password check that failed: pam_unix's own record, or its unix_chkpwd
+# helper's for an unprivileged caller (Linux-PAM modules/pam_unix).
+PASSWORD_CHECK_FAILED_RE = re.compile(
+    r"pam_unix\([^)]*:auth\): authentication failure|unix_chkpwd\[[0-9]+\]: password check failed")
+
+
+def correct_password_denied(serial, request):
+    """V-AUTH-FAIL-CLOSED: the correct password answered `request`, PAM
+    refused that conversation and the shell was told (`password_refused`),
+    and no password check failed in `serial`: pam_unix accepted the
+    password and the stack's pam_deny refused the unlock. None for a
+    malformed record."""
+    refused = password_refused(session_records(serial), request)
+    if refused is None:
+        return None
+    return refused and PASSWORD_CHECK_FAILED_RE.search(serial) is None
 
 
 FAILLOCK_DENY = 3
@@ -1624,10 +1619,13 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     # attempt before, and one typed password hit an insensitive entry).
     faillock = {"wrong_refusals": [], "requests": []}
 
-    def lock_password(text, raise_curtain=False):
-        """Submit one lock-screen password to an open question of its own;
-        True once PAM refused that conversation and the shell was told."""
-        mark = len(complete_serial(serial_path))
+    def lock_password(text, raise_curtain=False, mark=None):
+        """Submit one lock-screen password to an open question of a
+        conversation begun after `mark` (default: now). Returns (request,
+        refused): the request it answered, None when no question came, and
+        whether PAM refused that conversation and the shell was told."""
+        if mark is None:
+            mark = len(complete_serial(serial_path))
         if raise_curtain:
             # Escape lifts the curtain without typing; once the prompt is
             # up it would cancel the conversation, so only the first
@@ -1637,9 +1635,8 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         # and only then begins the next conversation (authPrompt.js
         # _onVerificationFailed).
         request = await_password_question(mark)
-        faillock["requests"].append(request)
         if request is None:
-            return False
+            return None, False
         qmp.keys("ctrl", "a")
         qmp.type_text(text)
         qmp.keys("ret")
@@ -1647,16 +1644,16 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         while time.monotonic() < deadline:
             refused = password_refused(session_records(complete_serial(serial_path)[mark:]), request)
             if refused is None or not agent.run("inventory")["state"]["locked"]:
-                return False
+                return request, False
             if refused:
-                return True
+                return request, True
             time.sleep(0.3)
-        return False
+        return request, False
 
-    def await_password_question(mark):
-        """The request whose password question the shell holds unanswered
-        after `mark`; None when none came."""
-        deadline = time.monotonic() + 15
+    def await_password_question(mark, timeout=15):
+        """The request whose password question the shell holds unanswered,
+        of a conversation begun after `mark`; None when none came."""
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             request = open_password_question(session_records(complete_serial(serial_path)[mark:]))
             if request is None:
@@ -1666,13 +1663,18 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
             time.sleep(0.3)
         return None
 
+    def faillock_password(text, raise_curtain=False):
+        request, refused = lock_password(text, raise_curtain)
+        faillock["requests"].append(request)
+        return refused
+
     try:
         faillock["enable"] = agent.run("faillock-enable")
         qmp.keys("meta_l", "l")
         await_state(lambda value: value["state"]["locked"])
         for attempt in range(FAILLOCK_DENY):
-            faillock["wrong_refusals"].append(lock_password("wrongpass", raise_curtain=attempt == 0))
-        faillock["right_refused"] = lock_password("tuna")
+            faillock["wrong_refusals"].append(faillock_password("wrongpass", raise_curtain=attempt == 0))
+        faillock["right_refused"] = faillock_password("tuna")
         retry_mark = len(complete_serial(serial_path))
         time.sleep(2)
         faillock["locked_after_right"] = inventory("faillock-locked")["state"]["locked"]
@@ -2931,21 +2933,28 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
            and varied_mask(frame("locked-vt")),
            "VT away/back while locked repaints the mask and preserves app/process identities")
 
+    # The deny stack checks the password with pam_unix and then refuses
+    # with pam_deny, so the correct password reaches PAM and is refused
+    # by policy. It goes only to a question of a conversation begun after
+    # the swap: one begun before runs the real stack. Escape lifts the
+    # curtain on a fresh conversation, or cancels the one the "probe" keys
+    # above began, bringing the clock back for a second Escape to lift.
+    # (`pam_deny` alone asks nothing: run 46213539801 refused requests
+    # 252..260 without a question, and the typed password never reached PAM.)
     agent.run("deny-unlock")
     try:
+        mark = len(complete_serial(serial_path))
         qmp.keys("esc")
-        qmp.keys("ret")
-        time.sleep(1)
-        qmp.keys("ctrl", "a")
-        qmp.type_text("tuna")
-        auth_offset = len(read_text(serial_path))
-        qmp.keys("ret")
-        time.sleep(12)
+        if not await_password_question(mark, timeout=3):
+            mark = len(complete_serial(serial_path))
+            qmp.keys("esc")
+        request, refused = lock_password("tuna", mark=mark)
         denied = inventory("pam-denied")
-        auth_records = session_records(read_text(serial_path)[auth_offset:])
-        attempted = pam_refusal_observed(auth_records)
-        record("V-AUTH-FAIL-CLOSED", attempted and denied["state"]["locked"] and same_apps(before, denied),
-               "fresh submitted/refused milestones: real pam_deny service rejects the correct fixture password; apps remain inaccessible")
+        correct = correct_password_denied(complete_serial(serial_path)[mark:], request) if request else False
+        record("V-AUTH-FAIL-CLOSED", refused and correct is True and denied["state"]["locked"]
+               and same_apps(before, denied),
+               f"the correct fixture password answered request {request}'s question; pam_unix accepted it "
+               f"and the real pam_deny stack refused that conversation; still locked, apps inaccessible")
     finally:
         agent.run("restore-unlock")
     agent.run("stop-portal")

@@ -76,6 +76,10 @@ FAILLOCK_DENY = 3
 # (data/meson.build pam_sys_services_dir), so Marlin has no
 # /etc/pam.d/gdm-password, and one written there overrides GDM's.
 PAM_DIRS = (pathlib.Path("/etc/pam.d"), pathlib.Path("/usr/lib/pam.d"))
+# V-AUTH-FAIL-CLOSED's stack: pam_unix asks for and checks the password, so
+# the correct one reaches PAM and passes, then pam_deny refuses by policy.
+# `pam_deny` alone asks no question, and a typed password never reaches PAM.
+DENY_STACK = "auth required pam_unix.so\nauth required pam_deny.so\naccount required pam_deny.so\n"
 
 
 def pam_service_file(service, dirs=PAM_DIRS):
@@ -3361,7 +3365,7 @@ print(json.dumps(result))
     elif action == "deny-unlock":
         # Real PAM failure, not a substitute authenticator or fake daemon.
         for name in unlock_pam_services():
-            override_pam_service(name, "auth required pam_deny.so\naccount required pam_deny.so\n")
+            override_pam_service(name, DENY_STACK)
         result = {"pam": "deny"}
     elif action == "restore-unlock":
         restored = [name for name in (pathlib.Path(LOCK_PAM).name, LOGIN_SERVICE)
