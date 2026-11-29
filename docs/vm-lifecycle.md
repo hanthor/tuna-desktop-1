@@ -144,6 +144,69 @@ actual original-shell AddAgent, source/provider, daemon location/timezone
 and panel-clock gates and restoration requirements. Routing implementation
 alone claims no native runtime qualification.
 
+### V-AUTOTZ reverse geocoding answers from a fixture
+
+GNOME 51.1's `gsd-datetime`
+([`gsd-timezone-monitor.c`](https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/blob/51.1/plugins/datetime/gsd-timezone-monitor.c))
+reverse-geocodes its GeoClue location through geocode-glib and keeps only
+the answer's `country_code`. It then applies the zone.tab or libgweather
+entry of that country nearest the location. geocode-glib 3.26.4 always
+uses the GNOME backend:
+[`geocode_nominatim_get_gnome`](https://gitlab.gnome.org/GNOME/geocode-glib/-/blob/3.26.4/geocode-glib/geocode-nominatim.c)
+hardcodes `https://nominatim.gnome.org` and reads no environment or
+GSettings, and gsd never sets another backend. That service answers
+`/reverse` with the requester's IP geolocation and ignores `lat`/`lon`, so on
+a runner egressing from Chile the New York fixture became
+`America/Santiago` (PR #1355, run 46200338200; `docs/datetime-proof.md`).
+
+The stage therefore answers that host from a fixture:
+
+- **Trust, in this test layer only.** `packaging/marlin/vm-lane/Containerfile`
+  creates a CA named `Tuna VM geocode stub CA`. Its name constraints permit
+  only `nominatim.gnome.org`, and its key is deleted after it signs the one
+  leaf. The CA goes into `/etc/ca-certificates/trust-source/anchors` and
+  `update-ca-trust extract`; p11-kit lists it, and it is the trust GnuTLS and
+  glib-networking read for the daemon. The leaf and its key are under
+  `/usr/share/tuna-vm/geocode-stub`. The shipped image has none of this.
+- **Stub lifetime.** `autotz geocode-stub-start`
+  (`core-apps/autotz.py`) runs before the timedate1 monitor starts and
+  before either switch is enabled. It starts an owned, fixed-lifetime root
+  HTTPS server on `127.0.0.1:443` and `[::1]:443` and saves `/etc/hosts`
+  (bytes, mode, owner). It then appends only that host for the stub's
+  addresses and waits until `getaddrinfo` returns nothing else. A self-test
+  through the system trust store must reach this run's stub, and
+  `trust list --filter=ca-anchors` must show the anchor. `geocode-stub-stop`
+  runs in the stage's `finally` once the switches are off, and again in
+  `restore`. It retires the PID it started and writes back the exact original
+  `/etc/hosts`, checked by readback.
+- **Answer.** `/reverse` returns the real service's JSON shape with
+  `country_code: "us"`, but only for a point within 50 km of the fixture.
+  Any other point gets geocode-glib's `Unable to geocode` error, so no
+  country is ever served for it. Every request is logged with its query,
+  status, body and peer. The peer is the process that holds the client end
+  of the loopback connection, found through `/proc/net/tcp{,6}` and the
+  socket's inode in `/proc/*/fd`.
+- **Assertions.** The positive requires all of the following:
+  - a logged `/reverse` from the original daemon (PID, UID and start ticks)
+    with this run's nonce;
+  - `lat`/`lon` within the daemon's GeoClue accuracy of the fixture point;
+  - a `us` answer;
+  - `find_timezone`, recomputed over the guest's installed zone.tab and
+    libgweather data, giving `America/New_York` for that request;
+  - that request coming before the daemon's own
+    `SetTimezone("America/New_York")`, with timedate1 and `/etc/localtime`
+    agreeing.
+
+  `V-AUTOTZ` therefore always expects `America/New_York`, whatever the
+  runner's network location, and no longer depends on `nominatim.gnome.org`
+  being reachable.
+
+An Arch container with `geocode-glib-2` 3.26.4, glib-networking 2.90.1 and
+GnuTLS 3.8.14 ran this Containerfile step and the stub. A real
+`GeocodeReverse` lookup at the fixture point resolved to `US`/New York and
+was attributed to the client PID; Santiago's coordinates got `Not Found`.
+`/etc/hosts` was then restored byte for byte.
+
 ## Pristine release-disk qualification is separate
 
 The signed release-disk consumer and its native observer live in

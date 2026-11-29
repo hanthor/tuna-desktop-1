@@ -3,16 +3,16 @@
 The fixture is GeoClue's documented static source, not GPS or a replacement
 service. The positive operation is performed only by packaged gsd-datetime.
 
-GNOME 51.1 takes only the country code from its real reverse geocoder, and
-nominatim.gnome.org answers that from the requester's IP geolocation, not the
-coordinates. The applied zone is therefore the nearest zone to the fixture's
-GeoClue location *within the provider's country for this runner's egress*, so
-the stage derives it from an independent same-egress provider answer.
+GNOME 51.1 keeps only the country code of its reverse lookup at
+nominatim.gnome.org, which answers from the requester's IP geolocation and
+ignores the coordinates. The guest therefore answers that lookup from an owned
+loopback stub for the fixture's point, so the zone follows the fixture alone.
 """
 from __future__ import annotations
 
 import functools
 import importlib.util
+import json
 import math
 from pathlib import Path
 import re
@@ -20,7 +20,7 @@ import time
 
 
 MANUAL_ZONE = "Pacific/Auckland"
-# The fixture's zone when the reverse geocoder answers the United States.
+# What GNOME 51.1 derives for the fixture once the stub answers its country.
 AUTOMATIC_ZONE = "America/New_York"
 LATITUDE = 40.6893129
 LONGITUDE = -74.0445531
@@ -116,24 +116,53 @@ def native_zone(provider, latitude, longitude):
     return zone
 
 
-def provider_expectation(provider, original):
-    """The zone the real provider's country gives the fixture point on this egress."""
-    require(same_service(provider.get("gsd", {}), original),
-            "reverse-geocode probe ran against another datetime daemon")
-    zone = native_zone(provider, LATITUDE, LONGITUDE)
-    require(provider["country_code"].lower() != "us" or zone == AUTOMATIC_ZONE,
-            f"United States provider answer must give the fixture's {AUTOMATIC_ZONE}, not {zone}")
-    require(zone != MANUAL_ZONE,
-            f"provider country {provider['country_code']!r} gives the manual control zone {MANUAL_ZONE}; "
-            "the automatic positive would be indistinguishable")
-    return zone
+def stub_expectation(stub):
+    """The stub serves the fixture's country, which must give the fixture's zone."""
+    answer = stub.get("answer") or {}
+    require(stub.get("host") == "nominatim.gnome.org" and stub.get("country_code") == "us"
+            and (answer.get("address") or {}).get("country_code") == stub["country_code"],
+            "geocode stub does not answer the fixture's United States country code")
+    require(native_zone(stub, LATITUDE, LONGITUDE) == AUTOMATIC_ZONE,
+            f"GNOME's zone for the stub's country at the fixture point is not {AUTOMATIC_ZONE}")
+    addresses = set((stub.get("stub") or {}).get("addresses") or ())
+    require(bool(addresses) and addresses <= {"127.0.0.1", "::1"}
+            and bool(stub.get("resolution")) and set(stub["resolution"]) <= addresses,
+            "nominatim.gnome.org does not resolve only to the loopback stub")
+    require(stub.get("self_test") == {"stub": (stub.get("stub") or {}).get("nonce")},
+            "geocode stub self-test did not reach the owned stub")
+    return AUTOMATIC_ZONE
 
 
-def same_provider_answer(before, after):
-    return (before.get("country_code") == after.get("country_code")
-            and before["tzdb"]["sha256"] == after["tzdb"]["sha256"]
-            and before["tzdb"]["entries"] == after["tzdb"]["entries"]
-            and before["gweather"]["entries"] == after["gweather"]["entries"])
+def fixture_geocode(observed, original, stub):
+    """The original daemon's own reverse lookups the stub answered for its fixture location."""
+    clients = datetime_location(observed)
+    if not clients:
+        return []
+    radius = max(max(client["location"]["accuracy"] for client in clients), 100)
+    matches = []
+    for record in (observed.get("geocode_stub") or {}).get("requests", []):
+        peer = record.get("peer") or {}
+        query = record.get("query") or {}
+        if (record.get("kind") != "request" or record.get("path") != "/reverse"
+                or record.get("status") != 200 or record.get("nonce") != stub["stub"]["nonce"]
+                or peer.get("attributed") is not True
+                or any(peer.get(key) != original.get(key) for key in ("pid", "uid", "start_ticks"))
+                or type(record.get("monotonic")) not in (int, float)
+                or len(query.get("lat") or ()) != 1 or len(query.get("lon") or ()) != 1):
+            continue
+        try:
+            latitude, longitude = float(query["lat"][0]), float(query["lon"][0])
+            answer = json.loads(record["body"])
+        except (TypeError, ValueError):
+            continue
+        if (not math.isfinite(latitude) or not math.isfinite(longitude)
+                or location_distance(latitude, longitude) > radius
+                or not isinstance(answer, dict)
+                or (answer.get("address") or {}).get("country_code") != stub["country_code"]
+                or native_zone(stub, latitude, longitude) != AUTOMATIC_ZONE):
+            continue
+        matches.append(record)
+    return matches
 
 
 def live_interval(observed):
@@ -228,21 +257,14 @@ def registered_original_agent(observed):
             and exported["unique_owner"].startswith(":"))
 
 
-def automatic_zone(observed, provider):
-    """The zone GNOME 51.1 derives from the daemon's own fixture locations, if unambiguous."""
-    zones = {native_zone(provider, client["location"]["latitude"], client["location"]["longitude"])
-             for client in datetime_location(observed)}
-    return zones.pop() if len(zones) == 1 else None
-
-
-def positive_ready(observed, original, provider):
-    zone = automatic_zone(observed, provider)
-    return (zone is not None
-            and observed.get("settings") == {"master": True, "automatic": True}
+def positive_ready(observed, original, stub):
+    calls = daemon_timezone_call(observed, original, AUTOMATIC_ZONE)
+    lookups = fixture_geocode(observed, original, stub)
+    return (observed.get("settings") == {"master": True, "automatic": True}
             and same_service(observed.get("gsd", {}), original)
             and registered_original_agent(observed)
-            and local_zone(observed, zone)
-            and bool(daemon_timezone_call(observed, original, zone)))
+            and local_zone(observed, AUTOMATIC_ZONE)
+            and any(lookup["monotonic"] <= call["monotonic"] for lookup in lookups for call in calls))
 
 
 def panel_reading(tree, epoch, zone, stale_zone=None):
@@ -296,12 +318,13 @@ def hold_manual(desktop, label, baseline, original, master, automatic):
 def run(desktop, *, manage_fixture=True):
     """Use the original boot; the Core profile may own the shared fixture."""
     result = {"scope": "actual-gsd-datetime-geoclue-static-source",
-              "static_emulation_not_gps": True, "fixture_united_states_zone": AUTOMATIC_ZONE,
+              "static_emulation_not_gps": True, "source_timezone": AUTOMATIC_ZONE,
               "manual_timezone": MANUAL_ZONE, "qualified": False,
               "fixture_restoration_owner": "stage" if manage_fixture else "profile",
               "profile_restoration_required": not manage_fixture}
     saved = False
     fixture_attempted = False
+    stub_attempted = False
     failure = None
     cleanup_errors = []
     try:
@@ -343,11 +366,12 @@ def run(desktop, *, manage_fixture=True):
         result["automatic_off"] = hold_manual(
             desktop, "autotz-automatic-off", baseline, gsd, True, False)
 
-        # The provider answers from this egress; the zone it implies is known
-        # before the daemon is allowed to act, and must hold until it has.
-        provider = desktop.guest("autotz", "reverse-geocode")
-        result["provider"] = {"before": provider,
-                              "fixture_zone": provider_expectation(provider, gsd)}
+        # The daemon's reverse lookup is answered for the fixture's point
+        # alone, never from the runner's egress geolocation.
+        stub_attempted = True
+        stub = desktop.guest("autotz", "geocode-stub-start")
+        result["geocode_stub"] = stub
+        stub_expectation(stub)
         monitor = desktop.guest("autotz", "watch-start")
         require(monitor.get("monitor", {}).get("ready") is True,
                 "actual timedate1 caller monitor did not acknowledge readiness")
@@ -356,28 +380,22 @@ def run(desktop, *, manage_fixture=True):
         actual = desktop.await_state(
             "autotz-geoclue-daemon-timezone",
             lambda: desktop.guest("autotz", "snapshot"),
-            lambda value: positive_ready(value, gsd, provider), timeout=LOCATION_SECONDS)
+            lambda value: positive_ready(value, gsd, stub), timeout=LOCATION_SECONDS)
         result["automatic"] = actual
-        zone = result["automatic_zone"] = automatic_zone(actual, provider)
 
         def read_changed_clock():
             observed = desktop.guest("autotz", "snapshot")
-            require(positive_ready(observed, gsd, provider)
-                    and automatic_zone(observed, provider) == zone,
+            require(positive_ready(observed, gsd, stub),
                     "automatic-timezone provenance changed before clock observation")
             tree = desktop.tree(shell)
             return {"clock": panel_reading(tree, observed["timedate"]["epoch"],
-                                           zone, MANUAL_ZONE),
+                                           AUTOMATIC_ZONE, MANUAL_ZONE),
                     "snapshot": observed, "tree": tree}
         result["panel"] = desktop.await_state(
             "autotz-panel-follows-service", read_changed_clock,
             lambda value: clock_matches(value["clock"], exclude_stale=True),
             timeout=PANEL_SECONDS)
-        result["frame"] = desktop.observe("autotz-automatic-zone", shell)
-        after = desktop.guest("autotz", "reverse-geocode")
-        result["provider"]["after"] = after
-        require(same_provider_answer(provider, after),
-                "reverse-geocode provider answer changed during the automatic observation")
+        result["frame"] = desktop.observe("autotz-automatic-new-york", shell)
     except Exception as error:
         failure = error
         result["failure"] = {"type": type(error).__name__, "detail": str(error)}
@@ -387,6 +405,15 @@ def run(desktop, *, manage_fixture=True):
                 desktop.guest("autotz", "configure", master=False, automatic=False)
             except Exception as error:
                 cleanup_errors.append({"operation": "disable-before-restore", "detail": str(error)})
+        if stub_attempted:
+            try:
+                stopped = desktop.guest("autotz", "geocode-stub-stop")
+                result["geocode_stub_stopped"] = stopped
+                require(stopped.get("started") is False
+                        or (stopped.get("stopped") is True and stopped.get("hosts_restored") is True),
+                        "geocode stub retirement and /etc/hosts restoration were not verified")
+            except Exception as error:
+                cleanup_errors.append({"operation": "geocode-stub-stop", "detail": str(error)})
         if fixture_attempted:
             try:
                 # A dead or changed service must not prevent restoring owned
