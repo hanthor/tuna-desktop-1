@@ -161,7 +161,14 @@ class Selection(unittest.TestCase):
             self.assertEqual(pr(path), ["gtk-shell"], path)
         self.assertEqual(pr("docs/parity-ledger.md"),
                          ["journey", "drm-smoke", "hotplug", "gtk-shell", "orca-speech",
-                          "remote-security", "arch-package", "marlin-vm", "parity-ledger"])
+                          "remote-security", "blur-parity", "arch-package", "marlin-vm",
+                          "parity-ledger"])
+        # The rounded-blur parity harness and the blur code it alone covers.
+        for path in ("scripts/tuna-blur-parity", "scripts/lib/tuna-blur-parity.py",
+                     "tests/blur-reference/blur.js"):
+            self.assertEqual(pr(path), ["blur-parity", "arch-package"], path)
+        self.assertIn("blur-parity", pr("crates/compositor/src/background_blur.rs"))
+        self.assertNotIn("blur-parity", pr("crates/compositor/src/occlusion.rs", run=0))
         self.assertEqual(pr("scripts/tuna-orca-speech-proof"), ["orca-speech"])
         self.assertEqual(pr("scripts/lib/tuna-orca-speech.py"), ["orca-speech"])
         # The VM lane's host-side gate modules, their guest probes and V-TRAY's fixture.
@@ -633,7 +640,7 @@ jobs:
             return m.workflow_lanes(base, base[:steps] + "\n    env:\n      X: '1'" + base[steps:])
         self.assertEqual(lanes("arch-package"),
                          {"arch-package", "portal-security", "remote-security", "niri-parity",
-                          "marlin-image", "marlin-vm", "parity-ledger"})
+                          "blur-parity", "marlin-image", "marlin-vm", "parity-ledger"})
         self.assertEqual(lanes("check"), {"parity-ledger"})
         self.assertEqual(lanes("ci-gate"), set())
         # The journey no longer waits for check, yet its shots still feed the ledger and docs.
