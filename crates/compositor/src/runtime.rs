@@ -3337,6 +3337,22 @@ impl Runtime {
             "brightness": wellbeing_sample.brightness,
             "animating": self.wellbeing_effects.animating(wellbeing_now),
         });
+        // Where the switcher's window images go: each frame the shell laid
+        // out (the window switcher's 128px boxes, altTab.js
+        // WINDOW_PREVIEW_SIZE), and the window fitted into it.
+        doc["switcher_thumbnail_frames"] = serde_json::json!(self
+            .switcher_thumbnails
+            .iter()
+            .map(|t| [t.x, t.y, t.width, t.height])
+            .collect::<Vec<_>>());
+        doc["switcher_thumbnail_windows"] =
+            serde_json::json!(switcher_previews(&self.manager, &self.switcher_thumbnails)
+                .iter()
+                .map(|p| [p.rect.loc.x, p.rect.loc.y, p.rect.size.w, p.rect.size.h])
+                .collect::<Vec<_>>());
+        // The window switcher's app icon surfaces drawn over those images.
+        doc["switcher_icon_layers"] =
+            serde_json::json!(switcher_icon_layers(&self.state, &self.switcher_thumbnails).len());
         // Overdraw per output for the last drawn frame (#503).
         doc["workspaces"] = serde_json::json!(model.workspaces());
         // GNOME's Multitasking preferences as the compositor applies them
@@ -4760,11 +4776,12 @@ impl Runtime {
                 .tile
                 .extend(focus_ring_elements(&self.manager, view, None));
         }
-        elements.top = previews_to_elements(
+        elements.top = switcher_elements(
             renderer,
+            &self.state,
             &self.manager,
             view,
-            &switcher_previews(&self.manager, &self.switcher_thumbnails),
+            &self.switcher_thumbnails,
         );
         elements.top.extend(dnd_icon_elements(
             renderer,
@@ -7435,11 +7452,12 @@ impl Runtime {
                             .tile
                             .extend(focus_ring_elements(&self.manager, view, None));
                     }
-                    elements.top = previews_to_elements(
+                    elements.top = switcher_elements(
                         renderer,
+                        &self.state,
                         &self.manager,
                         view,
-                        &switcher_previews(&self.manager, &self.switcher_thumbnails),
+                        &self.switcher_thumbnails,
                     );
                     if !locked {
                         elements.top.extend(dnd_icon_elements(
@@ -7875,11 +7893,12 @@ impl Runtime {
                             .tile
                             .extend(focus_ring_elements(&self.manager, view, None));
                     }
-                    elements.top = previews_to_elements(
+                    elements.top = switcher_elements(
                         renderer,
+                        &self.state,
                         &self.manager,
                         view,
-                        &switcher_previews(&self.manager, &self.switcher_thumbnails),
+                        &self.switcher_thumbnails,
                     );
                     if !locked {
                         elements.top.extend(dnd_icon_elements(
@@ -8544,33 +8563,121 @@ fn switcher_previews(
 ) -> Vec<crate::overview::Preview> {
     thumbnails
         .iter()
-        .filter_map(|t| Some(switcher_preview(t, manager.geometry(t.window)?.size)))
+        .filter_map(|t| {
+            let size = manager.geometry(t.window)?.size;
+            // The client's shadows around the window: what its buffer
+            // has beyond the window geometry it committed.
+            let (inset, outer) =
+                manager
+                    .surface_of(t.window)
+                    .map_or((Point::default(), size), |surface| {
+                        let outer = crate::windows::buffer_size(&surface)
+                            .zip(crate::windows::committed_size(&surface))
+                            .map_or(size, |(buffer, committed)| {
+                                (
+                                    buffer.w - committed.w + size.w,
+                                    buffer.h - committed.h + size.h,
+                                )
+                                    .into()
+                            });
+                        (crate::popup::window_geometry_loc(&surface), outer)
+                    });
+            Some(switcher_preview(t, size, inset, outer))
+        })
         .collect()
 }
 
-/// One thumbnail's window (of `size`) fitted into its frame, drawn at the
-/// frame's opacity: the clone sits inside the thumbnail list, so it fades
-/// with it (altTab.js THUMBNAIL_FADE_TIME) and with the whole popup
-/// (switcherPopup.js POPUP_FADE_OUT_TIME).
+/// One thumbnail's window fitted into its frame, drawn at the frame's
+/// opacity: the clone sits inside the thumbnail list, so it fades with it
+/// (altTab.js THUMBNAIL_FADE_TIME) and with the whole popup
+/// (switcherPopup.js POPUP_FADE_OUT_TIME). GNOME fits the window actor,
+/// client shadows included (`window.get_size()`): the window of `size`,
+/// `inset` into its `outer` size, ends up smaller than the frame.
 fn switcher_preview(
     t: &tuna_shell_control::SwitcherThumbnail,
     size: smithay::utils::Size<i32, Logical>,
+    inset: Point<i32, Logical>,
+    outer: smithay::utils::Size<i32, Logical>,
 ) -> crate::overview::Preview {
-    let (w, h) = (f64::from(size.w.max(1)), f64::from(size.h.max(1)));
+    let (w, h) = (f64::from(outer.w.max(1)), f64::from(outer.h.max(1)));
     let scale = (f64::from(t.width) / w)
         .min(f64::from(t.height) / h)
         .min(1.0);
     let (sw, sh) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let at = |frame: i32, span: i32, scaled: i32, inset: i32| {
+        frame + (span - scaled) / 2 + (f64::from(inset) * scale).round() as i32
+    };
     crate::overview::Preview {
         id: t.window,
         rect: Rectangle::new(
-            (t.x + (t.width - sw) / 2, t.y + (t.height - sh) / 2).into(),
-            (sw, sh).into(),
+            (
+                at(t.x, t.width, sw, inset.x),
+                at(t.y, t.height, sh, inset.y),
+            )
+                .into(),
+            (
+                (f64::from(size.w) * scale).round() as i32,
+                (f64::from(size.h) * scale).round() as i32,
+            )
+                .into(),
         ),
         scale,
         active: false,
         alpha: f32::from(t.opacity) / 255.0,
     }
+}
+
+/// The window switcher's app icon surfaces and where they sit, while
+/// there are window images to draw them over.
+fn switcher_icon_layers(
+    state: &State,
+    thumbnails: &[tuna_shell_control::SwitcherThumbnail],
+) -> Vec<(
+    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    (i32, i32),
+)> {
+    if thumbnails.is_empty() {
+        return Vec::new();
+    }
+    crate::layer::layer_layout(state)
+        .into_iter()
+        .filter(|(surface, _, _)| state.is_switcher_icons(surface))
+        .map(|(surface, at, _)| (surface, at))
+        .collect()
+}
+
+/// The Alt+Tab switcher's window images over everything, and over them
+/// the window switcher's app icons (altTab.js `WindowIcon` stacks the
+/// icon on the clone), front to back. The icons' surface is drawn here
+/// instead of in its layer, and only while there are window images.
+fn switcher_elements(
+    renderer: &mut GlesRenderer,
+    state: &State,
+    manager: &WindowManager,
+    view: View,
+    thumbnails: &[tuna_shell_control::SwitcherThumbnail],
+) -> Vec<PreviewElement> {
+    let mut icons = Vec::new();
+    for (surface, (x, y)) in switcher_icon_layers(state, thumbnails) {
+        let origin = view.physical(f64::from(x), f64::from(y));
+        icons.extend(
+            surface_tree_bottom_to_top(renderer, &surface, origin, view.scale, 1.0)
+                .into_iter()
+                .map(|element| {
+                    smithay::backend::renderer::element::utils::RescaleRenderElement::from_element(
+                        element, origin, 1.0,
+                    )
+                }),
+        );
+    }
+    let mut top = crate::layer::front_to_back(icons);
+    top.extend(previews_to_elements(
+        renderer,
+        manager,
+        view,
+        &switcher_previews(manager, thumbnails),
+    ));
+    top
 }
 
 use crate::wellbeing_effects::FrameColor;
@@ -9209,6 +9316,11 @@ fn scene_elements(
         }
         #[cfg(not(feature = "xwayland"))]
         let _ = layer;
+        // The window switcher's app icons go over its window images
+        // (`switcher_elements`), not in their layer.
+        if state.is_switcher_icons(&surface) {
+            continue;
+        }
         tree(renderer, &mut elements, &surface, (x, y).into(), 1.0, 1.0);
         for popup in crate::popup::placed_popups(&surface, (x, y).into(), false) {
             tree(
@@ -10285,17 +10397,46 @@ mod tests {
             opacity,
         };
         let size = (1280, 800).into();
+        let bare = |opacity| switcher_preview(&thumbnail(opacity), size, (0, 0).into(), size);
         // Half way through a fade (Clutter's 0-255 opacity): half alpha.
-        let half = switcher_preview(&thumbnail(128), size);
+        let half = bare(128);
         assert_eq!(half.alpha, 128.0 / 255.0);
         assert!((half.alpha - 0.5).abs() <= 1.0 / 255.0);
-        assert_eq!(switcher_preview(&thumbnail(255), size).alpha, 1.0);
-        assert_eq!(switcher_preview(&thumbnail(0), size).alpha, 0.0);
+        assert_eq!(bare(255).alpha, 1.0);
+        assert_eq!(bare(0).alpha, 0.0);
         // The fit is unchanged: scaled down to the frame, centred in it.
         assert_eq!(half.scale, 0.2);
         assert_eq!(
             half.rect,
             Rectangle::new((100, 50).into(), (256, 160).into())
+        );
+    }
+
+    #[test]
+    fn switcher_thumbnails_fit_the_window_with_its_shadows() {
+        // altTab.js `_createWindowClone` fits the window actor, client
+        // shadows included, into the window switcher's 128px box: an
+        // 800x600 window with 24px shadows all round is 848x648.
+        let frame = tuna_shell_control::SwitcherThumbnail {
+            window: 3,
+            x: 10,
+            y: 20,
+            width: 128,
+            height: 128,
+            opacity: 255,
+        };
+        let preview = switcher_preview(
+            &frame,
+            (800, 600).into(),
+            (24, 24).into(),
+            (848, 648).into(),
+        );
+        assert_eq!(preview.scale, 128.0 / 848.0);
+        // The actor 128x98 centred in the box from (10, 35); the window
+        // 4px into it, so narrower than the box.
+        assert_eq!(
+            preview.rect,
+            Rectangle::new((14, 39).into(), (121, 91).into())
         );
     }
 
