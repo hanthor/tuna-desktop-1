@@ -13,6 +13,7 @@
 //! insertion order with focus raising to top. All code here is original.
 
 mod alive;
+mod attention;
 mod tablet_input;
 mod toplevel_drag;
 #[cfg(feature = "xwayland")]
@@ -727,6 +728,8 @@ pub struct WindowManager {
     toplevel_drag: Option<toplevel_drag::ToplevelWindowDrag>,
     /// Mutter's suspend state of the native windows (#503).
     suspension: crate::suspend::Suspension,
+    /// Mutter's `demands-attention` and `urgent` flags.
+    attention: attention::Attention,
 }
 
 impl WindowManager {
@@ -997,6 +1000,7 @@ impl WindowManager {
             alive: alive::AliveState::new(state),
             toplevel_drag: None,
             suspension: Default::default(),
+            attention: Default::default(),
         }
     }
 
@@ -2644,6 +2648,7 @@ impl WindowManager {
             }
         }
         self.finish_map(state, id);
+        self.sync_x11_urgency(id);
         id
     }
 
@@ -2991,6 +2996,13 @@ impl WindowManager {
                             },
                         );
                     }
+                    // reload_wm_hints → meta_window_set_urgent.
+                    if let Some(model) = self.x11_index.get(&id).copied() {
+                        self.sync_x11_urgency(model);
+                    }
+                }
+                X11ManagerEvent::DemandsAttention(id, demands) => {
+                    self.x11_demands_attention_request(id, demands);
                 }
                 X11ManagerEvent::Maximize(id, on) => {
                     if let Some(model) = self.x11_index.get(&id).copied() {
@@ -3224,6 +3236,7 @@ impl WindowManager {
             self.pointer_window = None;
         }
         self.model.remove(id);
+        self.forget_attention(id);
         if self
             .grab
             .and_then(Self::strip_grab_owner)
@@ -3309,6 +3322,9 @@ impl WindowManager {
                     // xdg-activation is META_CLIENT_TYPE_APPLICATION:
                     // Mutter raises it only with raise-on-click.
                     self.activate(state, Some(id), self.focus_policy.raise_on_click);
+                }
+                WindowRequest::DemandAttention => {
+                    self.set_demands_attention(id);
                 }
                 WindowRequest::Minimize => {
                     self.minimize(state, id);
@@ -3473,6 +3489,9 @@ impl WindowManager {
         }
         if let Some(id) = id {
             self.remember_focus(id);
+            // meta_window_focus: a window that takes focus no longer
+            // demands attention.
+            self.unset_demands_attention(id);
         }
         // Shell activation may set model focus before this manager runs.
         // Compare the last applied activation too, so Alt+Tab follows the
