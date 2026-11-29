@@ -6,6 +6,8 @@
 # window's buffer rectangle and committed blur region, from the
 # compositor's state) and OUT/tuna-<scale>-frost.log (WAYLAND_DEBUG).
 set -eu
+# A session bus of its own, inside this throwaway container.
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || exec dbus-run-session -- "$0" "$@"
 OUT="${OUT:-/out}"
 BREF="${BREF:-/bref}"
 COMPOSITOR="${COMPOSITOR:-/candidate/usr/bin/tuna-compositor}"

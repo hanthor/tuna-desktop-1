@@ -66,7 +66,7 @@ grep -q 'GREF blur done' "$OUT/gnome-shell.log" || {
     echo 'tuna-blur-parity: the GNOME 51 capture is incomplete' >&2
     exit 1
 }
-run dbus-run-session -- /bref/run-tuna.sh >"$OUT/tuna.log" 2>&1 || {
+run /bref/run-tuna.sh >"$OUT/tuna.log" 2>&1 || {
     tail -n 40 "$OUT/tuna.log" >&2
     echo 'tuna-blur-parity: the Tuna Desktop capture failed' >&2
     exit 1
