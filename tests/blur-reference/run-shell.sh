@@ -29,8 +29,7 @@ rm -rf "$HOME" "$XDG_RUNTIME_DIR"
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
 pids=""
 cleanup() {
-    # shellcheck disable=SC2086
-    [ -z "$pids" ] || kill $pids 2>/dev/null || true
+    for pid in $pids; do kill "$pid" 2>/dev/null || true; done
 }
 trap cleanup EXIT INT TERM
 # The candidate's own schema beside the system's, as its package installs it.
