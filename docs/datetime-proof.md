@@ -39,8 +39,10 @@ covered `V-STRIP-INSTALLED` (21 of 60 marlin-vm runs started 01:40–04:10
 UTC failed it, against 0 of 443 at other hours, 2026-11-07 to 11-21).
 A calendar timer's next elapse comes from its last trigger or activation,
 not from the jumped clock, so a jump back reaches none, and the restore
-ends at the real time. uupd and its timer stay untouched; the gate fails
-if any timer fires while the clock is ahead of the real time.
+ends at the real time. The gate fails if any timer fires while the clock
+is ahead of the real time. The lane's test layers now mask uupd and its
+timer altogether, since the timer also fired on its own at 04:00 UTC
+(`V-NO-UPDATER`, docs/vm-lifecycle.md).
 
 The published-flavor lane reads the installed `tuna-desktop` package version
 with Marlin's native `pacman -Q` into `desktop_package_version` in that evidence
