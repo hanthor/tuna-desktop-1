@@ -422,14 +422,11 @@ def pam_refusal_observed(records):
     return bool(refused & shell_denied_requests('\n'.join(records)))
 
 
-def password_refusals(records):
-    """Fresh PAM refusals the shell was told of: each refused password
-    conversation request (retired unauthenticated and uncancelled, with the
-    shell's denied result) plus each single-password `Unlock` denial.
-    None for a malformed conversation record."""
-    single = sum("tuna-shell-gtk: lock command result applied=false" in line for line in records)
+def lock_conversation_events(records):
+    """The compositor's lock conversation receipts in serial order. None
+    when one is malformed: callers fail closed."""
     prefix = 'tuna-compositor: lock conversation '
-    refused = set()
+    events = []
     for line in records:
         if prefix not in line:
             continue
@@ -437,28 +434,48 @@ def password_refusals(records):
             event = json.loads(line.split(prefix, 1)[1])
         except (ValueError, TypeError):
             return None
-        if (type(event) is dict and event.get('event') == 'retired' and event.get('service') == 'password'
-                and event.get('retired') is True and event.get('authenticated') is False
-                and event.get('canceled') is False and auth_uint(event.get('request'))):
-            refused.add(event['request'])
-    return single + len(refused & shell_denied_requests('\n'.join(records)))
-
-
-def password_queries(records):
-    """Password questions the compositor put to the shell. None for a
-    malformed conversation record."""
-    prefix = 'tuna-compositor: lock conversation '
-    queries = 0
-    for line in records:
-        if prefix not in line:
-            continue
-        try:
-            event = json.loads(line.split(prefix, 1)[1])
-        except (ValueError, TypeError):
+        if type(event) is not dict:
             return None
-        if type(event) is dict and event.get('event') == 'query' and event.get('service') == 'password':
-            queries += 1
-    return queries
+        events.append(event)
+    return events
+
+
+def open_password_question(records):
+    """The request whose password question the shell holds unanswered: a
+    compositor password `query` that no `answer` or retirement of the same
+    request follows. 0 when there is none; None for a malformed record."""
+    events = lock_conversation_events(records)
+    if events is None:
+        return None
+    request = 0
+    for event in events:
+        if event.get('service') != 'password' or not auth_uint(event.get('request')):
+            continue
+        if event.get('event') == 'query':
+            request = event['request']
+        elif event.get('event') in ('answer', 'retired') and event['request'] == request:
+            request = 0
+    return request
+
+
+def password_refused(records, request):
+    """PAM refused the password the shell answered to `request`'s question:
+    the compositor relayed that answer, then retired `request`
+    unauthenticated and uncancelled, and the shell received that request's
+    denied result. None for a malformed record."""
+    events = lock_conversation_events(records)
+    if events is None:
+        return None
+    answered = refused = False
+    for event in events:
+        if event.get('service') != 'password' or event.get('request') != request:
+            continue
+        if event.get('event') == 'answer':
+            answered = True
+        elif event.get('event') == 'retired':
+            refused = (answered and event.get('retired') is True and event.get('authenticated') is False
+                       and event.get('canceled') is False)
+    return refused and request in shell_denied_requests('\n'.join(records))
 
 
 FAILLOCK_DENY = 3
@@ -476,6 +493,10 @@ def lock_faillock_ok(observed):
             problems.append(f"faillock not enabled from an empty tally: {enable}")
         if observed["wrong_refusals"] != [True] * FAILLOCK_DENY:
             problems.append(f"wrong passwords not each refused: {observed['wrong_refusals']}")
+        requests = observed["requests"]
+        if (len(requests) != FAILLOCK_DENY + 1 or not all(auth_uint(r) for r in requests)
+                or len(set(requests)) != len(requests)):
+            problems.append(f"passwords did not each answer a lock conversation of their own: {requests}")
         if observed["right_refused"] is not True or observed["locked_after_right"] is not True:
             problems.append("the right password unlocked after deny=3 failures")
         if status["count"] != FAILLOCK_DENY:
@@ -745,6 +766,21 @@ def read_text(path):
             return CONSOLE_CONTROL_RE.sub("", fh.read().decode("utf-8", "replace"))
     except FileNotFoundError:
         return ""
+
+
+def complete_serial(path):
+    """The serial journal through its last complete line, for live polls.
+
+    The console writes one record over tens of milliseconds; a poll that
+    parsed the line still being written would read a truncated receipt as
+    malformed (run 46198922339: V-LOCK-FAILLOCK's poll caught the refused
+    second password's `lock conversation {"authenticated":false,...`
+    mid-line and failed closed). That line is read whole on the next poll.
+    Offsets taken here fall on line boundaries, so a later window never
+    starts inside a record either.
+    """
+    text = read_text(path)
+    return text[:text.rfind("\n") + 1]
 
 
 def excerpt(serial, n=60):
@@ -1577,49 +1613,58 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     # The lock screen verifies through GDM's reauthentication channel in this
     # GDM session, as GNOME 51's does, so the login service's pam_faillock
     # counts and enforces lock-screen failures exactly as at GDM's login.
-    # Only the first password raises the curtain: after a refusal the prompt
-    # reopens and holds typed text for the next question (authPrompt.js
-    # preemptive input), and Escape would cancel a conversation in flight.
-    faillock = {"wrong_refusals": []}
+    # Each password is typed only into a question no answer has gone to yet,
+    # and counts as refused only when that very conversation was: on the
+    # clock any key but Shift lifts the curtain and begins verification
+    # (unlockDialog.js), so a Return after the Escape that lifted it
+    # submitted the empty entry, and text typed while a refusal shows is
+    # held as the next question's answer (authPrompt.js preemptive input),
+    # leaving typed passwords a conversation late (run 46198922339 and its
+    # rerun: request 78 answered "", each later one the text typed for the
+    # attempt before, and one typed password hit an insensitive entry).
+    faillock = {"wrong_refusals": [], "requests": []}
 
     def lock_password(text, raise_curtain=False):
-        """Submit one lock-screen password; True once PAM's refusal reached the shell."""
-        offset = len(read_text(serial_path))
+        """Submit one lock-screen password to an open question of its own;
+        True once PAM refused that conversation and the shell was told."""
+        mark = len(complete_serial(serial_path))
         if raise_curtain:
+            # Escape lifts the curtain without typing; once the prompt is
+            # up it would cancel the conversation, so only the first
+            # password raises it.
             qmp.keys("esc")
-            qmp.keys("ret")
-            time.sleep(1)
-        else:
-            # After a refusal the shell shows "Sorry, that didn't work" for
-            # 3 s and only then begins the next conversation (authPrompt.js
-            # _onVerificationFailed); text typed before that conversation's
-            # question is never submitted (run 46132922179: typed at 358.56,
-            # asked at 360.10).
-            await_password_query(offset)
+        # After a refusal the shell shows "Sorry, that didn't work" for 3 s
+        # and only then begins the next conversation (authPrompt.js
+        # _onVerificationFailed).
+        request = await_password_question(mark)
+        faillock["requests"].append(request)
+        if request is None:
+            return False
         qmp.keys("ctrl", "a")
         qmp.type_text(text)
         qmp.keys("ret")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            refusals = password_refusals(session_records(read_text(serial_path)[offset:]))
-            if refusals is None or not agent.run("inventory")["state"]["locked"]:
+            refused = password_refused(session_records(complete_serial(serial_path)[mark:]), request)
+            if refused is None or not agent.run("inventory")["state"]["locked"]:
                 return False
-            if refusals >= 1:
+            if refused:
                 return True
             time.sleep(0.3)
         return False
 
-    def await_password_query(offset):
-        """True once the compositor asked the shell for a password after `offset`."""
+    def await_password_question(mark):
+        """The request whose password question the shell holds unanswered
+        after `mark`; None when none came."""
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            queries = password_queries(session_records(read_text(serial_path)[offset:]))
-            if queries is None:
-                return False
-            if queries >= 1:
-                return True
+            request = open_password_question(session_records(complete_serial(serial_path)[mark:]))
+            if request is None:
+                return None
+            if request:
+                return request
             time.sleep(0.3)
-        return False
+        return None
 
     try:
         faillock["enable"] = agent.run("faillock-enable")
@@ -1628,7 +1673,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         for attempt in range(FAILLOCK_DENY):
             faillock["wrong_refusals"].append(lock_password("wrongpass", raise_curtain=attempt == 0))
         faillock["right_refused"] = lock_password("tuna")
-        retry_offset = len(read_text(serial_path))
+        retry_mark = len(complete_serial(serial_path))
         time.sleep(2)
         faillock["locked_after_right"] = inventory("faillock-locked")["state"]["locked"]
         faillock["status"] = agent.run("faillock-status")
@@ -1644,12 +1689,12 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         # so the right password was refused once more. Escape cancels the
         # retry (authPrompt.js `cancel`: the clock comes back) and Return
         # lifts the curtain on a conversation begun after the reset.
-        await_password_query(retry_offset)
+        await_password_question(retry_mark)
         qmp.keys("esc")
         time.sleep(1)
-        offset = len(read_text(serial_path))
+        mark = len(complete_serial(serial_path))
         qmp.keys("ret")
-        await_password_query(offset)
+        await_password_question(mark)
     qmp.keys("ctrl", "a")
     qmp.type_text("tuna")
     qmp.keys("ret")

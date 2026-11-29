@@ -5951,6 +5951,7 @@ class LockFaillock(unittest.TestCase):
             "enable": {"service": "gdm-password", "deny": 3, "auth_faillock": 3,
                        "account_faillock": 0, "user": "tuna-test", "count": 0, "rows": []},
             "wrong_refusals": [True, True, True],
+            "requests": [78, 81, 84, 87],
             "right_refused": True,
             "locked_after_right": True,
             "status": {"user": "tuna-test", "count": 3, "rows": []},
@@ -5980,6 +5981,10 @@ class LockFaillock(unittest.TestCase):
             self.observation(enable={"service": "gdm-password", "deny": 5, "auth_faillock": 3,
                                      "account_faillock": 0, "count": 0}),
             self.observation(wrong_refusals=[True, False, True]),
+            # A password that answered another's conversation, or none.
+            self.observation(requests=[78, 81, 81, 87]),
+            self.observation(requests=[78, None, 84, 87]),
+            self.observation(requests=[78, 81, 84]),
             self.observation(status={"count": 2}),
             self.observation(reset={"count": 3}),
             self.observation(unlocked_after_reset=False),
@@ -5987,19 +5992,63 @@ class LockFaillock(unittest.TestCase):
         ):
             self.assertFalse(lane.lock_faillock_ok(broken)[0], broken)
 
-    def test_refusals_count_pam_denials_the_shell_was_told_of(self):
+    @staticmethod
+    def event(**fields):
+        return "tuna-compositor: lock conversation " + json.dumps({"service": "password", **fields})
+
+    def test_a_refusal_counts_only_for_the_conversation_the_password_answered(self):
         def retired(request, canceled=False, authenticated=False):
-            return ("tuna-compositor: lock conversation " + json.dumps(
-                {"event": "retired", "service": "password", "request": request, "retired": True,
-                 "authenticated": authenticated, "canceled": canceled}))
+            return self.event(event="retired", request=request, retired=True,
+                              authenticated=authenticated, canceled=canceled)
+        answer = lambda request: self.event(event="answer", request=request, sequence=1)
         denied = "tuna-shell-gtk: lock auth result service=password request={} applied=false"
-        self.assertEqual(lane.password_refusals([retired(4), denied.format(4)]), 1)
-        self.assertEqual(lane.password_refusals([retired(4)]), 0)
-        self.assertEqual(lane.password_refusals([retired(4, canceled=True), denied.format(4)]), 0)
-        self.assertEqual(lane.password_refusals([retired(4, authenticated=True), denied.format(4)]), 0)
-        self.assertEqual(lane.password_refusals(
-            ["tuna-shell-gtk: lock command result applied=false request_id=9"]), 1)
-        self.assertIsNone(lane.password_refusals(["tuna-compositor: lock conversation {"]))
+        self.assertIs(lane.password_refused([answer(4), retired(4), denied.format(4)], 4), True)
+        # Not yet told, or never answered: the empty entry or a held answer
+        # went to another request.
+        self.assertIs(lane.password_refused([answer(4), retired(4)], 4), False)
+        self.assertIs(lane.password_refused([retired(4), denied.format(4)], 4), False)
+        self.assertIs(lane.password_refused([answer(3), retired(3), denied.format(3)], 4), False)
+        self.assertIs(lane.password_refused([answer(4), retired(4, canceled=True), denied.format(4)], 4), False)
+        self.assertIs(lane.password_refused([answer(4), retired(4, authenticated=True), denied.format(4)], 4),
+                      False)
+        self.assertIs(lane.password_refused([answer(4), retired(4, authenticated=None), denied.format(4)], 4),
+                      False)
+        self.assertIsNone(lane.password_refused(["tuna-compositor: lock conversation {"], 4))
+        self.assertIsNone(lane.password_refused(["tuna-compositor: lock conversation [4]"], 4))
+
+    def test_a_password_is_typed_only_into_an_unanswered_question(self):
+        query = lambda request, service="password": self.event(event="query", request=request,
+                                                               service=service, secret=True, sequence=1)
+        answer = lambda request: self.event(event="answer", request=request, sequence=1)
+        self.assertEqual(lane.open_password_question([query(9)]), 9)
+        self.assertEqual(lane.open_password_question([query(9), answer(9)]), 0)
+        self.assertEqual(lane.open_password_question([query(9), self.event(event="retired", request=9)]), 0)
+        self.assertEqual(lane.open_password_question([query(9), answer(9), query(12)]), 12)
+        self.assertEqual(lane.open_password_question([query(9, "fingerprint")]), 0)
+        self.assertEqual(lane.open_password_question(["tuna-shell-gtk: lock auth query service=password"]), 0)
+        self.assertIsNone(lane.open_password_question(["tuna-compositor: lock conversation {"]))
+
+    def test_live_polls_read_complete_serial_lines_only(self):
+        # Run 46198922339: the poll read the refused second password's
+        # receipt while the console was still writing it, and the
+        # truncated JSON failed the attempt closed.
+        prefix = "[  324.531503] /usr/lib/gdm-wayland-session[1768]: "
+        answer = prefix + self.event(event="answer", request=81, sequence=1) + "\n"
+        retired = prefix + self.event(event="retired", request=81, retired=True,
+                                      authenticated=False, canceled=False, locked=True) + "\n"
+        denied = ("[  324.551051] /usr/lib/gdm-wayland-session[1888]: tuna-shell-gtk: lock auth result "
+                  "service=password request=81 applied=false\n")
+        with tempfile.TemporaryDirectory() as root:
+            serial = Path(root, "serial.log")
+            for written, refused in ((answer + retired[:90], False), (answer + retired, False),
+                                     (answer + retired + denied[:70], False), (answer + retired + denied, True)):
+                serial.write_text(written)
+                complete = lane.complete_serial(serial)
+                self.assertTrue(complete == "" or complete.endswith("\n"))
+                self.assertIs(lane.password_refused(lane.session_records(complete), 81), refused, written)
+            # Unguarded, the same partial read is a malformed receipt.
+            serial.write_text(answer + retired[:90])
+            self.assertIsNone(lane.password_refused(lane.session_records(lane.read_text(serial)), 81))
 
     def test_gdms_reauthentication_worker_is_admitted_as_the_pam_method(self):
         expected = {"pid": 900, "start_ticks": 5000, "serial": 3, "epoch": 2,
@@ -6135,12 +6184,14 @@ class LockFaillock(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in etc.iterdir()), ["tuna-lock"])
             self.assertIs(scope["restore_pam_service"]("gdm-password"), False)
 
-    def test_password_queries_count_the_compositors_password_questions(self):
-        query = lambda service: "tuna-compositor: lock conversation " + json.dumps(
-            {"event": "query", "service": service, "request": 9, "secret": True})
-        self.assertEqual(lane.password_queries([query("password"), query("fingerprint")]), 1)
-        self.assertEqual(lane.password_queries(["tuna-shell-gtk: lock auth query service=password"]), 0)
-        self.assertIsNone(lane.password_queries(["tuna-compositor: lock conversation {"]))
+    def test_complete_serial_of_a_missing_or_unterminated_journal(self):
+        with tempfile.TemporaryDirectory() as root:
+            serial = Path(root, "serial.log")
+            self.assertEqual(lane.complete_serial(serial), "")
+            serial.write_text("no newline yet")
+            self.assertEqual(lane.complete_serial(serial), "")
+            serial.write_text("one\r\ntwo\npart")
+            self.assertEqual(lane.complete_serial(serial), "one\r\ntwo\n")
 
 
 
