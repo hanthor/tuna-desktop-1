@@ -1282,6 +1282,7 @@ impl GlesRenderer {
             size: buffer.size(),
             egl_images: Some(vec![image]),
             destruction_callback_sender: self.destruction_callback_sender.clone(),
+            mipmapped: Default::default(),
         })))
     }
 

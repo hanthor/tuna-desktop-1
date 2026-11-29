@@ -18,7 +18,7 @@ diff --git a/third-party/smithay/src/backend/renderer/gles/mod.rs b/third-party/
 index 68b74337..9f724870 100644
 --- a/third-party/smithay/src/backend/renderer/gles/mod.rs
 +++ b/third-party/smithay/src/backend/renderer/gles/mod.rs
-@@ -1215,6 +1215,73 @@ impl ImportDma for GlesRenderer {
+@@ -1215,6 +1215,74 @@ impl ImportDma for GlesRenderer {
  }
  
  impl GlesRenderer {
@@ -86,13 +86,14 @@ index 68b74337..9f724870 100644
 +            size: buffer.size(),
 +            egl_images: Some(vec![image]),
 +            destruction_callback_sender: self.destruction_callback_sender.clone(),
++            mipmapped: Default::default(),
 +        })))
 +    }
 +
      /// Import a dmabuf as [`ImportDma::import_dmabuf`] does, sampling
      /// external (YCbCr) formats with `conversion`. A buffer imported
      /// before with another conversion is imported anew.
-@@ -2064,6 +2131,65 @@ impl GlesRenderer {
+@@ -2064,6 +2132,65 @@ impl GlesRenderer {
  }
  
  impl GlesFrame<'_, '_> {
