@@ -2899,6 +2899,48 @@ def greeter_prompt():
     return json.loads(raw)
 
 
+# V-NO-UPDATER (scripts/tuna-vm-lane): the systemd state that shows the
+# image's updaters stayed masked and idle and which timers could run.
+UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@\\-]{1,200}\.(?:service|timer)")
+UPDATER_PROPERTIES = ("Id", "LoadState", "ActiveState", "ActiveEnterTimestampMonotonic",
+                      "InactiveExitTimestampMonotonic", "NRestarts")
+TIMER_PROPERTIES = ("Id", "Unit", "LoadState", "ActiveState", "LastTriggerUSecMonotonic")
+USER_UNIT_DIRS = ("/etc/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user")
+
+
+def systemctl_show(names, properties):
+    """`systemctl show` of `names`, one {property: value} per unit."""
+    if not names:
+        return []
+    rows, row = [], {}
+    for line in call("systemctl", "show", "--property=" + ",".join(properties), *names).splitlines() + [""]:
+        if not line.strip():
+            if row:
+                rows.append(row)
+            row = {}
+            continue
+        key, _, value = line.partition("=")
+        row[key] = value
+    return rows
+
+
+def updater_state(system_units, user_units):
+    """Read-only. The named system units' load state and whether they ran
+    this boot; every system timer, with its last trigger this boot (the
+    monotonic stamp is zero until it fires, whatever the realtime clock
+    did); and the user timers the session user's manager would arm (any
+    user *.wants or *.requires link), with the user units' global state."""
+    timers = [row["unit"] for row in json.loads(call("systemctl", "list-units", "--all", "--type=timer",
+                                                     "--output=json"))]
+    wanted = sorted({link.name for base in USER_UNIT_DIRS for pattern in ("*.wants/*.timer", "*.requires/*.timer")
+                     for link in pathlib.Path(base).glob(pattern)})
+    return {"units": systemctl_show(system_units, UPDATER_PROPERTIES),
+            "timers": systemctl_show(timers, TIMER_PROPERTIES),
+            "user_timers": wanted,
+            "user_units": {unit: call("systemctl", "--global", "is-enabled", unit, check=False) or "unknown"
+                           for unit in sorted(set(user_units) | set(wanted))}}
+
+
 FRESH_ACTIONS = {"fresh-state": fresh_state, "fresh-session": fresh_session,
                  "fresh-sudo": fresh_sudo, "fresh-logout": fresh_logout}
 
@@ -3637,6 +3679,16 @@ print(json.dumps(result))
         result |= {"greeter_sessions": greeter_sessions,
                    "sessions": gdm_sessions(),
                    "fallback_session": gdm_fallback_session()} | greeter_processes(uids)
+    elif action == "updaters":
+        # SYSTEM_UNIT... --user USER_UNIT...: V-NO-UPDATER's evidence.
+        arguments = sys.argv[2:]
+        if arguments.count("--user") != 1:
+            raise ValueError("updaters takes system units, --user, then user units")
+        split = arguments.index("--user")
+        system_units, user_units = arguments[:split], arguments[split + 1:]
+        if not all(UNIT_NAME.fullmatch(unit) for unit in system_units + user_units):
+            raise ValueError("updaters takes unit names")
+        result = updater_state(system_units, user_units)
     elif action == "gdm-policy":
         # Build-time GDM template policy diagnostic (Containerfile); read-only.
         if len(sys.argv) != 2:

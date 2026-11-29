@@ -56,9 +56,9 @@ Super+N, Tab, then Return only after the original shell's public Close
 button is observed focused and sensitive. The read-only AT-SPI observer
 binds the control's bounds to original process/bus identities, never
 notification content. Every pixel check and the existing 10-second capture
-and 120-second phase deadlines remain unchanged. No updater service,
-notification policy or failure log is disabled; acknowledging a banner does
-not qualify the update operation that produced it.
+and 120-second phase deadlines remain unchanged. No notification policy or
+failure log is disabled; acknowledging a banner does not qualify whatever
+operation produced it.
 
 Banners queue, as in GNOME's message tray: the shell shows one at a time and
 never times out a critical one, so closing it drops the next into the same
@@ -94,14 +94,14 @@ a jump forward fires every calendar timer it skips: uupd.timer
 (`OnCalendar=*-*-* 04:00:00`) started uupd whenever the probe ran between
 about 01:53 and 04:15 UTC. The probe now sets the clock back, and its gate
 fails if any timer fires ahead of the real time (docs/datetime-proof.md).
-The banner handling stays for banners the image raises on its own.
+The banner handling stays for banners from any other source.
 
 The column-height capture also submits a real critical notification through
 the session's public notification service. It cannot pass until the original
 shell shows the fixed public fixture title, its sensitive Close button receives
 the actual QMP Return action, and the banner disappears. Only a boolean title
 comparison is retained. This control exercises the recovery path even when
-the updater happens to show no banner; it shares the same capture deadline
+nothing else shows a banner; it shares the same capture deadline
 and still requires every original PNG and PPM color sample afterward.
 
 Close readiness uses GTK4's actual AT-SPI state mapping: an interactive
@@ -117,6 +117,43 @@ can pass by crediting a current-build lane. Every boot manifest explicitly
 records `acquisition`, `qualification_mode: "strict"`, `waived_assertions: []`
 and `skipped_assertions: []`; the nightly/repeat receipts preserve and
 classify every actual boot ([receipt contract](marlin-tuna-nightly.md)).
+
+## No updater during the lane
+
+uupd.timer still fired on its own when a run reached 04:00 UTC. It has
+`Persistent=true` and `RandomizedDelaySec=15m`. In marlin-vm run
+46218930518 (gates at about 04:09 UTC) it started uupd at 657 s of guest
+uptime. The system update failed without registry access, and uupd.service's
+`OnFailure=` companion, `tunaos-uupd-notify@uupd.service` (from the image's
+`uupd.service.d/20-tunaos.conf`), posted a critical "Updates failed" banner.
+That banner never times out. uupd's `Restart=on-failure` repeated the update
+at 730 s and 797 s, and each failure posted another banner. The first banner
+appeared 8 s before V-WINDOW-MENU, whose whole-tree AT-SPI search then found
+the banner's Close beside the menu's. The standing banners then broke eight
+later keyboard, notification and overview gates.
+
+The lane tests Tuna Desktop on the installed image, not the image's updater,
+and no gate may depend on the time of day. Both CI test layers
+(`packaging/marlin/vm-lane/Containerfile` and `Containerfile.published`)
+mask the image's updaters: `uupd.timer`, `uupd.service`, bootc's
+`bootc-fetch-apply-updates.timer`/`.service`, and `podman-auto-update`
+for the system and (`systemctl --global`) every user. The shipped image keeps
+them. `V-NO-UPDATER` (`scripts/tuna-vm-lane`) asks the guest's systemd at
+the end of every boot, before the VM quits (`updaters.json`). Every updater
+unit must be masked and none may have started this boot. uupd's notifier
+may not have started either. Every system timer that is armed or fired this
+boot must be one the lane vetted. The vetted timers are archlinux-keyring's
+key refresh, man-db, shadow, tmpfiles cleanup, TunaOS's countme and the
+lifecycle's own `tuna-vm-suspend`; none updates anything or posts a
+notification. Every user timer the session user's manager would arm must be
+masked or vetted. Fired timers are read by their monotonic last-trigger
+stamp, so the datetime probe's clock changes cannot hide one. The serial
+journal must show no uupd log line, no `tunaos-uupd-notify` unit and no
+`notify-send` started as a PAM session by a system service, which is how
+uupd's notifier reaches the session; the lane's own notifications come from
+`runuser`. A new updater timer in the image therefore fails `V-NO-UPDATER`
+on every boot, naming the timer, until the test layers mask it or the lane
+vets it. Missing evidence is a failure, never a pass.
 
 ## Required independent native automatic timezone
 
@@ -1087,7 +1124,7 @@ feature tour:
 | V-WINDOW-BUTTONS | GTK's own title buttons (decoration layout `:minimize,maximize,close`, bounds from GTK on the compositor's window geometry): maximize fills the work area below the top bar, restore returns the original rectangle, minimize hides the window and Alt+Tab restores and focuses it there, close ends the app (desktop-gates/window-buttons.json) |
 | V-MINIMIZE-ANIMATION | GNOME 51's minimize for a Wayland window (#894; windowManager.js `_minimizeWindow` 1183-1201, Mutter sets icon geometry only from X11 `_NET_WM_ICON_GEOMETRY`) in both states of the overview. Overview closed, run over at least two observed frames with partial fade at the session's 400 ms × slow-down duration and completed: after the overview's dash has published the window's icon (`dash_icon_targets`, a real rectangle in the output's bottom half), Escape, then Super+H minimizes to the output's leading corner at scale 0 (`[x, y, 0, 0]`, the session is left to right), not that icon; Alt+Tab restores it over observed frames to its rectangle. A minimize toward nowhere, more than one target or the dash icon fails. Overview open: GNOME 51 animates nothing there (windowManager.js 51.1 `_shouldAnimate()` is false while `Main.overview.visible && !Main.overview.closing`, so `_minimizeWindow` calls `completed_minimize` at once); with the overview's dash showing that icon, the GTK window's own minimize request (`gtk_window_minimize` on SIGUSR1, sent by the armed guest watcher) minimizes it with no minimize started and no frame drawn, toward the icon or anywhere; a click on its overview preview restores it to its rectangle and closes the overview onto it. After every gate, pass or fail, the overview is closed and any minimized fixture window restored, so one failing gate does not fail the next (desktop-gates/minimize*.json, unminimize*.json) |
 | V-TRAY | The nested proof's StatusNotifierItem stub (`scripts/lib/tuna-tray-item-stub.py`) as the session user: the item shows in the top bar's AT-SPI tree with its tooltip; a QMP click at the bar's origin plus its window-relative extents opens its menu (row showing, pixels drawn); Escape closes it; it leaves the bar when the item exits (desktop-gates/tray.json, tray-*.png) |
-| V-WINDOW-MENU | After the desktop gates, on the HID tablet, a fresh main `tuna-vm-desktop-gates` GTK fixture: a QMP right click on its header bar's empty left end opens GNOME 51's window menu, read from the shell's AT-SPI tree by its fixed labels (Take Screenshot, Hide, Maximize, Move, Resize, Always on Top, Always on Visible Workspace, Close, in that order, none greyed out); clicks on its rows at the `tuna-window-menu` overlay's origin plus their window-relative extents: Always on Top puts the window in the snapshot's `above` and, chosen again, takes it out; Maximize fills the work area, after which the menu offers Restore and greys out Always on Top, and Restore returns the original rectangle; Hide minimizes it and a click on its overview preview brings it back; Close removes the window and ends the app (wm-gates/window-menu*.json) |
+| V-WINDOW-MENU | After the desktop gates, on the HID tablet, a fresh main `tuna-vm-desktop-gates` GTK fixture: a QMP right click on its header bar's empty left end opens GNOME 51's window menu, read by its fixed labels (Take Screenshot, Hide, Maximize, Move, Resize, Always on Top, Always on Visible Workspace, Close, in that order, none greyed out) inside the menu's own `Window Menu` toplevel of the shell's AT-SPI tree only, as GNOME's window menu is its own BoxPointer actor (`windowMenu.js`), so another toplevel's Close, such as a notification banner's, neither stands in for the menu's nor counts as a second one; clicks on its rows at the `tuna-window-menu` overlay's origin plus their window-relative extents: Always on Top puts the window in the snapshot's `above` and, chosen again, takes it out; Maximize fills the work area, after which the menu offers Restore and greys out Always on Top, and Restore returns the original rectangle; Hide minimizes it and a click on its overview preview brings it back; Close removes the window and ends the app (wm-gates/window-menu*.json) |
 | V-X11-INPUT-FOCUS | A plain Xlib window (`tuna-vm-wm-gates --x11-window`, ctypes libX11, ICCCM input hint set, as xev in the nested proof) on the session's reserved display: once the compositor focuses it, the X server's input focus (`XGetInputFocus`) is that window, not PointerRoot; with the pointer moved off it a QMP key reaches it (wm-gates/x11-focus.json) |
 | V-X11-ICONIC | The same window: NormalState without `_NET_WM_STATE_HIDDEN` when mapped; Super+H, the window menu's Hide (Alt+Space, then a click on the row) and the client's own `XIconifyWindow` (WM_CHANGE_STATE IconicState) each make it `WM_STATE` IconicState with `_NET_WM_STATE_HIDDEN` and minimized in the snapshot; a click on its overview preview and Alt+Tab make it NormalState without (wm-gates/x11-iconic.json) |
 | V-X11-RESTART | SIGTERM to the compositor's one Xwayland child: its X11 window leaves the snapshot, every native window keeps its ID, `x11_ready` returns with one new Xwayland child on the same display (and a new `ibus-x11` when one ran), the old client exits, and a new Xlib client on that display maps and takes focus (wm-gates/x11-restart.json). Xwayland stays running for the rest of the lifecycle; the VT and sleep comparisons compare app windows and processes, not it |

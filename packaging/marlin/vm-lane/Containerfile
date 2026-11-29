@@ -39,7 +39,12 @@
 #     tuna.vm.fresh-accounts credential, record-free standard and admin
 #     accounts made with useradd at boot, plus a pre-seeded control;
 #   - gdb, so the lane's startup watchdog (tuna-vm-lifecycle shell-stack)
-#     can record every shell thread's stack when startup stalls.
+#     can record every shell thread's stack when startup stalls;
+#   - the image's updaters masked: uupd's daily 04:00 timer ran a failing
+#     update in the guest and its critical banner broke the gates
+#     (marlin-vm run 46218930518). The lane tests Tuna Desktop, not the
+#     updater, so no gate may depend on the time of day; V-NO-UPDATER
+#     (scripts/tuna-vm-lane) proves they stayed idle (docs/vm-lifecycle.md).
 #
 # Built and installed to a raw disk by the marlin-vm job in
 # .github/workflows/ci.yml; booted by scripts/tuna-vm-lane.
@@ -163,6 +168,8 @@ RUN mkdir -p /usr/share/tuna-vm \
     && systemctl mask serial-getty@ttyS0.service \
     && systemctl enable tuna-vm-health.service tuna-vm-fresh-accounts.service \
     && systemctl add-wants multi-user.target qemu-guest-agent.service \
+    && systemctl mask uupd.timer uupd.service bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service podman-auto-update.timer podman-auto-update.service \
+    && systemctl --global mask podman-auto-update.timer podman-auto-update.service \
     && sha256sum --check /usr/share/tuna-vm/shipped-payload.sha256 \
     && pacman -Q > /usr/share/tuna-vm/fixture-packages.txt
 
