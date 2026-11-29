@@ -214,6 +214,7 @@ OWNED = [
     ("scripts/tests/test_colord_startup.py", ["drm-smoke"]),
     ("scripts/tests/test_drm_dual.py", ["drm-smoke"]),
     ("scripts/tests/test_drm_input_startup.py", ["drm-smoke"]),
+    ("scripts/tests/test_display_state_watch.py", ["hotplug"]),
     ("scripts/tests/test_native_product.py", ["marlin-vm"]),
     ("scripts/tests/test_remote_security_failure_report.py", ["remote-security"]),
     ("scripts/tuna-gtk-accessibility-proof", ["gtk-shell"]),
@@ -297,6 +298,7 @@ OWNED = [
     ("scripts/tuna-hotplug-stress", ["hotplug"]),
     # Also the churn lane's (scripts/tuna-stress, nested stress workflow).
     ("scripts/lib/tuna_process_metrics.py", ["hotplug"]),
+    ("scripts/lib/tuna_display_state_watch.py", ["hotplug"]),
     # Helpers only the remote desktop reference harness runs.
     ("scripts/lib/tuna-portal-remote-client.py", ["remote-security"]),
     ("scripts/lib/tuna-remote-*", ["remote-security"]),

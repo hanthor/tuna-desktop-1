@@ -1733,7 +1733,13 @@ must arrive within 5 s, the PipeWire node and the compositor's capture
 stream must go, the log must show the stop and no frame attempted for B,
 and a new cast of A must stream. Monitor casts survive only a change that
 keeps their logical rect (Mutter's `update_monitor`); area casts stay
-open and get no frames while no output lies under them.
+open and get no frames while no output lies under them. The backend
+fetches DisplayConfig's state asynchronously after it starts and on every
+`MonitorsChanged` (`displaystatetracker.c`), and a `Start` it handles
+before that reply finds no monitor for the restore data and opens the
+picker instead. Owning its bus name is not enough, so each cast first waits,
+through a session-bus monitor (`scripts/lib/tuna_display_state_watch.py`),
+for the backend to have received DisplayConfig's current serial.
 
 `H-GROWTH` bounds the compositor and shell as the churn lane does: final
 PSS within round-0 PSS × 1.25 + 64 MiB and fds within round-0 + 32. Each

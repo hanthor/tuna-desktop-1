@@ -177,6 +177,9 @@ class Selection(unittest.TestCase):
         # The hotplug storm left NO_LANE when ci.yml began running it (#203).
         self.assertEqual(pr("scripts/tuna-hotplug-stress"), ["hotplug"])
         self.assertEqual(pr("scripts/lib/tuna_process_metrics.py"), ["hotplug"])
+        # H-CAST-REMOVED's wait for the portal backend's display state.
+        self.assertEqual(pr("scripts/lib/tuna_display_state_watch.py"), ["hotplug"])
+        self.assertEqual(pr("scripts/tests/test_display_state_watch.py"), ["hotplug"])
 
     def test_hotplug_code_always_runs_the_hotplug_lane_beside_the_code_lanes(self):
         # #203: window re-homing, lock surfaces on new outputs, colord
