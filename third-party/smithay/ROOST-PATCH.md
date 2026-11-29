@@ -689,6 +689,29 @@ pad of D-TABLET (scripts/tuna-drm-smoke) cover it with a GTK 4 client
 and the shell's pad OSD. The isolated diff is retained in
 TABLET-PAD-API-PATCH.diff; the pinned version stays 0.7.0.
 
+Tuna Desktop's antialiasing parity work changes src/backend/renderer/gles/
+(mod.rs, texture.rs) additively: GlesRenderer::generate_mipmaps builds a
+texture's mipmap chain (glGenerateMipmap; OpenGL ES 3.0; external textures
+are refused) and marks the texture. render_texture_from_to then draws a
+marked texture from the level Mutter 51's sampler takes: Mutter paints a
+window below half size from a half-size copy and its chain
+(meta-shaped-texture.c do_paint_content, meta-texture-mipmap.c) with
+GL_LINEAR_MIPMAP_NEAREST, and Cogl adds a -0.5 LOD bias for that filter
+(_cogl_texture_min_filter_get_lod_bias), so the level below the one GL would
+round to. OpenGL ES has no LOD bias without GL_EXT_texture_lod_bias, which
+Mesa does not expose there, so the draw pins that level with
+GL_TEXTURE_BASE_LEVEL/MAX_LEVEL and samples it linearly; for an
+axis-aligned draw lambda is constant over the quad, so the picture is the
+one the biased sampler makes. The compositor keeps the copies
+(crates/compositor/src/scaled_surface.rs). Unmarked textures are unchanged;
+unscaled draws of marked ones sample level 0 with GL_NEAREST. GL tests in
+mipmap_tests (surfaceless Mesa EGL) shrink a texture whose thin lines plain
+linear filtering skips (white) and level 3 averages (about 239), check
+level selection against the GL rule with the bias, and check that an
+unscaled draw of a mipmapped texture stays texel for pixel. The isolated
+diff is retained in MIPMAP-MINIFY-PATCH.diff; the pinned version stays
+0.7.0.
+
 The G-SCROLL focus-ring fix additionally changes src/xwayland/xwm/mod.rs
 and surface.rs, additively. X11Surface::set_edge_constraints writes
 _GTK_EDGE_CONSTRAINTS as Mutter's update_gtk_edge_constraints does
