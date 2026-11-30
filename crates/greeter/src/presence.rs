@@ -27,7 +27,7 @@ pub fn watch(session: &gio::DBusConnection, idle: impl Fn() + 'static) -> gio::S
         None,
         gio::DBusSignalFlags::NONE,
         move |signal| {
-            if is_idle(&signal.parameters) {
+            if is_idle(signal.parameters) {
                 idle();
             }
         },
@@ -45,6 +45,9 @@ mod tests {
         for status in [0u32, 1, 2] {
             assert!(!is_idle(&(status,).to_variant()), "status {status}");
         }
-        assert!(!is_idle(&(3i32,).to_variant()), "not gnome-session's signature");
+        assert!(
+            !is_idle(&(3i32,).to_variant()),
+            "not gnome-session's signature"
+        );
     }
 }

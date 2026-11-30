@@ -388,7 +388,9 @@ impl Shared {
             Signal::ActiveChanged(active) => {
                 eprintln!("tuna-compositor: login screen shield active={active}");
             }
-            Signal::WakeUpScreen => eprintln!("tuna-compositor: login screen shield woke the screen"),
+            Signal::WakeUpScreen => {
+                eprintln!("tuna-compositor: login screen shield woke the screen")
+            }
         }
         let Some(conn) = self.conn.get().cloned() else {
             return;
@@ -472,20 +474,22 @@ impl LoginScreenSaver {
         let serving = saver.clone();
         let _ = std::thread::Builder::new()
             .name("tuna-login-screen-saver".into())
-            .spawn(move || match serving.serve(zbus::connection::Builder::session()) {
-                Ok(conn) => {
-                    eprintln!("tuna-compositor: serving {NAME}");
-                    if let Err(e) = serving.follow_presence(&conn) {
-                        eprintln!("tuna-compositor: {NAME}: no gnome-session presence: {e}");
+            .spawn(
+                move || match serving.serve(zbus::connection::Builder::session()) {
+                    Ok(conn) => {
+                        eprintln!("tuna-compositor: serving {NAME}");
+                        if let Err(e) = serving.follow_presence(&conn) {
+                            eprintln!("tuna-compositor: {NAME}: no gnome-session presence: {e}");
+                        }
+                        // zbus's runtime serves the connection in the
+                        // background while this thread parks; keep it alive.
+                        loop {
+                            std::thread::park();
+                        }
                     }
-                    // zbus's runtime serves the connection in the
-                    // background while this thread parks; keep it alive.
-                    loop {
-                        std::thread::park();
-                    }
-                }
-                Err(e) => eprintln!("tuna-compositor: {NAME}: {e}"),
-            });
+                    Err(e) => eprintln!("tuna-compositor: {NAME}: {e}"),
+                },
+            );
         saver
     }
 
@@ -604,11 +608,19 @@ mod tests {
         shield.presence(t0, PRESENCE_IDLE, &mut out);
         assert!(out.is_empty());
         assert_eq!(shield.alpha(t0), 0.0);
-        assert_eq!(shield.next_deadline(t0), Some(t0), "every frame shows the fade");
+        assert_eq!(
+            shield.next_deadline(t0),
+            Some(t0),
+            "every frame shows the fade"
+        );
         assert!((shield.alpha(t0 + ms(5_000)) - 0.75).abs() < 1e-4);
         assert!(advanced(&mut shield, t0 + ms(9_999)).is_empty());
         assert!(!shield.active());
-        assert_eq!(shield.active_time(t0 + ms(9_999)), 9, "counted from the idle");
+        assert_eq!(
+            shield.active_time(t0 + ms(9_999)),
+            9,
+            "counted from the idle"
+        );
         // A second idle while the fade shows changes nothing.
         shield.presence(t0 + ms(9_000), PRESENCE_IDLE, &mut out);
         assert!(out.is_empty());
@@ -702,10 +714,7 @@ mod tests {
         shield.presence(t0, PRESENCE_IDLE, &mut out);
         advanced(&mut shield, t0 + ms(10_000));
         shield.set_active(t0 + ms(11_000), false, &mut out);
-        assert_eq!(
-            out,
-            [Signal::WakeUpScreen, Signal::ActiveChanged(false)]
-        );
+        assert_eq!(out, [Signal::WakeUpScreen, Signal::ActiveChanged(false)]);
         assert!(!shield.active());
         assert_eq!(shield.active_time(t0 + ms(30_000)), 0);
         out.clear();
@@ -793,7 +802,11 @@ mod tests {
         caller: &zbus::Connection,
         method: &str,
     ) -> T {
-        call(caller, method, &()).unwrap().body().deserialize().unwrap()
+        call(caller, method, &())
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap()
     }
 
     /// gnome-session's presence, as `gsm-presence.c` exports it.
@@ -903,7 +916,10 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(5);
         while saver.next_deadline(Instant::now()).is_none() {
-            assert!(Instant::now() < deadline, "gnome-session's idle never arrived");
+            assert!(
+                Instant::now() < deadline,
+                "gnome-session's idle never arrived"
+            );
             zbus::block_on(stranger.emit_signal(
                 None::<()>,
                 PRESENCE_PATH,
@@ -922,17 +938,26 @@ mod tests {
         }
         assert!(saver.alpha(Instant::now() + ms(5_000)) > 0.5);
         saver.tick(Instant::now() + ms(10_000));
-        assert_eq!(next_signal(&mut stream), ("ActiveChanged".into(), Some(true)));
+        assert_eq!(
+            next_signal(&mut stream),
+            ("ActiveChanged".into(), Some(true))
+        );
         assert!(reply::<bool>(&caller, "GetActive"));
         assert_eq!(saver.alpha(Instant::now() + ms(10_000)), 1.0);
 
         saver.user_active();
         assert_eq!(saver.alpha(Instant::now()), 0.0);
-        assert!(reply::<bool>(&caller, "GetActive"), "GNOME's login screen stays active");
+        assert!(
+            reply::<bool>(&caller, "GetActive"),
+            "GNOME's login screen stays active"
+        );
 
         call(&caller, "SetActive", &(false,)).unwrap();
         assert_eq!(next_signal(&mut stream), ("WakeUpScreen".into(), None));
-        assert_eq!(next_signal(&mut stream), ("ActiveChanged".into(), Some(false)));
+        assert_eq!(
+            next_signal(&mut stream),
+            ("ActiveChanged".into(), Some(false))
+        );
         assert!(!reply::<bool>(&caller, "GetActive"));
         assert_eq!(reply::<u32>(&caller, "GetActiveTime"), 0);
 
@@ -940,7 +965,10 @@ mod tests {
         saver.tick(Instant::now() + ms(250));
         saver.tick(Instant::now() + ms(550));
         saver.tick(Instant::now() + ms(850));
-        assert_eq!(next_signal(&mut stream), ("ActiveChanged".into(), Some(true)));
+        assert_eq!(
+            next_signal(&mut stream),
+            ("ActiveChanged".into(), Some(true))
+        );
         assert!(reply::<bool>(&caller, "GetActive"));
         match call(&caller, "Lock", &()) {
             Err(zbus::Error::FDO(error)) => {
