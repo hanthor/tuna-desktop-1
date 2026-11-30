@@ -472,11 +472,13 @@ What the greeter itself reads, on the system bus unless noted:
 - **Idle shield (#1382).** GNOME's login-screen shield fades to black on
   gnome-session presence idle (`screenShield.js` `_onStatusChanged`),
   cancelling the login dialog first (`_maybeCancelDialog`), and on
-  `SetActive(true)` (which gsd-power sends on lid close with
+  `SetActive(true)` from inactive (which gsd-power sends on lid close with
   `lock-enabled` off, `gsd-power-manager.c:1646`): `ActiveChanged(true)`
   with `GetActiveTime` counting from the idle, on which gsd-power
   DPMS-blanks (`gsd-power-manager.c:2052`) through the compositor's
-  existing `PowerSaveMode` path. Input lifts the fade
+  existing `PowerSaveMode` path. `SetActive(true)` on an already-active
+  shield is a no-op, as in GNOME (`_resetLockScreen` resets only a hidden
+  shield). Input lifts the fade
   (`_onUserBecameActive`'s locked branch, `_isLocked` set by `showDialog`
   and never cleared at login): the shield stays active, the waking key
   reaching the focused login dialog while pointer and touch only lift the

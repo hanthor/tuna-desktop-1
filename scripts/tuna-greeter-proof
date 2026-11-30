@@ -1125,30 +1125,32 @@ shot I-2-woke
 [ "$(pixels_differ I-1-black I-2-woke 0 0 $WIDTH $HEIGHT)" -ge 200000 ] ||
     fail G-GREETER-IDLE-SHIELD "pointer motion did not lift the fade"
 saver_active_is true || fail G-GREETER-IDLE-SHIELD "lifting the fade deactivated the shield"
-# A waking key reaches the focused dialog even under the shield:
-# SetActive(true) fades to black without cancelling ada's prompt ...
+# A waking key reaches the focused dialog even under the shield.
+# SetActive(true) while the shield is already active is a no-op: GNOME's
+# _resetLockScreen resets only a hidden shield (screenShield.js), so the
+# lifted screen stays as it is instead of fading again. Assert exactly
+# that: no new fade, ada's prompt still showing, shield still active.
 m="$(mark)"; g="$(gmark)"
 pick_user 0
 twait "$m" "greeter page prompt user=ada" 10 >/dev/null || fail G-GREETER-IDLE-SHIELD "the prompt did not open for ada while active"
 gdbus call --session --timeout 5 --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver \
     --method org.gnome.ScreenSaver.SetActive true >/dev/null ||
     fail G-GREETER-IDLE-SHIELD "SetActive(true) failed while active"
-for _ in $(seq 1 50); do saver_active_is true && break; sleep 0.2; done
 sleep 1.5
-dump I-3-black
-showing I-3-black "Password" || fail G-GREETER-IDLE-SHIELD "SetActive(true) cancelled ada's prompt"
-shot I-3-black
-[ "$(colour_pixels I-3-black 0 0 0)" -ge 900000 ] ||
-    fail G-GREETER-IDLE-SHIELD "SetActive(true) did not fade the login screen to black"
-# ... and the black screen's Escape still backs out of it, staying active.
+dump I-3-lifted
+showing I-3-lifted "Password" || fail G-GREETER-IDLE-SHIELD "SetActive(true) cancelled ada's prompt"
+[ "$(pixels_differ I-2-woke I-3-lifted 0 0 $WIDTH $HEIGHT)" -lt 200000 ] ||
+    fail G-GREETER-IDLE-SHIELD "SetActive(true) re-faded the lifted login screen"
+saver_active_is true || fail G-GREETER-IDLE-SHIELD "SetActive(true) deactivated the shield"
+# ... and Escape still backs out of the prompt to the list, staying active.
 xdotool key Escape
 sleep 1
 dump I-4-list || fail G-GREETER-IDLE-SHIELD "accessibility dump I-4-list failed"
 showing I-4-list "Ada Lovelace" || fail G-GREETER-IDLE-SHIELD "the waking key did not reach the dialog"
 hidden I-4-list "Password" || fail G-GREETER-IDLE-SHIELD "the dialog did not back out on Escape"
 shot I-4-list
-[ "$(pixels_differ I-3-black I-4-list 0 0 $WIDTH $HEIGHT)" -ge 200000 ] ||
-    fail G-GREETER-IDLE-SHIELD "the waking key did not lift the fade"
+[ "$(pixels_differ I-3-lifted I-4-list 0 0 $WIDTH $HEIGHT)" -ge 200000 ] ||
+    fail G-GREETER-IDLE-SHIELD "backing out of the prompt showed no screen change"
 saver_active_is true || fail G-GREETER-IDLE-SHIELD "the waking key deactivated the shield"
 grep -q WakeUpScreen "$ARTIFACTS/idle-shield-signals.log" &&
     fail G-GREETER-IDLE-SHIELD "input woke the screen while the shield was active"
@@ -1170,7 +1172,7 @@ grep -q "^ActiveChanged (False,)$" "$ARTIFACTS/idle-shield-signals.log" ||
 saver_time_is "uint32 0" || fail G-GREETER-IDLE-SHIELD "GetActiveTime is not 0 after deactivation"
 stop_pid "$MONITOR_PID"
 stop_pid "$FIXTURE_PID"
-pass G-GREETER-IDLE-SHIELD "presence idle cancelled ada's prompt to the list, the long fade went active with GetActiveTime counting (I-1-black.png); motion lifted the fade with the shield staying active; SetActive(true) faded over the prompt and the black screen's Escape backed out of it, still active; SetActive(false) woke the screen and deactivated (WakeUpScreen, ActiveChanged(false), GetActiveTime 0)"
+pass G-GREETER-IDLE-SHIELD "presence idle cancelled ada's prompt to the list, the long fade went active with GetActiveTime counting (I-1-black.png); motion lifted the fade with the shield staying active; SetActive(true) on the lifted shield changed nothing and kept the prompt; Escape backed out to the list, still active; SetActive(false) woke the screen and deactivated (WakeUpScreen, ActiveChanged(false), GetActiveTime 0)"
 
 CURRENT_GATE=G-GREETER-LOGO
 twait 0 "greeter logo path=" 5 >/dev/null || fail G-GREETER-LOGO "the greeter did not read the logo key"
