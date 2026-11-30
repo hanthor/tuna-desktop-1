@@ -12,8 +12,10 @@ accessible; otherwise explicitly recorded TCG (not a hardware-acceleration claim
 Guest-only prerequisites use Canonical's immutable 20261018T000000Z archive
 snapshot, adjacent to the authenticated image release, not live mirror indexes.
 APT still verifies the Ubuntu archive keyring, hashes and validity timestamps.
-There are no acquisition retries or ignored update errors. The retained apt/
-receipt records the original sources/config, effective fixture sources/config,
+`apt-get update` has no acquisition retries and no ignored update errors. The
+install step alone allows bounded fetch retries (Acquire::Retries=3) against
+transient snapshot.ubuntu.com 503s/throttling seen in CI (colour-native runs
+46353596886/46362878272/46384884068); verification is unchanged. The retained
 signed InRelease files and package identities before/after preparation. This is
 an ordinary qualification-fixture delta, not a replacement image/release claim.
 
@@ -301,12 +303,17 @@ def main():
                     'pipewire', 'pipewire-bin', 'wireplumber', 'dbus-user-session', 'python3-gi',
                     'gir1.2-glib-2.0', 'libinput10', 'libxkbcommon0', 'xwayland', 'wayland-utils']
         apt_setup = 'sudo python3 -c ' + shlex.quote(GUEST_APT_SETUP) + ' ' + shlex.quote(APT_BASE)
+        # Named cause: snapshot.ubuntu.com served transient 503s at ~83 kB/s
+        # during the guest install fetch (colour-native runs 46353596886 and
+        # later). Update stays strict under the fixture config (Retries 0);
+        # only this install invocation overrides it with bounded retries.
+        # Hash/keyring/validity verification is unchanged.
         prepare = ('set -eu; ' + apt_setup + '; '
                    'trap ' + shlex.quote('dpkg-query -W > /home/ubuntu/artifacts/guest-packages.tsv') + ' EXIT; '
                    'sudo apt-get -o DPkg::Lock::Timeout=180 update; '
                    'cp /var/lib/apt/lists/*InRelease /home/ubuntu/artifacts/apt/; '
                    'apt-get indextargets > /home/ubuntu/artifacts/apt/index-targets.txt; '
-                   'sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y --no-install-recommends ' +
+                   'sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -o Acquire::Retries=3 install -y --no-install-recommends ' +
                    ' '.join(packages) + '; '
                    'cd /home/ubuntu/payload; ' + args.prepare_command + '; '
                    'python3 /home/ubuntu/hdr-source/scripts/ci-install-hdr-vkms build '
