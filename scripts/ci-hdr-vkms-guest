@@ -117,6 +117,31 @@ def call(args, **kwargs):
     return subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+def ssh_call(ssh, remote_command, *, attempts=6, delay=5, **kwargs):
+    # Named cause (A): the first ssh after `cloud-init status --wait` can
+    # fail with exit 255 while sshd/user-mode NAT settles (run 46437519185
+    # failed ~7s after "status: done", before any apt phase). Only exit 255
+    # (ssh transport error) is retried, bounded; a remote command failure
+    # keeps its own exit code and fails loud. The last stderr is attached
+    # to the raised error instead of being swallowed by the truncated
+    # CalledProcessError repr.
+    kwargs.setdefault('stderr', subprocess.PIPE)
+    failures = 0
+    while True:
+        try:
+            return call([*ssh, remote_command], **kwargs)
+        except subprocess.CalledProcessError as error:
+            detail = ''
+            if isinstance(error.stderr, bytes):
+                detail = error.stderr.decode('utf-8', 'replace')[-2000:].strip()
+            if error.returncode != 255 or failures + 1 >= attempts:
+                raise RuntimeError(
+                    f'ssh {remote_command!r} failed after {failures + 1} attempt(s) '
+                    f'(exit {error.returncode}): {detail}') from error
+            failures += 1
+            time.sleep(delay)
+
+
 def digest(path):
     result = hashlib.sha256()
     with path.open('rb') as source:
@@ -281,8 +306,8 @@ def main():
             time.sleep(2)
         if not ssh_ready:
             raise RuntimeError('owned guest did not reach authenticated SSH before boot timeout')
-        call([*ssh, 'sudo cloud-init status --wait'], timeout=args.boot_timeout)
-        actual_kernel = subprocess.check_output([*ssh, 'uname -r'], text=True).strip()
+        ssh_call(ssh, 'sudo cloud-init status --wait', timeout=args.boot_timeout)
+        actual_kernel = ssh_call(ssh, 'uname -r', text=True, stdout=subprocess.PIPE).stdout.strip()
         identity['actual_kernel'] = actual_kernel
         if actual_kernel != EXPECTED_KERNEL:
             raise RuntimeError(f'fixed cloud image kernel mismatch: {actual_kernel}')
@@ -292,7 +317,7 @@ def main():
         with tarfile.open(source_tar, 'w') as archive:
             archive.add(ROOT / 'scripts/ci-install-hdr-vkms', arcname='scripts/ci-install-hdr-vkms')
             archive.add(ROOT / 'tests/color-hdr-vkms', arcname='tests/color-hdr-vkms')
-        call([*ssh, 'mkdir -p /home/ubuntu/hdr-source /home/ubuntu/payload /home/ubuntu/artifacts'])
+        ssh_call(ssh, 'mkdir -p /home/ubuntu/hdr-source /home/ubuntu/payload /home/ubuntu/artifacts')
         with source_tar.open('rb') as source:
             call([*ssh, 'tar -xf - -C /home/ubuntu/hdr-source'], stdin=source)
         if args.payload_tar:
