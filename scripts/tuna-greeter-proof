@@ -1150,7 +1150,10 @@ dump I-4-list || fail G-GREETER-IDLE-SHIELD "accessibility dump I-4-list failed"
 showing I-4-list "Ada Lovelace" || fail G-GREETER-IDLE-SHIELD "the waking key did not reach the dialog"
 hidden I-4-list "Password" || fail G-GREETER-IDLE-SHIELD "the dialog did not back out on Escape"
 shot I-4-list
-[ "$(pixels_differ I-3-lifted I-4-list 0 0 $WIDTH $HEIGHT)" -ge 200000 ] ||
+# The prompt card and the user list differ only in the centre (35k pixels
+# on this run); the a11y assertions above carry the state change, pixels
+# prove it is visible. (The 200000 fade-lift threshold does not apply.)
+[ "$(pixels_differ I-3-lifted I-4-list 0 0 $WIDTH $HEIGHT)" -ge 20000 ] ||
     fail G-GREETER-IDLE-SHIELD "backing out of the prompt showed no screen change"
 saver_active_is true || fail G-GREETER-IDLE-SHIELD "the waking key deactivated the shield"
 grep -q WakeUpScreen "$ARTIFACTS/idle-shield-signals.log" &&
