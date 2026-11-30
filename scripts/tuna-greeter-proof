@@ -1019,6 +1019,11 @@ saver_active_is true || fail G-GREETER-SERVICES "SetActive(true) never activated
 [ "$(gdbus call --session --timeout 5 --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver \
     --method org.gnome.ScreenSaver.GetActiveTime)" != "(uint32 0,)" ] ||
     fail G-GREETER-SERVICES "GetActiveTime is 0 on the active shield"
+# The pointer may already sit at the target (the NO-SHELL gate left it
+# at the centre): mousemove to the same position emits no motion, so go
+# via the corner first to guarantee an event (run 46418669593).
+xdotool mousemove --window "$WID" 0 0
+sleep 0.5
 xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
 sleep 1
 saver_active_is true || fail G-GREETER-SERVICES "lifting the fade deactivated the shield"
@@ -1110,6 +1115,10 @@ shot I-1-black
     fail G-GREETER-IDLE-SHIELD "the shield did not fade the login screen to black"
 # Pointer motion lifts the fade; the shield stays active: no WakeUpScreen,
 # no ActiveChanged(false).
+# Via the corner first: the pointer already sits at the centre from the
+# SERVICES gate, and a mousemove to its own position emits no motion.
+xdotool mousemove --window "$WID" 0 0
+sleep 0.5
 xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
 sleep 1.5
 shot I-2-woke
