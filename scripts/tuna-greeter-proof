@@ -1139,6 +1139,7 @@ gdbus call --session --timeout 5 --dest org.gnome.ScreenSaver --object-path /org
 sleep 1.5
 dump I-3-lifted
 showing I-3-lifted "Password" || fail G-GREETER-IDLE-SHIELD "SetActive(true) cancelled ada's prompt"
+shot I-3-lifted
 [ "$(pixels_differ I-2-woke I-3-lifted 0 0 $WIDTH $HEIGHT)" -lt 200000 ] ||
     fail G-GREETER-IDLE-SHIELD "SetActive(true) re-faded the lifted login screen"
 saver_active_is true || fail G-GREETER-IDLE-SHIELD "SetActive(true) deactivated the shield"
