@@ -331,13 +331,15 @@ def main():
         apt_setup = 'sudo python3 -c ' + shlex.quote(GUEST_APT_SETUP) + ' ' + shlex.quote(APT_BASE)
         # Named cause: snapshot.ubuntu.com served transient 503s at ~83 kB/s
         # during guest fetch (colour-native runs 46353596886 and later), and
-        # attempt 2 of 46418528388 showed the update phase itself 503ing on
-        # InRelease/c-n-f fetches. Both invocations override the fixture's
-        # Retries 0 with bounded retries; a persistent outage still fails
-        # loud after them. Hash/keyring/validity verification is unchanged.
+        # 46437519185 showed the update phase itself 503ing on single
+        # InRelease/c-n-f files across all in-command retries. Both the
+        # update and the install are therefore retried as whole invocations
+        # (three attempts each); a persistent outage still fails loud.
+        # Hash/keyring/validity verification is unchanged.
+        apt_update = ('sudo apt-get -o DPkg::Lock::Timeout=180 -o Acquire::Retries=3 update')
         prepare = ('set -eu; ' + apt_setup + '; '
                    'trap ' + shlex.quote('dpkg-query -W > /home/ubuntu/artifacts/guest-packages.tsv') + ' EXIT; '
-                   'sudo apt-get -o DPkg::Lock::Timeout=180 -o Acquire::Retries=3 update; '
+                   + apt_update + ' || ' + apt_update + ' || ' + apt_update + '; '
                    'cp /var/lib/apt/lists/*InRelease /home/ubuntu/artifacts/apt/; '
                    'apt-get indextargets > /home/ubuntu/artifacts/apt/index-targets.txt; '
                    'sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 -o Acquire::Retries=3 install -y --no-install-recommends ' +
