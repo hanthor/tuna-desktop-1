@@ -9117,7 +9117,14 @@ impl TriggerState {
         outputs
             .filter(|(rect, _)| rect.size.w > 0 && rect.size.h > 0)
             .any(|(rect, primary)| {
-                primary && self.in_region(pointer, rect, ACTIVITIES_WIDTH_PX, ACTIVITIES_STRIP_PX)
+                // The hot corner sits above the button: a drag in it opens
+                // the overview there and is not a rest on the button, which
+                // would close what the corner just opened.
+                let corner = !self.hot_corner_off
+                    && self.in_region(pointer, rect, HOT_CORNER_PX, HOT_CORNER_PX);
+                primary
+                    && !corner
+                    && self.in_region(pointer, rect, ACTIVITIES_WIDTH_PX, ACTIVITIES_STRIP_PX)
             })
     }
 

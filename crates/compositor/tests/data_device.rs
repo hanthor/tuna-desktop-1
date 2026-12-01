@@ -2418,6 +2418,20 @@ fn a_drag_resting_on_the_activities_button_opens_the_overview() {
 }
 
 #[test]
+fn a_drag_resting_in_the_hot_corner_is_not_a_rest_on_the_button() {
+    let mut rig = DragRig::new(false);
+    rig.start();
+    // The corner sits above the button: it opens the overview, and the
+    // drag staying there must not then close it as a rest on the button.
+    assert_eq!(rig.corner((2.0, 3.0)), TriggerAction::Open);
+    rig.open(true);
+    assert!(rig.drag_to((2.0, 3.0), 0).is_empty());
+    assert_eq!(rig.dnd.deadline(), None);
+    assert!(rig.poll(10_000).is_empty());
+    assert!(rig.overview_open);
+}
+
+#[test]
 fn a_drag_resting_on_a_window_preview_activates_that_window() {
     let mut rig = DragRig::new(false);
     rig.start();
