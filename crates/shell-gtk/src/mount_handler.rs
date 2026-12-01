@@ -266,7 +266,7 @@ pub fn start(app: &gtk::Application) {
                 .method_call(move |_, _, _, _, method, params, invocation| {
                     match method {
                         "AskPassword" => {
-                            if let Ok((id, message, _icon, _user, _domain, flags)) =
+                            if let Some((id, message, _icon, _user, _domain, flags)) =
                                 params.get::<(String, String, String, String, String, u32)>()
                             {
                                 let flags = gio::AskPasswordFlags::from_bits_truncate(flags);
@@ -275,7 +275,7 @@ pub fn start(app: &gtk::Application) {
                             }
                         }
                         "AskQuestion" => {
-                            if let Ok((id, message, _icon, choices)) =
+                            if let Some((id, message, _icon, choices)) =
                                 params.get::<(String, String, String, Vec<String>)>()
                             {
                                 handler.ask_choice(id, &message, &choices, invocation);
@@ -283,7 +283,7 @@ pub fn start(app: &gtk::Application) {
                             }
                         }
                         "ShowProcesses" => {
-                            if let Ok((id, message, _icon, _pids, choices)) =
+                            if let Some((id, message, _icon, _pids, choices)) =
                                 params.get::<(String, String, String, Vec<i32>, Vec<String>)>()
                             {
                                 handler.ask_choice(id, &message, &choices, invocation);
