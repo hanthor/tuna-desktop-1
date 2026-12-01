@@ -262,14 +262,14 @@ impl PointerAids {
         out
     }
 
-    /// When [`poll`](Self::poll) next has a timeout to run, on the clock
-    /// its `now` is read from (#503).
     /// Whether a gesture's direction is being read: the pointer shows
     /// GNOME's crosshair meanwhile.
     pub fn gesture_active(&self) -> bool {
         self.gesture.is_some()
     }
 
+    /// When [`poll`](Self::poll) next has a timeout to run, on the clock
+    /// its `now` is read from (#503).
     pub fn next_deadline(&self) -> Option<u64> {
         let secondary = self
             .secondary
