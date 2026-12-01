@@ -9239,13 +9239,30 @@ impl WindowManager {
         let config = XkbConfig {
             layout: &settings.xkb_layout,
             variant: &settings.xkb_variant,
+            model: &settings.xkb_model,
             options: (!settings.xkb_options.is_empty()).then(|| settings.xkb_options.clone()),
             ..XkbConfig::default()
         };
         // Num Lock, Caps Lock and the active input source survive the new
         // keymap, as mutter keeps them; the shell's input-source manager
         // relies on the layout staying put (#346).
-        if let Err(e) = keyboard.set_xkb_config_keeping_locks(state, config) {
+        // A model the installed rules lack must not cost the user their
+        // layouts: retry with xkbcommon's default model.
+        let mut result = keyboard.set_xkb_config_keeping_locks(state, config.clone());
+        if result.is_err() && !settings.xkb_model.is_empty() {
+            eprintln!(
+                "tuna-compositor: keyboard model {} refused, using the default",
+                settings.xkb_model
+            );
+            result = keyboard.set_xkb_config_keeping_locks(
+                state,
+                XkbConfig {
+                    model: "",
+                    ..config
+                },
+            );
+        }
+        if let Err(e) = result {
             eprintln!(
                 "tuna-compositor: keymap {}({}) refused: {e:?}",
                 settings.xkb_layout, settings.xkb_variant

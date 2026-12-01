@@ -345,6 +345,7 @@ pub(super) fn keymap_changed(
     old.xkb_layout != new.xkb_layout
         || old.xkb_variant != new.xkb_variant
         || old.xkb_options != new.xkb_options
+        || old.xkb_model != new.xkb_model
 }
 
 #[cfg(test)]
@@ -366,6 +367,10 @@ mod keymap_tests {
             },
             InputSettings {
                 xkb_options: "ctrl:swapcaps".into(),
+                ..old.clone()
+            },
+            InputSettings {
+                xkb_model: "pc104".into(),
                 ..old.clone()
             },
         ] {
