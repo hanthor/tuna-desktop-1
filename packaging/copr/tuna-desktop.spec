@@ -13,9 +13,15 @@ Summary:        GNOME-style Wayland desktop session in Rust (v1 beta)
 License:        GPL-3.0-or-later
 URL:            https://github.com/tuna-os/tuna-desktop
 Source0:        %{url}/archive/v%{semver}/tuna-desktop-%{semver}.tar.gz
+# tuna-rename: keep-begin
 Provides:       roost = %{version}-%{release}
+# tuna-rename: keep-end
+# tuna-rename: keep-begin
 Obsoletes:      roost
+# tuna-rename: keep-end
+# tuna-rename: keep-begin
 Conflicts:      roost
+# tuna-rename: keep-end
 
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -80,7 +86,9 @@ for bin in tuna-compositor tuna-session tuna-shell-host tuna-shell-gtk tuna-ibus
     install -Dpm0755 target/release/$bin %{buildroot}%{_bindir}/$bin
 done
 install -Dpm0644 share/wayland-sessions/tuna.desktop %{buildroot}%{_datadir}/wayland-sessions/tuna.desktop
+# tuna-rename: keep-begin
 install -Dpm0644 share/compat/wayland-sessions/roost.desktop %{buildroot}%{_datadir}/wayland-sessions/roost.desktop
+# tuna-rename: keep-end
 install -Dpm0644 share/systemd/user/tuna-session.target %{buildroot}%{_userunitdir}/tuna-session.target
 install -Dpm0644 share/systemd/user/tuna-greeter.service %{buildroot}%{_userunitdir}/tuna-greeter.service
 install -Dpm0644 share/greeter/gnome-login.session.conf %{buildroot}%{_datadir}/tuna-desktop/greeter/gnome-login.session.conf
@@ -92,7 +100,9 @@ install -d %{buildroot}%{_datadir}/tuna-desktop/icons
 cp -a share/tuna-desktop/icons/. %{buildroot}%{_datadir}/tuna-desktop/icons/
 install -Dpm0644 share/pam.d/tuna-lock %{buildroot}%{_sysconfdir}/pam.d/tuna-lock
 install -Dpm0644 share/pam.d/tuna-lock-fingerprint %{buildroot}%{_sysconfdir}/pam.d/tuna-lock-fingerprint
+# tuna-rename: keep-begin
 install -Dpm0644 share/compat/pam.d/roost-lock %{buildroot}%{_sysconfdir}/pam.d/roost-lock
+# tuna-rename: keep-end
 install -Dpm0644 docs/nested-session.md %{buildroot}%{_docdir}/%{name}/nested-session.md
 
 %posttrans
@@ -106,7 +116,9 @@ glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
 %doc %{_docdir}/%{name}/nested-session.md
 %{_bindir}/tuna-*
 %{_datadir}/wayland-sessions/tuna.desktop
+# tuna-rename: keep-begin
 %{_datadir}/wayland-sessions/roost.desktop
+# tuna-rename: keep-end
 %{_userunitdir}/tuna-session.target
 %{_userunitdir}/tuna-greeter.service
 %{_datadir}/tuna-desktop/
@@ -116,7 +128,9 @@ glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
 %{_libexecdir}/tuna-geoclue-agent-policy
 %config(noreplace) %{_sysconfdir}/pam.d/tuna-lock
 %config(noreplace) %{_sysconfdir}/pam.d/tuna-lock-fingerprint
+# tuna-rename: keep-begin
 %config(noreplace) %{_sysconfdir}/pam.d/roost-lock
+# tuna-rename: keep-end
 
 %changelog
 * Tue Dec 01 2026 Tuna Desktop contributors - 1.0.0~beta.3-1
