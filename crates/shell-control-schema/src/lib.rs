@@ -3028,11 +3028,11 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_0_64() {
-        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 64));
-        // A 0.63 shell still negotiates; a newer minor does not.
-        assert!(ProtocolVersion::new(0, 63).is_compatible_with(&CURRENT_VERSION));
-        assert!(!ProtocolVersion::new(0, 65).is_compatible_with(&CURRENT_VERSION));
+    fn current_version_is_0_65() {
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 65));
+        // A 0.64 shell still negotiates; a newer minor does not.
+        assert!(ProtocolVersion::new(0, 64).is_compatible_with(&CURRENT_VERSION));
+        assert!(!ProtocolVersion::new(0, 66).is_compatible_with(&CURRENT_VERSION));
     }
 
     fn remote_access_handle(targets: Vec<RemoteAccessTarget>) -> RemoteAccessHandle {
