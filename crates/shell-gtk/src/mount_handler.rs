@@ -61,7 +61,7 @@ pub fn reply(response: u32, details: &[(&str, glib::Variant)]) -> glib::Variant 
     for (key, value) in details {
         dict.insert_value(key, value);
     }
-    (response, dict.end()).to_variant()
+    glib::Variant::tuple_from_iter([response.to_variant(), dict.end()])
 }
 
 /// `GPasswordSave` as the wire `u`.
