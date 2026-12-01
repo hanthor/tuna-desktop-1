@@ -1020,9 +1020,12 @@ mod tests {
         dict.insert("DP-1".into(), 1i32.to_variant());
         dict.insert("HDMI-1".into(), "2".to_variant());
         dict.insert("bad".into(), 1.5f64.to_variant());
-        let params = glib::Variant::from_iter(dict.iter().map(|(k, v)| {
-            glib::Variant::from_dict_entry(&k.to_variant(), &glib::Variant::from_variant(v))
-        }));
+        let params = glib::Variant::array_from_iter_with_type(
+            glib::VariantTy::new("{sv}").unwrap(),
+            dict.iter().map(|(k, v)| {
+                glib::Variant::from_dict_entry(&k.to_variant(), &glib::Variant::from_variant(v))
+            }),
+        );
         let got = parse_monitor_labels(&params);
         assert_eq!(got.len(), 2);
         assert_eq!(got["DP-1"], "1");
