@@ -4732,7 +4732,8 @@ impl Runtime {
                 self.manager.grab_cursor(),
                 self.state.pointer_focused(),
             )
-            .busy(busy);
+            .busy(busy)
+            .gesture(self.input_aids.pointer.gesture_active());
             (what, self.manager.pointer_pos())
         });
         let (renderer, size, view, output_name) = match &mut self.backend {
@@ -7431,6 +7432,7 @@ impl Runtime {
                 self.state.pointer_focused(),
             )
             .busy(busy)
+            .gesture(self.input_aids.pointer.gesture_active())
         } else {
             crate::cursor::Pointer::Hidden
         };
