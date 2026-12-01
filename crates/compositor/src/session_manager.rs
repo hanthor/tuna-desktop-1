@@ -440,11 +440,12 @@ impl Manager {
             let Some((false, reason)) = answers.get(&client.path) else {
                 continue;
             };
-            let Ok(mut registry) = self.registry.lock() else {
-                continue;
+            let objection = {
+                let Ok(mut registry) = self.registry.lock() else {
+                    continue;
+                };
+                registry.objection(client, reason)
             };
-            let objection = registry.objection(client, reason);
-            drop(registry);
             let _ = conn
                 .object_server()
                 .at(
@@ -1211,7 +1212,6 @@ struct ClientPrivateNode {
 
 // The signals are sent by name, to the registering caller only; the
 // declarations publish them in the introspection data.
-#[allow(dead_code)]
 #[interface(name = "org.gnome.SessionManager.ClientPrivate")]
 impl ClientPrivateNode {
     /// `EndSessionResponse(is_ok, reason)`; only the registering caller
