@@ -99,7 +99,7 @@ async fn follow(tx: mpsc::Sender<(f64, f64)>) -> zbus::Result<()> {
         "org.freedesktop.GeoClue2.Manager",
     )
     .await?;
-    let client_path: zbus::zvariant::OwnedObjectPath = manager.call("GetClient", &()).await?;
+    let client_path: zbus::OwnedObjectPath = manager.call("GetClient", &()).await?;
     let client = zbus::Proxy::new(
         &connection,
         GEOCLUE,
@@ -118,7 +118,7 @@ async fn follow(tx: mpsc::Sender<(f64, f64)>) -> zbus::Result<()> {
     client.call::<_, _, ()>("Start", &()).await?;
     // A fix GeoClue already holds arrives as a property, not a signal.
     if let Ok(path) = client
-        .get_property::<zbus::zvariant::OwnedObjectPath>("Location")
+        .get_property::<zbus::OwnedObjectPath>("Location")
         .await
     {
         if let Some(fix) = read_location(&connection, path).await {
@@ -126,10 +126,10 @@ async fn follow(tx: mpsc::Sender<(f64, f64)>) -> zbus::Result<()> {
         }
     }
     while let Some(signal) = updates.next().await {
-        let Ok((_old, new)) = signal.body().deserialize::<(
-            zbus::zvariant::OwnedObjectPath,
-            zbus::zvariant::OwnedObjectPath,
-        )>() else {
+        let Ok((_old, new)) = signal
+            .body()
+            .deserialize::<(zbus::OwnedObjectPath, zbus::OwnedObjectPath)>()
+        else {
             continue;
         };
         if let Some(fix) = read_location(&connection, new).await {
@@ -143,7 +143,7 @@ async fn follow(tx: mpsc::Sender<(f64, f64)>) -> zbus::Result<()> {
 
 async fn read_location(
     connection: &zbus::Connection,
-    path: zbus::zvariant::OwnedObjectPath,
+    path: zbus::OwnedObjectPath,
 ) -> Option<(f64, f64)> {
     if path.as_str() == "/" {
         return None;
