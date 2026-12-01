@@ -334,6 +334,7 @@ survives it), G-DND-WINDOW-SWITCH (a drag resting on the target window's
 preview activates and raises it no sooner than 750 ms after the last motion,
 and the drop lands in it), G-DND-ACTIVITIES (resting on the Activities button
 opens the overview no sooner than 250 ms after the last motion),
+G-DND-ACTIVITIES-CLOSE (the same rest closes an overview that is showing),
 G-DND-CANCEL-RETURNS and G-DND-DROP-RETURNS (a workspace activated by
 hovering a thumbnail is left for the starting workspace, the overview
 closing, when Escape cancels the drag or the button is released). Elapsed

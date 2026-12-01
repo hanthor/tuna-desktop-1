@@ -2226,7 +2226,7 @@ impl DragRig {
                     self.manager.focus(&mut self.comp.state, Some(id));
                     self.open(false);
                 }
-                DndAction::CloseOverview => self.open(false),
+                DndAction::CloseOverview | DndAction::ToggleClose => self.open(false),
             }
         }
     }
@@ -2402,6 +2402,12 @@ fn a_drag_resting_on_the_activities_button_opens_the_overview() {
     assert!(!rig.overview_open);
     assert_eq!(rig.poll(1_200 + wait), [DndAction::OpenOverview]);
     assert!(rig.overview_open);
+    // Resting on it again with the overview showing closes it (GNOME's
+    // handleDragOver toggles).
+    assert!(rig.drag_to((400.0, 400.0), 2_000).is_empty());
+    assert!(rig.drag_to((40.0, 10.0), 2_100).is_empty());
+    assert_eq!(rig.poll(2_100 + wait), [DndAction::ToggleClose]);
+    assert!(!rig.overview_open);
     // Leaving the button first cancels it.
     let mut rig = DragRig::new(false);
     rig.start();

@@ -513,6 +513,7 @@
 #                  and raises that window, where the drop lands
 #   G-DND-ACTIVITIES the drag resting 250 ms on the Activities button
 #                  opens the overview
+#   G-DND-ACTIVITIES-CLOSE the same rest closes an overview that is showing
 #   G-DND-CANCEL-RETURNS / G-DND-DROP-RETURNS a workspace switched by
 #                  hovering a thumbnail returns to the starting workspace,
 #                  the overview closing, when the drag is cancelled
