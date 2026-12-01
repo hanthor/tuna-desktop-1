@@ -2077,7 +2077,11 @@ mod tests {
         );
 
         // Unregistering stops the questions.
-        zbus::block_on(manager.call::<_, _, ()>("UnregisterClient", &(zbus::ObjectPath::try_from(id.as_str()).unwrap(),))).unwrap();
+        zbus::block_on(manager.call::<_, _, ()>(
+            "UnregisterClient",
+            &(zbus::ObjectPath::try_from(id.as_str()).unwrap(),),
+        ))
+        .unwrap();
         let clients: Vec<zbus::OwnedObjectPath> =
             zbus::block_on(manager.call("GetClients", &())).unwrap();
         assert!(clients.is_empty());
