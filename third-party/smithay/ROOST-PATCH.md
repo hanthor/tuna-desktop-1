@@ -895,3 +895,14 @@ ring. Covered by cargo:x11_edge_constraints_are_gtks_bits_for_each_layout
 and scripts/tuna-gtk-shell-proof's G-SCROLL-X11. The isolated diff is
 retained in X11-EDGE-CONSTRAINTS-API-PATCH.diff; the pinned version stays
 0.7.0.
+
+Issue #1035 additionally changes src/xwayland/xwm/mod.rs and surface.rs so
+X11 windows take part in Mutter's alive checks. `WM_PROTOCOLS` now records
+`_NET_WM_PING`; the additive `X11Surface::supports_ping` and
+`X11Surface::ping(timestamp)` send the EWMH ping (Mutter's
+`meta_window_x11_ping`), and a reply arriving on the root window reaches
+the new `XwmHandler::ping_reply` (default no-op), as
+`meta_display_pong_for_serial`. The additive `X11Surface::kill_client`
+issues `XKillClient` for Force Quit when the client's pid is unknown
+(`meta_window_x11_kill`). Existing APIs are unchanged. The isolated diff is
+retained in X11-PING-API-PATCH.diff; the pinned version stays 0.7.0.
