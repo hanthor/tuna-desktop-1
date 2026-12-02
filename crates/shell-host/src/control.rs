@@ -40,9 +40,9 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use tuna_shell_control::{
-    framing, ActivationToken, CommandKind, CommandStatus, DecodeError, ErrorKind, Message,
-    OutputInfo, PadOsd, PadOsdEvent, PadOsdLabels, PadOsdTarget, SwitcherAction, WindowInfo,
-    WorkspaceInfo, CURRENT_VERSION,
+    framing, ActivationToken, CommandKind, CommandStatus, ErrorKind, Message, OutputInfo, PadOsd,
+    PadOsdEvent, PadOsdLabels, PadOsdTarget, SwitcherAction, WindowInfo, WorkspaceInfo,
+    CURRENT_VERSION,
 };
 
 /// Transport and protocol failures, shared with the compositor endpoint.
@@ -1797,7 +1797,9 @@ fn apply_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tuna_shell_control::{decode_frame, encode_frame, ProtocolVersion, WindowId, WorkspaceId};
+    use tuna_shell_control::{
+        decode_frame, encode_frame, DecodeError, ProtocolVersion, WindowId, WorkspaceId,
+    };
 
     fn pair() -> (ControlClient, UnixStream) {
         let (ours, peer) = UnixStream::pair().expect("socketpair");
