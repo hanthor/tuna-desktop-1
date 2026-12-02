@@ -116,7 +116,14 @@ keyboard enter) is sent enter at once, that instance alone, as
 meta_wayland_text_input_create_new_resource does. Input-method
 deactivation stays gated on an instance, and text-input requests without
 an input method are still discarded by Smithay (Roost tracks them itself
-before Smithay dispatches them). The isolated diff is retained in
+before Smithay dispatches them). Issue #1288 additionally changes
+src/wayland/input_method/mod.rs: upstream replays text-input enter to the
+focused field when an input method binds, because enter was withheld until
+then. With enter now sent on every keyboard enter, that replay was a second
+enter without a leave; it is now a balanced leave and enter, so a field
+whose enable was discarded before the input method existed still enables
+for it (the IBus bridge starting or restarting while a field is focused).
+The isolated diff is retained in
 TEXT-INPUT-FOCUS-API-PATCH.diff; the pinned version stays 0.7.0.
 
 Issue #349's IBus OSK route additionally changes
