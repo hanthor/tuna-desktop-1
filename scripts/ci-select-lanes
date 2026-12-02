@@ -229,6 +229,7 @@ OWNED = [
     # these proofs on its frozen minimize build, against the distilled
     # capture.
     ("scripts/tuna-minimize-ci-proof", ["gtk-shell"]),
+    ("scripts/tuna-initial-setup-proof", ["gtk-shell"]),
     ("scripts/tuna-minimize-proof", ["gtk-shell"]),
     ("scripts/tuna-motion-pairing-proof", ["gtk-shell"]),
     ("scripts/tuna-modal-dim-proof", ["gtk-shell"]),
