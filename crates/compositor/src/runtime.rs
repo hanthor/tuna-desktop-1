@@ -978,6 +978,12 @@ pub struct Runtime {
     /// source in `launch`).
     #[cfg(feature = "drm")]
     strip_release_held: Option<ManagerInput>,
+    /// The lid state the display configuration was last chosen for.
+    #[cfg(feature = "drm")]
+    lid_applied: bool,
+    /// A lid check is queued for the end of the input dispatch.
+    #[cfg(feature = "drm")]
+    lid_check_queued: bool,
     /// Explicit-sync acquire points holding commits (#364).
     #[cfg(feature = "drm")]
     acquire_waits: crate::explicit_sync::AcquireWaits,
@@ -1428,6 +1434,17 @@ impl Runtime {
                             rt.on_tablet_input(event);
                         }
                         rt.pad_osd_tick();
+                        // The lid's display configuration, once the
+                        // dispatch's switch events have all arrived.
+                        if !rt.lid_check_queued
+                            && matches!(&rt.backend, Backend::Drm(drm) if drm.lid_closed() != rt.lid_applied)
+                        {
+                            rt.lid_check_queued = true;
+                            rt.loop_handle.insert_idle(|rt| {
+                                rt.lid_check_queued = false;
+                                rt.on_lid_maybe_changed();
+                            });
+                        }
                         // Touch mode follows hotplug and the tablet-mode
                         // switch; Mutter's managed panel follows it.
                         rt.sync_orientation_seat();
@@ -1865,6 +1882,10 @@ impl Runtime {
             frame_owed: false,
             #[cfg(feature = "drm")]
             strip_release_held: None,
+            #[cfg(feature = "drm")]
+            lid_applied: false,
+            #[cfg(feature = "drm")]
+            lid_check_queued: false,
             #[cfg(feature = "drm")]
             acquire_waits: Default::default(),
             #[cfg(feature = "xwayland")]
