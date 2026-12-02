@@ -939,7 +939,8 @@ pub fn hotplug_layouts(
 }
 
 /// Mutter's lid policy: while the lid is closed a built-in panel (eDP,
-/// LVDS, DSI; `meta_monitor_is_laptop_panel`) is left out of the monitor
+/// LVDS, DSI; `meta_monitor_is_laptop_panel`, and the proof-only
+/// `TUNA_PROOF_BUILTIN_CONNECTOR` as everywhere else) is left out of the monitor
 /// set a configuration is chosen for
 /// (`meta_create_monitors_config_key_for_current_state`) and switched
 /// off, unless no other monitor is connected, in which case the panel
@@ -949,7 +950,7 @@ pub fn lid_split(
     connectors: &[StartupConnector],
     lid_closed: bool,
 ) -> (Vec<StartupConnector>, Vec<String>) {
-    let builtin = |c: &StartupConnector| crate::edid::is_builtin_connector(&c.name);
+    let builtin = |c: &StartupConnector| crate::orientation::is_builtin_panel(&c.name);
     if !lid_closed || connectors.iter().all(builtin) {
         return (connectors.to_vec(), Vec::new());
     }
