@@ -1025,8 +1025,11 @@ jobs:
     # 55 min under load on 2026-11-19, so the job deadline cancelled the
     # bounded (10 min) gtk-shell-binaries upload after every proof had
     # passed (jobs 135256429116, 135256345607, 135256405746, 135256365256).
-    # Leave room for both uploads' own step timeouts.
-    timeout-minutes: 80
+    # Leave room for both uploads' own step timeouts. By 2026-12-02 green
+    # main runs took 77 min (run 46802984341), and the Initial Setup proof
+    # (#1431) pushed main past 80 min in the overview journey step (run
+    # 46903265797). Merge-group runs skip this lane, so the queue missed it.
+    timeout-minutes: 100
     env:
       TUNA_CI_CHECKED_SHA: ${{ needs.check.outputs.tested_sha }}
       TUNA_CI_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
