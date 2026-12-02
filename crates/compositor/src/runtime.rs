@@ -357,6 +357,12 @@ pub struct NestedSession {
     /// GNOME Shell's `gdm` session mode has none. Outputs, input and
     /// accessibility are the same as in a user session.
     pub greeter: bool,
+    /// GNOME Initial Setup's session (#1430): the login screen's
+    /// restrictions (set with `greeter`) and no supervised client at all.
+    /// gnome-session starts gnome-initial-setup itself, as GNOME Shell's
+    /// `initial-setup` mode hosts it; the account-creating
+    /// `gnome-initial-setup` user gets no shell, launcher or overview.
+    pub initial_setup: bool,
 }
 
 /// Which display backend a session runs on.
@@ -421,6 +427,7 @@ impl NestedSession {
             startup_overview: false,
             screen_reader: false,
             greeter: false,
+            initial_setup: false,
         }
     }
 
@@ -1507,16 +1514,20 @@ impl Runtime {
             )
             .map_err(|e| RuntimeError::Loop(e.to_string()))?;
         let shell_policy = RestartPolicy::default();
-        let mut shell = ShellDriver::new(
-            shell_policy,
-            if session.greeter {
-                resolve_greeter_bin(session.shell_bin.as_deref())
-            } else {
-                resolve_shell_bin(session.shell_bin.as_deref())
-            },
-            session.socket_name.clone(),
-            control_path,
-        );
+        let mut shell = if session.initial_setup {
+            ShellDriver::without_client(shell_policy)
+        } else {
+            ShellDriver::new(
+                shell_policy,
+                if session.greeter {
+                    resolve_greeter_bin(session.shell_bin.as_deref())
+                } else {
+                    resolve_shell_bin(session.shell_bin.as_deref())
+                },
+                session.socket_name.clone(),
+                control_path,
+            )
+        };
         let overlay = Overlay::new(shell_policy.max_attempts);
 
         let backend = match backend {

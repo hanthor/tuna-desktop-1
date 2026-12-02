@@ -1357,6 +1357,11 @@ jobs:
           TUNA_REQUIRE_IBUS: "1"
           TUNA_REQUIRE_WAYLAND_INFO: "1"
           TUNA_REQUIRE_GSD_MEDIA_KEYS: "1"
+      # G-INITIAL-SETUP (#1430): tuna-compositor --initial-setup hosts GNOME
+      # Initial Setup's session with no supervised client; the line joins
+      # the gtk-shell assertions the parity ledger reads.
+      - name: Prove GNOME Initial Setup's restricted session
+        run: /usr/bin/python3 scripts/tuna-initial-setup-proof --artifacts "$RUNNER_TEMP/initial-setup" --assertions gtk-shell-artifacts/assertions.txt
       - name: Prove real colour screenshot and PipeWire consumers
         if: ${{ !cancelled() }}
         run: |
