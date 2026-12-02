@@ -3029,6 +3029,11 @@ impl WindowManager {
                         self.minimize(state, model);
                     }
                 }
+                X11ManagerEvent::Pong(id) => {
+                    if let Some(model) = self.x11_index.get(&id).copied() {
+                        self.x11_pong(model);
+                    }
+                }
                 X11ManagerEvent::Close(id) => {
                     if let Some(model) = self.x11_index.get(&id).copied() {
                         self.close_window(model);
