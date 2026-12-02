@@ -32,14 +32,14 @@ use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ZwpTextInputV3},
 };
-use wayland_protocols_misc::zwp_input_method_v2::client::{
-    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
-    zwp_input_method_v2::{self, ZwpInputMethodV2},
-};
 use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::XdgToplevel,
     xdg_wm_base::{self, XdgWmBase},
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+    zwp_input_method_v2::{self, ZwpInputMethodV2},
 };
 
 const ROUNDS: usize = 20;
@@ -308,12 +308,12 @@ fn shown_window(
     let stride = w * 4;
     let file = tempfile::tempfile().unwrap();
     file.set_len((stride * h) as u64).unwrap();
-    let pool = peer.client.shm.as_ref().unwrap().create_pool(
-        file.as_fd(),
-        stride * h,
-        &qh,
-        (),
-    );
+    let pool = peer
+        .client
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), stride * h, &qh, ());
     let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &qh, ());
     surface.attach(Some(&buffer), 0, 0);
     surface.damage_buffer(0, 0, w, h);
@@ -350,7 +350,11 @@ fn clipboard_round_trip(
         Some(id_of(manager, "wl-clipboard")),
         "the clipboard toplevel takes focus"
     );
-    assert_eq!(editor.client.text_leaves, leaves + 1, "the editor's text input was left");
+    assert_eq!(
+        editor.client.text_leaves,
+        leaves + 1,
+        "the editor's text input was left"
+    );
     toplevel.destroy();
     xdg.destroy();
     surface.destroy();
@@ -385,8 +389,15 @@ fn a_click_on_the_focused_field_after_a_clipboard_round_trip_keeps_text_input_fo
         shown_window(&mut comp, &mut manager, &mut editor, "editor", (400, 300));
     pump(&mut comp, &mut manager, &mut [&mut editor, &mut ime]);
     let id = id_of(&manager, "editor");
-    assert_eq!(manager.model().focused(), Some(id), "the editor is focused on map");
-    assert!(editor.client.text_enters >= 1, "text input entered the editor");
+    assert_eq!(
+        manager.model().focused(),
+        Some(id),
+        "the editor is focused on map"
+    );
+    assert!(
+        editor.client.text_enters >= 1,
+        "text input entered the editor"
+    );
     assert!(ime.client.ime_active, "the bridge's input method is active");
 
     // `wl-paste --list-types` then `wl-paste`, twice each as in #1288.
