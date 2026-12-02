@@ -3957,7 +3957,9 @@ impl Runtime {
                     }
                     self.control.set_overview(false);
                 }
-                DndAction::CloseOverview => self.control.set_overview(false),
+                DndAction::CloseOverview | DndAction::ToggleClose => {
+                    self.control.set_overview(false)
+                }
             }
         }
     }
