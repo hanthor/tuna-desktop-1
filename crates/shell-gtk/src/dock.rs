@@ -257,10 +257,15 @@ impl Prefs {
     }
 }
 
-/// Whether GNOME Shell's extension list enables Dash to Dock: its UUID in
-/// `enabled-extensions`, not in `disabled-extensions`, with user
-/// extensions allowed.
+/// Whether GNOME Shell's extension list enables Dash to Dock.
 fn extension_enabled(shell: Option<&gio::Settings>) -> bool {
+    shell_extension_enabled(shell, &EXTENSION_UUIDS)
+}
+
+/// Whether GNOME Shell's extension list (`org.gnome.shell`) enables one
+/// of `uuids`: in `enabled-extensions`, not in `disabled-extensions`, with
+/// user extensions allowed.
+pub fn shell_extension_enabled(shell: Option<&gio::Settings>, uuids: &[&str]) -> bool {
     let Some(shell) = shell else {
         return false;
     };
@@ -278,7 +283,7 @@ fn extension_enabled(shell: Option<&gio::Settings>) -> bool {
         return false;
     }
     let (enabled, disabled) = (list("enabled-extensions"), list("disabled-extensions"));
-    EXTENSION_UUIDS
+    uuids
         .iter()
         .any(|uuid| enabled.iter().any(|e| e == uuid) && !disabled.iter().any(|d| d == uuid))
 }

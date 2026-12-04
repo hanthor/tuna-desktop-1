@@ -30,6 +30,11 @@ use std::rc::{Rc, Weak};
 
 /// Tuna's shell blur settings.
 pub const SCHEMA: &str = "org.tuna.shell.blur";
+/// Blur my Shell's UUID: enabled in GNOME Shell's extension list (as the
+/// Extensions app leaves it), it turns the blur on like `enabled`.
+pub const EXTENSION_UUID: &str = "blur-my-shell@aunetx";
+/// GNOME Shell's extension list.
+const SHELL_SCHEMA: &str = "org.gnome.shell";
 /// GNOME's high contrast key lives here.
 const A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.interface";
 /// The class a blurred part carries.
@@ -282,6 +287,7 @@ pub struct ShellBlur {
     quick_settings: gtk::Widget,
     settings: Option<gio::Settings>,
     a11y: Option<gio::Settings>,
+    shell: Option<gio::Settings>,
     now: Cell<Conditions>,
     shown: Cell<Blurred>,
     /// Asked the first time blur is enabled, then kept.
@@ -305,6 +311,7 @@ impl ShellBlur {
             quick_settings: quick_settings.clone().upcast(),
             settings: crate::settings(SCHEMA),
             a11y: crate::settings(A11Y_SCHEMA),
+            shell: crate::settings(SHELL_SCHEMA),
             now: Cell::default(),
             shown: Cell::default(),
             supported: OnceCell::new(),
@@ -318,6 +325,20 @@ impl ShellBlur {
                     blur.apply();
                 }
             });
+        }
+        if let Some(shell) = &blur.shell {
+            for key in [
+                "enabled-extensions",
+                "disabled-extensions",
+                "disable-user-extensions",
+            ] {
+                let weak = weak.clone();
+                shell.connect_changed(Some(key), move |_, _| {
+                    if let Some(blur) = weak.upgrade() {
+                        blur.apply();
+                    }
+                });
+            }
         }
         if let Some(a11y) = &blur.a11y {
             a11y.connect_changed(Some("high-contrast"), move |_, _| {
@@ -350,7 +371,9 @@ impl ShellBlur {
     }
 
     fn apply(&self) {
-        let prefs = Prefs::read(self.settings.as_ref());
+        let mut prefs = Prefs::read(self.settings.as_ref());
+        prefs.enabled |=
+            crate::dock::shell_extension_enabled(self.shell.as_ref(), &[EXTENSION_UUID]);
         let mut now = self.now.get();
         now.high_contrast = self.a11y.as_ref().is_some_and(|a11y| {
             a11y.settings_schema()
@@ -494,6 +517,30 @@ mod tests {
                 ..ALL
             }
         );
+    }
+
+    #[test]
+    fn enabling_blur_my_shell_in_gnome_shell_counts() {
+        let fixture = SettingsFixture::new(
+            r#"<schemalist>
+  <schema id="org.gnome.shell" path="/org/gnome/shell/">
+    <key name="enabled-extensions" type="as"><default>[]</default></key>
+    <key name="disabled-extensions" type="as"><default>[]</default></key>
+    <key name="disable-user-extensions" type="b"><default>false</default></key>
+  </schema>
+</schemalist>"#,
+        );
+        let shell = fixture.settings("org.gnome.shell");
+        let on = |shell: &gio::Settings| {
+            crate::dock::shell_extension_enabled(Some(shell), &[EXTENSION_UUID])
+        };
+        assert!(!on(&shell));
+        shell
+            .set_strv("enabled-extensions", [EXTENSION_UUID])
+            .unwrap();
+        assert!(on(&shell));
+        shell.set_boolean("disable-user-extensions", true).unwrap();
+        assert!(!on(&shell));
     }
 
     #[test]
