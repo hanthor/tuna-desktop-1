@@ -179,7 +179,7 @@ jobs:
             /scripts/ci-install-gtk4-layer-shell
             /scripts/ci-install-gtk4-atspi-root
             /scripts/gtk-atspi-root-proof
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
@@ -375,7 +375,7 @@ jobs:
           fi
       # A standalone CLI needs no Checks API write access, including on forks.
       - name: Install pinned cargo-audit
-        uses: $/.github/actions/ci-tool
+        uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: cargo-audit
           version: 0.22.2
@@ -653,7 +653,7 @@ jobs:
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
@@ -856,7 +856,7 @@ jobs:
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
@@ -936,13 +936,13 @@ jobs:
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
       - name: Install controlled GTK build and private proof dependencies
         run: sudo apt-get install -y --no-install-recommends quilt gettext sassc libvulkan-dev glslc libtiff-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-gi gir1.2-gtk-4.0 dbus-x11 xauth
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-atspi-root
           version: 4.14.5+ds-0ubuntu0.10+21d3eb76
@@ -1067,7 +1067,7 @@ jobs:
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
@@ -1654,7 +1654,7 @@ jobs:
       - name: Check out workflow-owned CI tooling
         uses: actions/checkout@v7.0.1
         with: *ci-tool-checkout
-      - uses: $/.github/actions/ci-tool
+      - uses: ./.ci-workflow-tools/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
