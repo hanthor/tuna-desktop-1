@@ -8,8 +8,10 @@
 //!   timeouts and a response size cap.
 //! - [`command`]: run a program with a timeout and a bounded output.
 
+pub mod budslink;
 pub mod command;
 pub mod http;
+pub mod syncthing;
 
 use std::path::PathBuf;
 
