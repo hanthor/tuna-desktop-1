@@ -311,8 +311,9 @@ set -- $(widget_xy a); AX=$1 AY=$2
 set -- $(widget_xy b); BX=$1 BY=$2
 # shellcheck disable=SC2046
 set -- $(widget_xy "done"); DX=$1 DY=$2
-# shellcheck disable=SC2046
-set -- $(widget_xy c); CX=$1 CY=$2
+read -r CX CY <<EOF
+$(widget_xy c)
+EOF
 [ "$DY" -lt $((HEIGHT * 2 / 3)) ] ||
     fail G-OSK-SHOW "probe widgets reach y $DY, under where the keyboard opens"
 
@@ -466,9 +467,10 @@ pass G-OSK-SLIDE "covered entry b slid the probe up ${SKH} px (y $low -> $up, en
 
 # osk_shows NAME GATE: the session keyboard shows the key NAME (its level).
 osk_shows() {
-    # shellcheck disable=SC2046
-    set -- "$1" "$2" $(osk_rect)
-    key_xy "On-Screen Keyboard" "$3" "$4" "$1" "$2" >/dev/null
+    read -r kx ky _ _ <<EOF
+$(osk_rect)
+EOF
+    key_xy "On-Screen Keyboard" "$kx" "$ky" "$1" "$2" >/dev/null
 }
 
 # ---- G-OSK-AUTOCAP (#1201): entry c asks for sentence capitals.
@@ -514,12 +516,14 @@ expect_text c "$LONG" G-OSK-WORD-DELETE
 osk_settled G-OSK-WORD-DELETE
 # Hold first, then tap: GTK starts no long press on a button pressed
 # again soon after a click on it.
-# shellcheck disable=SC2046
-set -- $(osk_rect)
-# shellcheck disable=SC2046
-set -- $(key_xy "On-Screen Keyboard" "$1" "$2" Backspace G-OSK-WORD-DELETE)
+read -r kx ky _ _ <<EOF
+$(osk_rect)
+EOF
+read -r bx by <<EOF
+$(key_xy "On-Screen Keyboard" "$kx" "$ky" Backspace G-OSK-WORD-DELETE)
+EOF
 delete_start="$(now)"
-xdotool mousemove --window "$WID" "$1" "$2" mousedown 1
+xdotool mousemove --window "$WID" "$bx" "$by" mousedown 1
 # Hold until 50 single characters and four words have gone (or 15 s).
 for _ in $(seq 1 150); do
     deleted="$(jq -s --argjson t "$delete_start" '[.[] | select(.t >= $t and .text)] | length' "$PROBE_LOG")"
