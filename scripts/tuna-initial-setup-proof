@@ -406,13 +406,20 @@ while True:
             s = spoken_mark()
             keys("super+alt+s")
             second = wait_for("Super+Alt+S to start Orca again", reader_active, 90)
-            said(s, r"^Screen reader on\.$")
+            # A restarted Orca does not always repeat its startup message
+            # (the first start says it; the run that failed here spoke only
+            # the focus after the second), so its speech is proved by
+            # reading the panel's menu, as tuna-greeter-proof does.
+            dump("orca-4", "--press", "Accessibility")
+            said(s, r"Accessibility|expanded|High Contrast|Initial Setup Panel")
+            dump("orca-5", "--press", "Accessibility")
             keys("super+alt+s")
             wait_for("Super+Alt+S to stop Orca again", lambda: reader_state() == "disabled", 30)
             version = (out / "orca-version.txt").read_text().strip().splitlines()[:1]
             record(gate, True, f"Screen Reader in the initial-setup panel started the compositor's Orca "
                                f"(pid {first}, {version[0] if version else 'orca'}): 'Screen reader on.'; "
-                               f"Super+Alt+S stopped it, started it again (pid {second}) and stopped it")
+                               f"Super+Alt+S stopped it, started it again (pid {second}), which read the "
+                               "panel's menu, and stopped it")
             return 0
 
         # --- G-INITIAL-SETUP-PANEL: GNOME's initial-setup panel ------------
