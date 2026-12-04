@@ -16,6 +16,14 @@ and the receipt helpers all come from that checkout. The workflow file
 itself comes from the branch that runs it. If the tag does not exist, the
 resolve step fails.
 
+Some release tags cannot qualify the published image, because a fix to the
+published fixture merged after the tag. For such a package,
+`packaging/marlin/vm-lane/published-harness` names a commit on `main` to use
+instead of the tag. The `v1.0.0-beta.3` fixture does not install the
+lifecycle helpers that #1092 added, so `brightness-contract` fails (run
+47248781502). That package uses 458287cd, the last commit before #1170,
+whose harness passed on it in run 43843399982.
+
 The harness on `main` asserts features that are merged after the last
 release. An image that ships the last release cannot pass those assertions
 until the next release is packaged. From 2026-11-17 to 2026-12-03 the

@@ -65,7 +65,9 @@ jobs:
           test "$(sudo podman image inspect "ghcr.io/tuna-os/marlin@$digest" --format '{{.Digest}}')" = "$digest"
           echo "$digest" | tee /mnt/vm/published-digest
           # The image is qualified with the harness (fixture, lane and soak
-          # scripts) of the release tag it ships, not with main's. Main's
+          # scripts) of the release tag it ships, or the commit
+          # packaging/marlin/vm-lane/published-harness names for it, not with
+          # main's. Main's
           # lane asserts features merged after that release, so it fails
           # every published image until the next release is packaged: #1170
           # (2026-11-16) and #915 (2026-11-28) turned the nightly red on
@@ -80,7 +82,17 @@ jobs:
           tag="v${BASH_REMATCH[1]}${BASH_REMATCH[2]:+-${BASH_REMATCH[2]}}"
           git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag" \
             || { echo "no release tag $tag for $package" >&2; exit 1; }
-          git worktree add --detach release-harness "refs/tags/$tag^{commit}"
+          harness_ref="refs/tags/$tag^{commit}"
+          # packaging/marlin/vm-lane/published-harness names a later main
+          # commit for a release whose tag cannot qualify the published image.
+          pin=$(awk -v v="${package#tuna-desktop }" '$1 == v { print $2 }' packaging/marlin/vm-lane/published-harness)
+          if [ -n "$pin" ]; then
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || { echo "bad harness pin: $pin" >&2; exit 1; }
+            git fetch --no-tags --depth=1 origin "$pin"
+            harness_ref=$pin
+            echo "harness pinned to $pin for $package"
+          fi
+          git worktree add --detach release-harness "$harness_ref"
           echo "$tag" | tee /mnt/vm/harness-tag
           git -C release-harness rev-parse HEAD | tee /mnt/vm/harness-commit
           sudo podman build -f release-harness/packaging/marlin/vm-lane/Containerfile.published \
