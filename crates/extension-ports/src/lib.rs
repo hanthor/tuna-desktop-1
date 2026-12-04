@@ -9,7 +9,9 @@
 //! - [`command`]: run a program with a timeout and a bounded output.
 
 pub mod command;
+pub mod command_menu;
 pub mod http;
+pub mod power_status;
 
 use std::path::PathBuf;
 
