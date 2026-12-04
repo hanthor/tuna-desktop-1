@@ -5,8 +5,9 @@ A fullscreen window logging what a real toolkit receives from the
 compositor while a touchpad is used: one JSON object per line on stdout
 for each scroll (GtkEventControllerScroll: deltas, unit, source), each
 touchpad gesture event that reaches the client through pointer-gestures
-(GDK's TOUCHPAD_SWIPE/PINCH/HOLD with phase and finger count), and each
-pointer motion the same event controller sees (its liveness).
+(GDK's TOUCHPAD_SWIPE/PINCH/HOLD with phase and finger count, and a
+pinch's scale), and each pointer motion the same event controller sees
+(its liveness).
 """
 
 import json
@@ -51,13 +52,14 @@ def on_event(controller, _event):
         return False
     kind = event.get_event_type()
     if kind in GESTURES:
-        emit(
-            {
-                "event": GESTURES[kind],
-                "phase": event.get_touchpad_gesture_phase().value_nick,
-                "fingers": event.get_touchpad_n_fingers(),
-            }
-        )
+        record = {
+            "event": GESTURES[kind],
+            "phase": event.get_touchpad_gesture_phase().value_nick,
+            "fingers": event.get_touchpad_n_fingers(),
+        }
+        if kind == Gdk.EventType.TOUCHPAD_PINCH:
+            record["scale"] = round(event.get_touchpad_scale(), 3)
+        emit(record)
     elif kind == Gdk.EventType.MOTION_NOTIFY:
         found, x, y = event.get_position()
         emit({"event": "motion", "x": round(x, 1), "y": round(y, 1)} if found else {"event": "motion"})
