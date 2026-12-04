@@ -117,8 +117,11 @@ so drift on the host lands on every variant alike.
 | Input | none from QEMU; only the workload's uinput keyboard and mouse |
 
 CI: [`bench-vs-gnome.yml`](../.github/workflows/bench-vs-gnome.yml) runs on
-GitHub-hosted `ubuntu-24.04` (4 vCPUs, 16 GiB; the privileged `bootc install`
-cannot run on the self-hosted runners, see [ci-runners.md](ci-runners.md)).
+GitHub-hosted `ubuntu-26.04` (4 vCPUs, 16 GiB). The privileged `bootc
+install` cannot run on the self-hosted runners (see
+[ci-runners.md](ci-runners.md)), and its composefs step mounts an EROFS image
+that needs a newer kernel than 24.04's 6.8; locally, run it on a host with
+KVM and a kernel newer than 6.8 (the 26.04 runners have 7.0).
 Every published release and every dispatch runs the full benchmark (about
 four hours); a pull request labelled `bench-full` does too. Other pull
 requests touching the benchmark run one short pass of each variant to show

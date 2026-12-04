@@ -51,8 +51,10 @@ concurrency:
 jobs:
   bench:
     # GitHub-hosted on purpose: `bootc install to-disk --via-loopback` needs a
-    # privileged container with the host's /dev (docs/ci-runners.md).
-    runs-on: ubuntu-24.04
+    # privileged container with the host's /dev (docs/ci-runners.md), and
+    # 26.04 for its kernel: the composefs install mounts an EROFS image,
+    # which 24.04's 6.8 kernel refuses ("Block device required").
+    runs-on: ubuntu-26.04
     if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'bench-full'
     timeout-minutes: 345
     permissions:
@@ -74,7 +76,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf socat imagemagick
+          sudo apt-get install -y --no-install-recommends podman qemu-system-x86 qemu-utils ovmf socat imagemagick openssl
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
           sudo mkdir -p /var/tmp/bench-vs-gnome && sudo chown "$(id -u):$(id -g)" /var/tmp/bench-vs-gnome
           test -w /dev/kvm
