@@ -404,8 +404,14 @@ Show Apps to screen readers), G-DOCK-INTELLIHIDE (the focused app's
 maximized window hides it, the bottom edge reveals it, leaving hides it,
 restoring the window shows it), G-DOCK-STRUT (with `dock-fixed` the
 maximized window ends at the dock's top), G-DOCK-POSITION (left, right and
-panel mode) and G-DOCK-ICON-SIZE (32 and 64 px icons differ by 32 px of
-thickness).
+panel mode), G-DOCK-ICON-SIZE (32 and 64 px icons differ by 32 px of
+thickness), G-DOCK-CLICK (with two windows of one app, `cycle-windows`
+moves the focus between them and `minimize` minimizes both, the next click
+raising one), G-DOCK-SCROLL (`switch-workspace` over the dock),
+G-DOCK-INDICATOR (`DOTS` marks two windows) and G-DOCK-PLACES (Trash, and
+Show Apps first) and G-DOCK-ANIMATION (with animations on, a dodging
+window fades the dock out over `animation-time` 0.4 s with intermediate
+frames and back in; off, it hides at once).
 
 `scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts DIR` runs
 GNOME 51's top bar and dash checks (`scripts/lib/tuna-panel-dash-proof.sh`,

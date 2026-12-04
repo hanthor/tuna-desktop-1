@@ -60,7 +60,7 @@ Every key applies live.
 | `autohide` | A hidden dock shows when the pointer rests on its screen edge for `show-delay`, and hides `hide-delay` after the pointer leaves it. With intellihide off, the dock is hidden whenever it is not revealed |
 | `autohide-in-fullscreen` | Off (default): no dock over a fullscreen window. On: the edge reveals it there |
 | `show-delay`, `hide-delay` | Honoured, in seconds |
-| `animation-time` | Not read yet: the dock shows and hides at once, without Dash to Dock's slide |
+| `animation-time` | The dock fades in and out over it, ease-out-quad (Dash to Dock slides as it fades; Tuna fades only). Animations off make it instant; reduced motion keeps the fade; the slow-down factor stretches it |
 | `require-pressure-to-show`, `pressure-threshold` | Not read yet: the edge reveals the dock after `show-delay` without pointer-barrier pressure |
 | `extend-height` | Panel mode: the dock spans its whole edge (below the top bar on a side), square, icons from the start |
 | `height-fraction` | The longest a dock that is not extended may be, as a fraction of its edge |
@@ -68,6 +68,13 @@ Every key applies live.
 | `icon-size-fixed` | Off (default): icons shrink to Dash to Dock's sizes (16, 22, 24, 32, 48, 64, 96, 128) until the dock fits `height-fraction`; on: the dock scrolls |
 | `show-favorites`, `show-running` | Honoured |
 | `show-show-apps-button` | Honoured. Outside the overview, Show Apps opens the overview on the app grid |
+| `show-apps-at-top` | Honoured: Show Apps leads the dock |
+| `click-action`, `shift-click-action`, `middle-click-action`, `shift-middle-click-action` | Dash to Dock's actions on a running app (defaults `cycle-windows`, `minimize`, `launch`, `launch`): `skip` (GNOME's raise), `minimize`, `launch` (a new instance), `cycle-windows` (in creation order, wrapping), `minimize-or-overview`, `focus-or-appspread`, `focus-minimize-or-appspread` and `quit`. Tuna has no window-preview menu: `previews`, `minimize-or-previews`, `focus-or-previews` and `focus-minimize-or-previews` cycle where Dash to Dock would show previews, and the app spread is the overview. A stopped app always launches. Right click keeps GNOME's app menu |
+| `scroll-action` | `do-nothing` (default), `cycle-windows` (the app under the pointer), `switch-workspace` (anywhere on the dock) |
+| `running-indicator-style` | `DEFAULT` and `DOT`: GNOME's one dot; `DOTS`, `SQUARES`, `DASHES`: one mark per window up to four; `SEGMENTED`: a bar split per window; `SOLID`: one bar. `CILIORA`, `METRO` and `BINARY` draw as `DOTS`. Marks sit on the dock's screen-edge side |
+| `show-trash` | Trash after the apps (full or empty icon, live); it opens `trash:///` in the file manager |
+| `show-mounts`, `show-mounts-network` | Mounted volumes the user can unmount or eject, live; network ones only with `show-mounts-network`. They open in the file manager |
+| `show-mounts-only-mounted` | Read; volumes that are not mounted are never shown yet |
 
 Keys not listed are not read yet; the follow-up work is tracked in
 [parity-ledger.md](parity-ledger.md) row P-EX-01.
@@ -92,12 +99,21 @@ dock is on, as Dash to Dock's does.
   (`work_area_within`) subtracts every layer surface's zone on the primary
   output, and maximized and tiled windows refit when it changes.
 
+Super+1 to Super+9 stay GNOME's `switch-to-application-N` (the
+favourites in order), which Dash to Dock's `hot-keys` mirror. Every dock
+item is a button named after its app (or Trash, or the volume), so Orca
+reads it; the minimized state of windows a dock action minimized is
+tracked by the dock, since the shell's window model keeps the last
+focused window marked active until another takes the focus.
+
 ### Proof
 
 `scripts/tuna-gtk-shell-proof --dock-only` (CI: the gtk-shell lane, step
 "Dash to Dock dock"; frames in `gtk-shell-artifacts/dock/dock-*.png`):
 G-DOCK-OFF, G-DOCK-VISIBLE, G-DOCK-INTELLIHIDE, G-DOCK-STRUT,
-G-DOCK-POSITION, G-DOCK-ICON-SIZE (`scripts/lib/tuna-dock-proof.sh`).
+G-DOCK-POSITION, G-DOCK-ICON-SIZE, G-DOCK-CLICK, G-DOCK-SCROLL,
+G-DOCK-INDICATOR, G-DOCK-PLACES, G-DOCK-ANIMATION
+(`scripts/lib/tuna-dock-proof.sh`).
 
 ## Blur
 
