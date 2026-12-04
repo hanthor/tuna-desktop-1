@@ -340,6 +340,7 @@ kr_cat_picker_focus() {
 # Other gates' windows may share the picker, so the focused preview is
 # matched to `.previews[0]` by its centre relative to the probe's: the
 # chrome surface is offset from the output by its allocation's origin.
+# AT-SPI names a GtkButton "push button" or, on newer stacks, "button".
 kr_cat_first_preview_focused() {
     kr_end=$(($(date +%s) + 10))
     while :; do
@@ -350,7 +351,7 @@ kr_cat_first_preview_focused() {
             $s[0].previews as $p
             | ($p | map(select(.app_id == "tuna-cat-probe")) | first) as $probe
             | [foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])]
-            | map(select(.[0] == "Window Previews") | .[1] | select(.role == "push button" and .showing)) as $b
+            | map(select(.[0] == "Window Previews") | .[1] | select((.role == "push button" or .role == "button") and .showing)) as $b
             | ($b | map(select(.name == "Ctrl Alt Tab Probe")) | first) as $q
             | ($b | map(select(.focused)) | first) as $f
             | ($p | length) > 0 and $probe != null and $q != null and $f != null
