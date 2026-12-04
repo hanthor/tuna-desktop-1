@@ -695,9 +695,12 @@ mod tests {
         style.set_int("sigma", 30).unwrap();
         style.set_double("brightness", 0.6).unwrap();
         assert_eq!(blur_style(Some(&style)), (30, 600));
-        style.set_int("sigma", 500).unwrap();
-        style.set_double("brightness", 9.0).unwrap();
-        assert_eq!(blur_style(Some(&style)), (100, 2000));
+        // The schema allows sigma up to 200; the radius stops at 200.
+        style.set_int("sigma", 150).unwrap();
+        style.set_double("brightness", 1.0).unwrap();
+        assert_eq!(blur_style(Some(&style)), (100, 1000));
+        // Out of the schema's range is refused, as Blur my Shell's are.
+        assert!(style.set_double("brightness", 9.0).is_err());
         let schema = style.settings_schema().unwrap();
         assert_eq!(schema.key("sigma").value_type().as_str(), "i");
         assert_eq!(schema.key("brightness").value_type().as_str(), "d");
