@@ -217,7 +217,7 @@ class SnapshotRelay:
     `apt-get install --print-uris` list (checked against its size and hash).
     """
 
-    def __init__(self, cache_dir, attempts=8, socket_timeout=120, workers=8):
+    def __init__(self, cache_dir, attempts=10, socket_timeout=120, workers=6):
         self.files = cache_dir / 'files'
         self.absent = cache_dir / 'absent'
         self.files.mkdir(parents=True, exist_ok=True)
@@ -226,6 +226,7 @@ class SnapshotRelay:
         self.socket_timeout = socket_timeout
         self.records = {}
         self.errors = []
+        self.warm_errors = []
         self.lock = threading.Lock()
         self.path_locks = {}
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
@@ -380,18 +381,23 @@ class SnapshotRelay:
             return relative, record
 
     def warm(self, items):
-        """Fetch (quoted path, expected) items concurrently; raise on failure."""
+        """Fetch (quoted path, expected) items concurrently, best effort.
+
+        The snapshot 503s clusters of requests under load; a file still
+        missing after this pass is requested again by the guest's APT
+        through the relay (fresh retries per APT attempt), and a file that
+        never arrives fails that install loudly. Returns the failure count.
+        """
         futures = [self.pool.submit(self.ensure, quoted, expected) for quoted, expected in items]
         failures = []
         for future in futures:
             try:
                 future.result()
-            except (RuntimeError, ValueError, OSError) as error:
+            except (RuntimeError, OSError) as error:
                 failures.append(str(error))
-        if failures:
-            with self.lock:
-                self.errors.extend(failures)
-            raise RuntimeError(f'{len(failures)} snapshot file(s) unavailable: {failures[0]}')
+        with self.lock:
+            self.warm_errors.extend(failures)
+        return len(failures)
 
     def warm_indexes(self, suite_dir, inrelease):
         # Speculative, background: the amd64 Packages.xz by-hash paths this
@@ -458,13 +464,13 @@ class SnapshotRelay:
             if kind not in algorithms or not value:
                 raise RuntimeError(f'unexpected apt hash field: {fields[3]!r}')
             items.append((uri[len(self.guest_url):], {'size': int(fields[2]), algorithms[kind]: value.lower()}))
-        self.warm(items)
-        return len(items)
+        return {'debs': len(items), 'not_prefetched': self.warm(items)}
 
     def summary(self):
         with self.lock:
             records = dict(sorted(self.records.items()))
             errors = list(self.errors)
+            warm_errors = list(self.warm_errors)
         return {
             'snapshot_url': APT_BASE,
             'guest_url': self.guest_url,
@@ -472,6 +478,7 @@ class SnapshotRelay:
             'served_from_cache': sum(1 for r in records.values() if r['origin'] == 'cache'),
             'fetched_from_snapshot': sum(1 for r in records.values() if r['origin'] == 'snapshot'),
             'errors': errors,
+            'prefetch_errors': warm_errors,
             'paths': records,
         }
 
