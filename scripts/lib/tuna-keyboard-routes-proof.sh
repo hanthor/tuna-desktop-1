@@ -450,7 +450,7 @@ keyboard_ctrl_alt_tab_proof() {
     kr_cat_closed a11y-cat-picker-closed
     cstate '.overview_open and (.overview_app_grid | not)' "window picker" 5 ||
         fail G-CTRL-ALT-TAB "choosing Windows did not leave the app grid for the window picker"
-    kr_until 'any(.[]; .name == "Ctrl Alt Tab Probe" and .focused)' 5 "$ARTIFACTS/a11y-cat-picker.json" ||
+    kr_until 'any(.[]; .name == "Ctrl Alt Tab Probe" and .focused)' 10 "$ARTIFACTS/a11y-cat-picker.json" ||
         fail G-CTRL-ALT-TAB "choosing Windows did not focus the probe's window preview"
 
     # Top Bar from the overview: Left from the Dash.

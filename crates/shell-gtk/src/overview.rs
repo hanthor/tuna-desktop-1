@@ -2379,7 +2379,8 @@ impl OverviewUi {
                 ui.borrow().entry.grab_focus();
                 // Once the grid is rebuilt, or the window picker's
                 // previews are placed again after the grid: try for a
-                // second, the entry keeping the focus meanwhile.
+                // five seconds (a loaded session rebuilds the grid or places
+                // the previews slowly), the entry keeping the focus meanwhile.
                 let weak = Rc::downgrade(ui);
                 let tries = Cell::new(0u32);
                 glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
@@ -2391,7 +2392,7 @@ impl OverviewUi {
                         me.open && me.apps_shown.get() == apps && me.keynav.get() == Keynav::Search
                     };
                     tries.set(tries.get() + 1);
-                    if !still_wanted || Self::enter_keynav(&ui, false) || tries.get() >= 20 {
+                    if !still_wanted || Self::enter_keynav(&ui, false) || tries.get() >= 100 {
                         return glib::ControlFlow::Break;
                     }
                     glib::ControlFlow::Continue
