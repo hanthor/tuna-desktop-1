@@ -512,10 +512,8 @@ expect_text c "" G-OSK-WORD-DELETE
 xdotool type --delay 20 "$LONG"
 expect_text c "$LONG" G-OSK-WORD-DELETE
 osk_settled G-OSK-WORD-DELETE
-session_tap Backspace G-OSK-WORD-DELETE
-expect_text c "${LONG%?}" G-OSK-WORD-DELETE
-sleep 0.5
-[ "$(text_of c)" = "${LONG%?}" ] || fail G-OSK-WORD-DELETE "one tap deleted more than one character: '$(text_of c)'"
+# Hold first, then tap: GTK starts no long press on a button pressed
+# again soon after a click on it.
 # shellcheck disable=SC2046
 set -- $(osk_rect)
 # shellcheck disable=SC2046
@@ -533,13 +531,25 @@ xdotool mouseup 1
 sleep 1.5
 "$PY" "$LIB" word-delete "$PROBE_LOG" c "$delete_start" "$delete_end" >"$ARTIFACTS/word-delete.txt" ||
     fail G-OSK-WORD-DELETE "$(cat "$ARTIFACTS/word-delete.txt")"
+# A tap deletes one character.
+left="$(text_of c)"
+session_tap Backspace G-OSK-WORD-DELETE
+expect_text c "${left%?}" G-OSK-WORD-DELETE
+sleep 0.5
+[ "$(text_of c)" = "${left%?}" ] || fail G-OSK-WORD-DELETE "one tap deleted more than one character: '$(text_of c)'"
 [ "$(text_of a)" = tuna ] || fail G-OSK-WORD-DELETE "entry a changed to '$(text_of a)'"
 [ "$(text_of b)" = TuNAs ] || fail G-OSK-WORD-DELETE "entry b changed to '$(text_of b)'"
 pass G-OSK-WORD-DELETE "a tap deleted one character; held: $(cat "$ARTIFACTS/word-delete.txt"); stopped on release"
-# Back to entry b, with the keyboard up, for the IBus gates.
+# Entry c sits under the keyboard, so its window slid up (G-OSK-SLIDE).
+# The Done button hides the keyboard and brings the window back; entry b
+# then opens it again for the IBus gates, with nothing slid.
+slid_y="$(wrect | cut -d' ' -f2)"
+press "$DX" $((DY - WY + slid_y)) G-OSK-WORD-DELETE
+cstate "$OSK_GONE and .osk_window_slide == null and (.windows | any(.app_id == \"tuna-osk-probe\" and .rect[1] == $WY))" 10 ||
+    fail G-OSK-WORD-DELETE "the probe is at $(wrect), not back at y $WY after the keyboard hid"
 press "$BX" "$BY" G-OSK-WORD-DELETE
-"$PY" "$LIB" steady "$WATCH" "$PRESS_T" "$(now)" >/dev/null ||
-    fail G-OSK-WORD-DELETE "the keyboard hid moving back to entry b"
+cstate "$OSK_MAPPED" 10 || fail G-OSK-WORD-DELETE "a click into entry b never showed the keyboard again"
+osk_settled G-OSK-WORD-DELETE
 [ "$(focus_of)" = b ] || fail G-OSK-WORD-DELETE "the probe's focus is $(focus_of), not entry b"
 
 # ---- G-OSK-IBUS: distro libpinyin, never the fixture engine.
