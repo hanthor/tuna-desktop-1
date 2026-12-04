@@ -686,9 +686,10 @@ x11f_wait_edges() {
 x11f_abs() { if [ "$1" -gt "$2" ]; then echo $(($1 - $2)); else echo $(($2 - $1)); fi; }
 # Summed |RGB| difference of pixel $3,$4 between PNGs $1 and $2.
 x11f_delta() {
-    # shellcheck disable=SC2046
-    set -- $(px "$1" "$3" "$4") $(px "$2" "$3" "$4")
-    echo $(($(x11f_abs "${1:-0}" "${4:-0}") + $(x11f_abs "${2:-0}" "${5:-0}") + $(x11f_abs "${3:-0}" "${6:-0}")))
+    read -r x11f_r1 x11f_g1 x11f_b1 x11f_r2 x11f_g2 x11f_b2 <<PIXELS
+$(px "$1" "$3" "$4") $(px "$2" "$3" "$4")
+PIXELS
+    echo $(($(x11f_abs "${x11f_r1:-0}" "${x11f_r2:-0}") + $(x11f_abs "${x11f_g1:-0}" "${x11f_g2:-0}") + $(x11f_abs "${x11f_b1:-0}" "${x11f_b2:-0}")))
 }
 # Whether PaperWM's selection shows 5 px left of and above the focused
 # column; x11f_ring_px holds the deltas read.

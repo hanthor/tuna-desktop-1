@@ -11311,11 +11311,11 @@ cstate '.focus_indicator == "paperwm"' "paperwm indicator" ||
     fail G-SCROLL-SELECTION "focus-indicator 'paperwm' was not restored"
 # Summed |RGB| difference between pixel $3,$4 of frame $1 and $5,$6 of $2.
 px_delta() {
-    # shellcheck disable=SC2046
-    set -- $(px "$1" "$3" "$4") $(px "$2" "$5" "$6")
-    echo $(( (${1:-0} > ${4:-0} ? ${1:-0} - ${4:-0} : ${4:-0} - ${1:-0}) +
-        (${2:-0} > ${5:-0} ? ${2:-0} - ${5:-0} : ${5:-0} - ${2:-0}) +
-        (${3:-0} > ${6:-0} ? ${3:-0} - ${6:-0} : ${6:-0} - ${3:-0}) ))
+    read -r pd_r1 pd_g1 pd_b1 pd_r2 pd_g2 pd_b2 <<PIXELS
+$(px "$1" "$3" "$4") $(px "$2" "$5" "$6")
+PIXELS
+    pd_abs() { if [ "$1" -gt "$2" ]; then echo $(($1 - $2)); else echo $(($2 - $1)); fi; }
+    echo $(($(pd_abs "${pd_r1:-0}" "${pd_r2:-0}") + $(pd_abs "${pd_g1:-0}" "${pd_g2:-0}") + $(pd_abs "${pd_b1:-0}" "${pd_b2:-0}")))
 }
 strip_png="$ARTIFACTS/24j-scroll-strip.png"
 none_png="$ARTIFACTS/24j-scroll-none.png"
