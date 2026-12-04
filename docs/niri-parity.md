@@ -2,12 +2,21 @@
 
 ## Turning it on
 
-Press **Super+Shift+T**. Every window in the session joins one strip of
-columns; press it again to go back to floating, and each window returns to
-its floating size and position. There is no gsettings key or Settings
-toggle yet, so the mode is not remembered across logins, and it applies to
-the whole session rather than to one workspace
-([#1492](https://github.com/tuna-os/tuna-desktop/issues/1492)).
+Open Quick Settings and turn on **Scrolling**, or press **Super+Shift+T**.
+Every window in the session joins one strip of columns. Do the same again
+to go back to floating, and each window returns to its floating size and
+position. Both write `org.tuna.shell.strip enabled`, so the choice is
+kept across logins; `gsettings set org.tuna.shell.strip enabled true`
+works too. The mode applies to the whole session, not to one workspace.
+
+The focused column is marked as PaperWM marks it: a translucent rounded
+rectangle in the accent colour, 10px outside the window and behind it,
+with a soft edge. It springs to a newly focused column, jumps under
+reduced motion and turns opaque under high contrast. Columns keep
+libadwaita's rounded corners and shadows, as niri's default
+configuration does (no tiled states, unlike `prefer-no-csd`).
+`org.tuna.shell.strip focus-indicator` picks `paperwm` (the default),
+`ring` (niri's 4px #7fc8ff ring) or `none` (#1497).
 
 In the strip:
 
@@ -24,6 +33,11 @@ These were checked live on an Intel Arc laptop (Ohio, 1.0.0-beta.3+main)
 on 2026-12-04. Dialogs currently become columns of their own rather than
 floating over their parent as in niri
 ([#1493](https://github.com/tuna-os/tuna-desktop/issues/1493)).
+
+The measurements below use niri with `prefer-no-csd` and Tuna Desktop's
+earlier ring, before #1497: both then drew square, shadowless columns.
+Their window-content comparisons are unaffected; the gap pixels now also
+hold the client's shadow and the selection.
 
 ## Measurements
 
