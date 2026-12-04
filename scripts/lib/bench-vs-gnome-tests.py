@@ -29,9 +29,9 @@ def proc(pid, name, group, cpu, vol=0, invol=0, start=1):
             "vol": vol, "invol": invol, "start": start, "alive": True, "args": name}
 
 
-def snap(t, procs, smaps=None, wake=None, busy=0, total=0, intr=0, ctxt=0, avail=4 << 20):
+def snap(t, procs, smaps=None, busy=0, total=0, intr=0, ctxt=0, avail=4 << 20):
     return {"t": t, "procs": {(p["pid"], p["start"]): p for p in procs},
-            "smaps": smaps or {}, "wake": wake, "energy": None, "battery_wh": None,
+            "smaps": smaps or {}, "energy": None, "battery_wh": None,
             "cpu": {"busy": busy, "total": total, "intr": intr, "ctxt": ctxt},
             "mem": {"MemTotal": 8 << 20, "MemAvailable": avail}}
 
@@ -58,23 +58,20 @@ class Grouping(unittest.TestCase):
 
 
 class Deltas(unittest.TestCase):
-    def setUp(self):
-        wl.wake = type("W", (), {"tgid": {10: 1, 11: 1, 20: 2, 30: 3}})()
-
     def test_new_and_exited_processes(self):
         hz = wl.HZ
-        a = snap(0, [proc(1, "gnome-shell", "desktop", 100, vol=10), proc(2, "Xwayland", "desktop", 50)],
-                 wake={10: 5, 20: 1})
+        a = snap(0, [proc(1, "gnome-shell", "desktop", 100, vol=10), proc(2, "Xwayland", "desktop", 50, vol=4)])
         # 2 exited after its last sample at 60; 3 started from zero.
         b_procs = [proc(1, "gnome-shell", "desktop", 100 + 2 * hz, vol=40),
-                   proc(2, "Xwayland", "desktop", 50 + hz), proc(3, "Xwayland", "desktop", hz)]
+                   proc(2, "Xwayland", "desktop", 50 + hz, vol=8), proc(3, "Xwayland", "desktop", hz, vol=6),
+                   proc(4, "nautilus", None, 9 * hz, vol=1000)]
         b_procs[1]["alive"] = False
-        b = snap(10_000_000, b_procs, wake={10: 25, 11: 5, 20: 1, 30: 9})
-        d = wl.group_delta(a, b, "desktop", 10.0, a["wake"], b["wake"])
+        b = snap(10_000_000, b_procs)
+        d = wl.group_delta(a, b, "desktop", 10.0)
         self.assertAlmostEqual(d["cpu_s"], 4.0, places=2)
-        self.assertEqual(d["voluntary_ctx"], 30)
-        self.assertEqual(d["wakeups"], 20 + 5 + 0 + 9)
-        self.assertAlmostEqual(d["wakeups_per_s"], 3.4)
+        self.assertEqual(d["voluntary_ctx"], 30 + 4 + 6)
+        self.assertEqual(d["wakeups"], 40)
+        self.assertAlmostEqual(d["wakeups_per_s"], 4.0)
 
     def test_summary_memory_and_system(self):
         a = snap(0, [proc(1, "tuna-compositor", "desktop", 0)], busy=0, total=0, intr=0, ctxt=0)
@@ -123,6 +120,8 @@ class LiveProc(unittest.TestCase):
         self.assertGreaterEqual(m["rss"], m["uss"])
         self.assertIn("busy", wl.cpu_totals())
         self.assertIn("MemAvailable", wl.meminfo())
+        vol, invol = wl.thread_switches(os.getpid())
+        self.assertGreater(vol + invol, 0)
 
 
 class Report(unittest.TestCase):
@@ -132,8 +131,9 @@ class Report(unittest.TestCase):
                        "desktop": {"pss_mib": pss, "rss_mib": pss * 2, "uss_mib": pss / 2, "pss_mib_max": pss + 1,
                                    "cpu_s": cpu, "wakeups_per_s": 5.0, "ctx_per_s": 9.0},
                        "session": {"pss_mib": 900}, "system": {"cpu_busy_s": 3.0, "mem_used_mib": 1500,
-                                                               "wakeups_per_s": 400.0},
-                       "workload": {"mapped": 10, "windows": 10}} for p in wl.PHASES]
+                                                               "interrupts_per_s": 400.0},
+                       "workload": {"mapped": 10, "windows": 10,
+                                    "powertop": {"system_wakeups_per_s": 812.0, "desktop_wakeups_per_s": 12.5}}} for p in wl.PHASES]
             return {"label": label, "complete": complete, "startup": {"startup_s": 4.2}, "phases": phases,
                     "settle": {"seconds": 130}, "meta": {"kernel": "6.18"}}
         with tempfile.TemporaryDirectory() as d:

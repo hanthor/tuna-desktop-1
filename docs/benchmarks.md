@@ -61,7 +61,8 @@ Per phase, in `summary.json`:
 | Desktop CPU-seconds (utime + stime) and context switches | `/proc/PID/stat` and `status`, every second; a process that exits counts up to its last sample |
 | Session memory: PSS of every process of the user | `smaps_rollup` |
 | System: MemAvailable, used memory (MemTotal − MemAvailable), busy CPU-seconds and utilisation, interrupts and context switches per second | `/proc/meminfo`, `/proc/stat` |
-| Wakeups per second, of the desktop's threads and of the whole system | a `sched:sched_wakeup` hist trigger in tracefs, keyed by woken thread; also a `powertop --csv` of each idle phase where powertop exists (GNOME OS has it), saved as `powertop-idle*.csv` |
+| Desktop wakeups per second | voluntary context switches summed over every thread (`/proc/PID/task/*/status`): each voluntary sleep ends in one wakeup. Works on any kernel; GNOME OS has no tracefs hist triggers and no `perf` |
+| powertop wakeups per second, desktop and whole system | `powertop --csv` over the middle of each idle phase where powertop is installed (GNOME OS has it), saved as `powertop-idle*.csv` |
 | Start-up | from the logind session's creation (GDM login) to `graphical-session.target` active in the user's manager; also each desktop unit's own time |
 | Power (`--power`, hardware only) | `/sys/class/powercap/intel-rapl:*/energy_uj` (package, core, uncore, psys) and the battery's `power_now` (or `current_now × voltage_now`) and `energy_now`, every second |
 

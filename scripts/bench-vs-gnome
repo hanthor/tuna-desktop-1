@@ -354,5 +354,5 @@ prepare) shift; cmd_prepare "$@" ;;
 run) shift; cmd_run "$@" ;;
 all) shift; cmd_all "$@" ;;
 report) shift; cmd_report "$@" ;;
-*) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -12,9 +12,12 @@ the same way on GNOME Shell and on Tuna, and records per phase:
   * the same for ibus and for every process of the user (the whole session);
   * the system: MemAvailable, used memory, CPU busy time (/proc/stat),
     interrupts and context switches per second;
-  * wakeups per second, counted by a sched:sched_wakeup histogram trigger
-    in tracefs (what powertop counts as a process wakeup), if the kernel has
-    hist triggers;
+  * wakeups per second of those processes: voluntary context switches
+    summed over all their threads (a thread that sleeps voluntarily is
+    woken again once), which needs nothing from the kernel beyond /proc, so
+    it works on GNOME OS (no hist triggers) and Fedora alike; and, in the
+    idle phases, powertop's system and per-process wakeups where powertop
+    is installed;
   * with --power: RAPL energy per domain and battery power, once a second.
 
 Only the standard library is used, so the one file can be copied anywhere.
@@ -203,6 +206,23 @@ def proc_stat(pid):
     return {"utime": int(rest[11]), "stime": int(rest[12]), "start": int(rest[19])}
 
 
+def thread_switches(pid):
+    """Voluntary and involuntary context switches summed over every live
+    thread of PID (/proc/PID/status alone counts only the main thread)."""
+    vol = invol = 0
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return None
+    for tid in tids:
+        for line in read(f"/proc/{pid}/task/{tid}/status").splitlines():
+            if line.startswith("voluntary_ctxt_switches:"):
+                vol += int(line.split()[1])
+            elif line.startswith("nonvoluntary_ctxt_switches:"):
+                invol += int(line.split()[1])
+    return vol, invol
+
+
 def proc_status(pid):
     out = {}
     for line in read(f"/proc/{pid}/status").splitlines():
@@ -315,57 +335,6 @@ def meminfo():
     return out
 
 
-# --------------------------------------------------------------- wakeups ---
-
-class Wakeups:
-    """sched:sched_wakeup counted per woken thread by a hist trigger."""
-    SPEC = "hist:keys=pid:vals=hitcount:size=16384"
-
-    def __init__(self):
-        self.root = None
-        for root in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing"):
-            if not os.path.isdir(root + "/events"):
-                try:
-                    subprocess.run(["mount", "-t", "tracefs", "nodev", root], check=False,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except OSError:
-                    pass
-            trig = f"{root}/events/sched/sched_wakeup/trigger"
-            if os.path.exists(trig):
-                try:
-                    with open(trig, "a") as f:
-                        f.write(self.SPEC + "\n")
-                    self.root = root
-                except OSError as e:
-                    self.error = f"{trig}: {e}"
-                break
-        self.tgid = {}
-
-    @property
-    def available(self):
-        return self.root is not None
-
-    def read(self):
-        """{tid: count} since the trigger was added."""
-        counts = {}
-        text = read(f"{self.root}/events/sched/sched_wakeup/hist")
-        for m in re.finditer(r"\{\s*pid:\s*(\d+)\s*\}\s*hitcount:\s*(\d+)", text):
-            counts[int(m.group(1))] = int(m.group(2))
-        for tid in counts:
-            if tid not in self.tgid:
-                self.tgid[tid] = proc_status(tid).get("Tgid")
-        return counts
-
-    def close(self):
-        if self.root:
-            try:
-                with open(f"{self.root}/events/sched/sched_wakeup/trigger", "a") as f:
-                    f.write("!" + self.SPEC + "\n")
-            except OSError:
-                pass
-            self.root = None
-
-
 # ----------------------------------------------------------------- power ---
 
 class Power:
@@ -438,9 +407,9 @@ class Sampler(threading.Thread):
     """One row a second: system counters, the desktop's CPU and context
     switches, and (every --mem-every seconds) memory."""
 
-    def __init__(self, uid, desktop, wake, power, mem_every, csv_path):
+    def __init__(self, uid, desktop, power, mem_every, csv_path):
         super().__init__(daemon=True)
-        self.uid, self.desktop, self.wake, self.power = uid, desktop, wake, power
+        self.uid, self.desktop, self.power = uid, desktop, power
         self.mem_every = mem_every
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -467,11 +436,17 @@ class Sampler(threading.Thread):
                 info = {"pid": pid, "name": name, "args": cmdline(pid)[:200],
                         "group": classify(name, cmdline(pid), self.desktop), "start": st["start"]}
                 self.procs[key] = info
-            status = proc_status(pid)
             info["cpu"] = st["utime"] + st["stime"]
             info["utime"], info["stime"] = st["utime"], st["stime"]
-            info["vol"] = status.get("voluntary_ctxt_switches", 0)
-            info["invol"] = status.get("nonvoluntary_ctxt_switches", 0)
+            if info["group"]:
+                # Threads that exited keep the last value seen; a counter
+                # never goes backwards because one of them is gone.
+                sw = thread_switches(pid)
+                if sw:
+                    info["vol"] = max(info.get("vol", 0), sw[0])
+                    info["invol"] = max(info.get("invol", 0), sw[1])
+            info.setdefault("vol", 0)
+            info.setdefault("invol", 0)
             info["alive"] = True
             seen.add(key)
         for key, info in self.procs.items():
@@ -499,7 +474,6 @@ class Sampler(threading.Thread):
                 "mem": meminfo(),
                 "procs": {k: dict(v) for k, v in self.procs.items()},
                 "smaps": mem,
-                "wake": self.wake.read() if self.wake.available else None,
                 "energy": self.power.poll() if self.power else None,
                 "battery_wh": self.power.battery_energy_wh() if self.power else None,
             }
@@ -889,12 +863,12 @@ def mib(kib):
     return round(kib / 1024, 2)
 
 
-def group_delta(a, b, group, seconds, wake_a, wake_b):
+def group_delta(a, b, group, seconds):
     """CPU, context switches and wakeups of one process group between two
     snapshots. A process that started in between counts from zero; one that
-    exited counts up to its last one-second sample."""
+    exited counts up to its last one-second sample. Wakeups are voluntary
+    switches: each voluntary sleep of a thread ends in one wakeup."""
     cpu = ut = st = vol = invol = 0
-    pids = set()
     for key, info in b["procs"].items():
         if info["group"] != group:
             continue
@@ -904,18 +878,10 @@ def group_delta(a, b, group, seconds, wake_a, wake_b):
         st += info["stime"] - base["stime"]
         vol += info["vol"] - base["vol"]
         invol += info["invol"] - base["invol"]
-        pids.add(info["pid"])
-    out = {"cpu_s": round(cpu / HZ, 3), "utime_s": round(ut / HZ, 3), "stime_s": round(st / HZ, 3),
-           "voluntary_ctx": vol, "involuntary_ctx": invol,
-           "ctx_per_s": round((vol + invol) / seconds, 2)}
-    if wake_a is not None and wake_b is not None:
-        wakes = 0
-        for tid, count in wake_b.items():
-            if wake.tgid.get(tid) in pids:
-                wakes += count - wake_a.get(tid, 0)
-        out["wakeups"] = wakes
-        out["wakeups_per_s"] = round(wakes / seconds, 2)
-    return out
+    return {"cpu_s": round(cpu / HZ, 3), "utime_s": round(ut / HZ, 3), "stime_s": round(st / HZ, 3),
+            "voluntary_ctx": vol, "involuntary_ctx": invol,
+            "ctx_per_s": round((vol + invol) / seconds, 2),
+            "wakeups": vol, "wakeups_per_s": round(vol / seconds, 2)}
 
 
 def group_memory(snap, group):
@@ -940,15 +906,15 @@ def process_table(snap):
 
 def summarise(name, a, b, rows, extra, sampler):
     seconds = (b["t"] - a["t"]) / 1e6
-    desktop = group_delta(a, b, "desktop", seconds, a["wake"], b["wake"])
+    desktop = group_delta(a, b, "desktop", seconds)
     desktop.update(group_memory(b, "desktop"))
     samples = [r for r in rows if r["phase"] == name]
     peaks = [r["desktop_pss_kib"] for r in samples if r.get("desktop_pss_kib") is not None]
     desktop["pss_mib_max"] = mib(max(peaks)) if peaks else desktop["pss_mib"]
     desktop["processes"] = sorted({i["name"] for i in b["procs"].values() if i["group"] == "desktop" and i.get("alive")})
-    ibus = group_delta(a, b, "ibus", seconds, a["wake"], b["wake"])
+    ibus = group_delta(a, b, "ibus", seconds)
     ibus.update(group_memory(b, "ibus"))
-    manager = group_delta(a, b, "session-manager", seconds, a["wake"], b["wake"])
+    manager = group_delta(a, b, "session-manager", seconds)
     manager.update(group_memory(b, "session-manager"))
     session = group_memory(b, None)
     busy = b["cpu"]["busy"] - a["cpu"]["busy"]
@@ -963,8 +929,6 @@ def summarise(name, a, b, rows, extra, sampler):
         "interrupts_per_s": round((b["cpu"]["intr"] - a["cpu"]["intr"]) / seconds, 1),
         "ctxt_per_s": round((b["cpu"]["ctxt"] - a["cpu"]["ctxt"]) / seconds, 1),
     }
-    if a["wake"] is not None:
-        system["wakeups_per_s"] = round((sum(b["wake"].values()) - sum(a["wake"].values())) / seconds, 1)
     out = {"name": name, "seconds": round(seconds, 2), "desktop": desktop, "ibus": ibus, "session_manager": manager,
            "session": session, "system": system, "workload": extra}
     if b["energy"] is not None:
@@ -987,11 +951,7 @@ class Ctx:
     pass
 
 
-wake = None
-
-
 def main():
-    global wake
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--user", required=True)
     p.add_argument("--out", required=True, type=Path)
@@ -1013,7 +973,7 @@ def main():
     args = p.parse_args()
 
     if os.geteuid() != 0:
-        raise SystemExit("run as root (uinput, tracefs and other users' /proc need it)")
+        raise SystemExit("run as root (uinput, powertop and other users' /proc need it)")
     phases = [x for x in args.phases.split(",") if x]
     unknown = set(phases) - set(PHASES)
     if unknown:
@@ -1070,15 +1030,15 @@ def main():
                 summary["meta"]["compositor_maps_llvm"] = "libLLVM" in maps
                 summary["meta"]["compositor_dri"] = sorted(set(re.findall(r"/([\w.-]*(?:dri|gallium)[\w.-]*\.so[\w.]*)", maps)))[:8]
 
-        wake = Wakeups()
-        summary["meta"]["wakeups_source"] = ("tracefs sched:sched_wakeup hist trigger" if wake.available
-                                             else "unavailable: " + getattr(wake, "error", "no hist triggers"))
+        summary["meta"]["wakeups_source"] = ("voluntary context switches summed over threads (/proc/PID/task); "
+                                             "powertop CSV in idle phases" + ("" if shutil.which("powertop")
+                                                                              else " (powertop not installed)"))
         power = Power() if args.power else None
         if power:
             summary["meta"]["rapl_domains"] = list(power.domains)
             summary["meta"]["battery"] = str(power.battery) if power.battery else None
             summary["checks"]["on_ac_at_start"] = power.on_ac()
-        sampler = Sampler(uid, desktop, wake, power, args.mem_every, args.out / "samples.csv")
+        sampler = Sampler(uid, desktop, power, args.mem_every, args.out / "samples.csv")
         sampler.start()
 
         ctx.apps = Apps(args.user, uid)
@@ -1097,7 +1057,7 @@ def main():
             a = sampler.snapshot()
             time.sleep(10)
             b = sampler.snapshot()
-            used = group_delta(a, b, "desktop", 10, None, None)["cpu_s"] / 10
+            used = group_delta(a, b, "desktop", 10)["cpu_s"] / 10
             if used < 0.03:
                 quiet = True
                 break
@@ -1136,8 +1096,6 @@ def main():
         if sampler:
             sampler.stop()
             summary["sampler_errors"] = sampler.errors[:20]
-        if wake:
-            wake.close()
         (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
     return 0 if summary.get("complete") else 130
 

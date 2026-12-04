@@ -19,6 +19,9 @@
 #                      results are labelled *-quick and are not results
 #   --yes              do not wait for Enter before starting
 #   --allow-ac         run on AC power (results are then not power results)
+#   --powertop         also run powertop over the idle phases (off by default:
+#                      powertop may load kernel modules, and Utah may not
+#                      ship it; wakeups are counted from /proc either way)
 #
 # Output: ~USER/bench/<desktop>-<timestamp>/ per run, with summary.json,
 # samples.csv (one row a second: RAPL joules, battery W, CPU, memory),
@@ -38,7 +41,7 @@ REPORT="$HERE/bench_report.py"
 [ -f "$WORKLOAD" ] || WORKLOAD="$HERE/lib/bench_workload.py"
 [ -f "$REPORT" ] || REPORT="$HERE/lib/bench_report.py"
 
-USER_NAME="" RUNS=3 BRIGHTNESS_PCT=40 CHECK=0 QUICK=0 YES=0 ALLOW_AC=0
+USER_NAME="" RUNS=3 BRIGHTNESS_PCT=40 CHECK=0 QUICK=0 YES=0 ALLOW_AC=0 POWERTOP=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--user) USER_NAME=$2; shift 2 ;;
@@ -48,7 +51,8 @@ while [ $# -gt 0 ]; do
 	--quick) QUICK=1; shift ;;
 	--yes) YES=1; shift ;;
 	--allow-ac) ALLOW_AC=1; shift ;;
-	-h | --help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--powertop) POWERTOP=1; shift ;;
+	-h | --help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -86,6 +90,7 @@ else
 	echo "neither gnome-shell nor tuna-compositor runs for $USER_NAME" >&2
 	exit 1
 fi
+# shellcheck source=/dev/null
 . /etc/os-release
 say "desktop: $DESKTOP on ${PRETTY_NAME:-$ID} ($(uname -r)), user $USER_NAME"
 
@@ -181,9 +186,10 @@ echo "$BL_SET" > "$BL/brightness"
 say "backlight fixed at $BL_SET/$BL_MAX (${BRIGHTNESS_PCT}%), was $BL_ORIG"
 
 ARGS=()
+[ "$POWERTOP" = 1 ] || ARGS+=(--no-powertop)
 LABEL=$DESKTOP
 if [ "$QUICK" = 1 ]; then
-	ARGS=(--idle-seconds 20 --overview-cycles 3 --windows 2 --appgrid-cycles 1 --type-seconds 5
+	ARGS+=(--idle-seconds 20 --overview-cycles 3 --windows 2 --appgrid-cycles 1 --type-seconds 5
 		--settle-seconds 5 --settle-quiet-max 0)
 	LABEL="$DESKTOP-quick"
 fi

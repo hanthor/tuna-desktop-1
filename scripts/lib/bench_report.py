@@ -138,15 +138,21 @@ def main():
     out.append(table(["Desktop"] + list(PHASES), rows))
 
     out += ["", "## Wakeups per second", "",
-            "sched_wakeup events of the desktop's threads, and of the whole system.", ""]
+            "Desktop: voluntary context switches of all the desktop's threads (each is one sleep and one wakeup). "
+            "powertop: its own count over the middle of the idle phase, for the desktop processes and the "
+            "whole system.", ""]
     rows = []
     for v in variants:
         rows.append([NAMES.get(v, v)]
                     + [metric(v, ("phase:" + p, "desktop", "wakeups_per_s"), 1) for p in ("idle1", "idle2")]
-                    + [metric(v, ("phase:" + p, "system", "wakeups_per_s"), 0) for p in ("idle1", "idle2")]
-                    + [metric(v, ("phase:" + p, "desktop", "ctx_per_s"), 1) for p in ("idle1",)])
-    out.append(table(["Desktop", "Desktop idle1", "Desktop idle2", "System idle1", "System idle2",
-                      "Desktop ctx switches/s idle1"], rows))
+                    + [metric(v, ("phase:" + p, "workload", "powertop", "desktop_wakeups_per_s"), 1)
+                       for p in ("idle1", "idle2")]
+                    + [metric(v, ("phase:" + p, "workload", "powertop", "system_wakeups_per_s"), 0)
+                       for p in ("idle1", "idle2")]
+                    + [metric(v, ("phase:idle1", "system", "interrupts_per_s"), 0)])
+    out.append(table(["Desktop", "Desktop idle1", "Desktop idle2", "powertop desktop idle1",
+                      "powertop desktop idle2", "powertop system idle1", "powertop system idle2",
+                      "Interrupts/s idle1"], rows))
     rows = []
     for v in variants:
         rows.append([NAMES.get(v, v)] + [metric(v, ("phase:" + p, "desktop", "wakeups_per_s"), 0) for p in PHASES])
