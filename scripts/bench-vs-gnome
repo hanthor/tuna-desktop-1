@@ -84,14 +84,28 @@ cmd_install() {
 	truncate -s 30G "$disk"
 	# The same flags as ohio's `just generate-bootable-image`, plus
 	# --generic-image so the install leaves no firmware entries on this host.
-	$SUDO podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
-		-v /dev:/dev -v /var/lib/containers:/var/lib/containers \
-		-v "$(dirname "$disk"):/output" -v "$WORK/id_ed25519.pub:/bench.pub:ro" \
-		"$image" bootc install to-disk --via-loopback --generic-image --wipe \
-		--composefs-backend --bootloader systemd --filesystem btrfs \
-		--karg systemd.firstboot=no --karg console=tty0 --karg console=ttyS0,115200 \
-		--root-ssh-authorized-keys /bench.pub \
-		"/output/$(basename "$disk")"
+	# /run/udev: bootc checks the type of the partitions it just created with
+	# lsblk, which reads udev's database; without it the check can see
+	# "type <none>" on some hosts. --wipe makes a retry start from scratch.
+	local udev=() attempt
+	[ -d /run/udev ] && udev=(-v /run/udev:/run/udev:ro)
+	for attempt in 1 2 3; do
+		$SUDO udevadm settle 2>/dev/null || true
+		if $SUDO podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+			-v /dev:/dev -v /var/lib/containers:/var/lib/containers "${udev[@]}" \
+			-v "$(dirname "$disk"):/output" -v "$WORK/id_ed25519.pub:/bench.pub:ro" \
+			"$image" bootc install to-disk --via-loopback --generic-image --wipe \
+			--composefs-backend --bootloader systemd --filesystem btrfs \
+			--karg systemd.firstboot=no --karg console=tty0 --karg console=ttyS0,115200 \
+			--root-ssh-authorized-keys /bench.pub \
+			"/output/$(basename "$disk")"; then
+			break
+		fi
+		[ "$attempt" -lt 3 ] || die "bootc install of $image failed 3 times"
+		log "install attempt $attempt failed; retrying"
+		$SUDO losetup -j "$disk" | cut -d: -f1 | xargs -r $SUDO losetup -d 2>/dev/null || true
+		sleep 5
+	done
 	$SUDO chown "$(id -u):$(id -g)" "$disk"
 	cmd_prepare "$disk"
 }
