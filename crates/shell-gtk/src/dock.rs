@@ -614,7 +614,13 @@ impl Dock {
             .and_then(|monitor| monitor.connector());
         connector
             .and_then(|c| overlaps.get(c.as_str()).copied())
-            .or_else(|| (overlaps.len() == 1).then(|| *overlaps.values().next().unwrap()))
+            .or_else(|| {
+                let mut all = overlaps.values();
+                match (all.next(), all.next()) {
+                    (Some(only), None) => Some(*only),
+                    _ => None,
+                }
+            })
             .unwrap_or_default()
     }
 
