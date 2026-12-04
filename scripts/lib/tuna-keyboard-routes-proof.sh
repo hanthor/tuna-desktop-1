@@ -2,7 +2,7 @@
 # Sourced by tuna-gtk-shell-proof, also used by its focused
 # --keyboard-routes-only run (P-A11Y-02, #591). Requires that harness's
 # private bus, GTK shell, AT-SPI and assertion helpers (pass, fail,
-# showing, hidden, focused, cstate, $PY, $ROOT, $ARTIFACTS).
+# showing, hidden, focused, cstate, $PY, $ROOT, $ARTIFACTS, $CSTATE).
 #
 # Every step sends real X11 keys through the nested window and reads the
 # result back from the shell's AT-SPI tree or the notification bus; no
@@ -328,6 +328,40 @@ kr_cat_closed() {
         fail G-CTRL-ALT-TAB "$1: the popup's surface stayed mapped"
 }
 
+# The focused control in the window picker in dump $1.
+kr_cat_picker_focus() {
+    jq -r '[foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])]
+        | map(select(.[0] == "Window Previews") | .[1] | select(.focused)) | first | .name // empty' "$1"
+}
+
+# Wait until the picker's first preview, in the compositor's order (the
+# chrome's `enter_keynav` focuses `focusable().first()`, as GNOME's
+# TAB_FORWARD into the workspace does), holds the focus ($1: dump name).
+# Other gates' windows may share the picker, so the focused preview is
+# matched to `.previews[0]` by its centre relative to the probe's: the
+# chrome surface is offset from the output by its allocation's origin.
+kr_cat_first_preview_focused() {
+    kr_end=$(($(date +%s) + 10))
+    while :; do
+        kr_dump "$ARTIFACTS/$1.json" || return 1
+        jq -e --slurpfile s "$CSTATE" '
+            def c(r): [r[0] + r[2] / 2, r[1] + r[3] / 2];
+            def near(a; b): (a - b) | fabs <= 2;
+            $s[0].previews as $p
+            | ($p | map(select(.app_id == "tuna-cat-probe")) | first) as $probe
+            | [foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])]
+            | map(select(.[0] == "Window Previews") | .[1] | select(.role == "push button" and .showing)) as $b
+            | ($b | map(select(.name == "Ctrl Alt Tab Probe")) | first) as $q
+            | ($b | map(select(.focused)) | first) as $f
+            | ($p | length) > 0 and $probe != null and $q != null and $f != null
+            and near(c($f.bounds)[0] - c($q.bounds)[0]; c($p[0].rect)[0] - c($probe.rect)[0])
+            and near(c($f.bounds)[1] - c($q.bounds)[1]; c($p[0].rect)[1] - c($probe.rect)[1])' \
+            "$ARTIFACTS/$1.json" >/dev/null 2>&1 && return 0
+        [ "$(date +%s)" -lt "$kr_end" ] || return 1
+        sleep 0.4
+    done
+}
+
 # A focused control inside the frame named $2 in dump $1.
 kr_focus_in() {
     jq -r --arg frame "$2" '[foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])]
@@ -440,7 +474,7 @@ keyboard_ctrl_alt_tab_proof() {
         "$ARTIFACTS/a11y-cat-apps.json" ||
         fail G-CTRL-ALT-TAB "choosing Apps did not focus an app grid icon"
 
-    # Windows: the window picker, the probe's preview focused.
+    # Windows: the window picker, its first preview focused.
     kr_cat_hold
     kr_cat_wait "Top Bar,Dash,Apps,Windows,Search" "Dash" a11y-cat-picker-open
     xdotool key Tab
@@ -450,8 +484,8 @@ keyboard_ctrl_alt_tab_proof() {
     kr_cat_closed a11y-cat-picker-closed
     cstate '.overview_open and (.overview_app_grid | not)' "window picker" 5 ||
         fail G-CTRL-ALT-TAB "choosing Windows did not leave the app grid for the window picker"
-    kr_until 'any(.[]; .name == "Ctrl Alt Tab Probe" and .focused)' 10 "$ARTIFACTS/a11y-cat-picker.json" ||
-        fail G-CTRL-ALT-TAB "choosing Windows did not focus the probe's window preview"
+    kr_cat_first_preview_focused a11y-cat-picker ||
+        fail G-CTRL-ALT-TAB "choosing Windows focused '$(kr_cat_picker_focus "$ARTIFACTS/a11y-cat-picker.json")', not the picker's first preview ($(jq -r '.previews[0].app_id // "none"' "$CSTATE"))"
 
     # Top Bar from the overview: Left from the Dash.
     kr_cat_hold
@@ -472,7 +506,7 @@ keyboard_ctrl_alt_tab_proof() {
     wait "$kr_cat_pid" 2>/dev/null || true
     cstate '.windows | any(.app_id == "tuna-cat-probe") | not' "probe closed" 10 ||
         fail G-CTRL-ALT-TAB "the probe window never closed"
-    pass G-CTRL-ALT-TAB "held Ctrl+Alt+Tab lists 'Windows,Top Bar' (overview: 'Top Bar,Dash,Apps,Windows,Search') with the second selected; Tab, Shift+Tab, Left and Right step; releasing Alt focuses the group (Activities, the focused window, a dash item, an app icon, a window preview), a quick backward press the last (Top Bar, Search), and Escape changes nothing"
+    pass G-CTRL-ALT-TAB "held Ctrl+Alt+Tab lists 'Windows,Top Bar' (overview: 'Top Bar,Dash,Apps,Windows,Search') with the second selected; Tab, Shift+Tab, Left and Right step; releasing Alt focuses the group (Activities, the focused window, a dash item, an app icon, the picker's first window preview), a quick backward press the last (Top Bar, Search), and Escape changes nothing"
 }
 
 # G-APP-GRID-HOME-END: GNOME's AppDisplay binds Home and End to its first
