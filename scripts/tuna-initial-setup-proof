@@ -269,6 +269,14 @@ while True:
             (home / ".asoundrc").write_text("pcm.!default { type null }\nctl.!default { type null }\n")
             (out / "orca-version.txt").write_text(subprocess.run(
                 ["orca", "--version"], env=env, capture_output=True, text=True).stdout)
+            # speech-dispatcher runs in its own session, as the systemd
+            # user service does on a real system. Autospawned by Orca, it
+            # and its output modules would be in Orca's process group, which
+            # the compositor kills when it stops Orca (orca.rs `stop`): the
+            # restarted Orca then had no module left to speak through.
+            launch(["speech-dispatcher", "--run-single", "--timeout", "0"], "speechd-server", env)
+            speechd_socket = runtime / "speech-dispatcher/speechd.sock"
+            wait_for("speech-dispatcher's socket", speechd_socket.exists, 20)
 
         socket = "tuna-isp"
         log = nested_log.open("a")
@@ -427,7 +435,7 @@ while True:
             # nothing at all after the second start). A menu change made
             # too early is never heard, so toggle the menu again until
             # Orca speaks. An even number of presses leaves it closed.
-            menu_words = r"Accessibility|expanded|High Contrast|Initial Setup Panel"
+            menu_words = r"Screen reader on|Accessibility|expanded|High Contrast|Initial Setup Panel"
             presses = 0
             heard = None
             for attempt in range(8):
