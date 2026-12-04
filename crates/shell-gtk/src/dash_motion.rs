@@ -881,7 +881,10 @@ mod tests {
         assert!(close(dim.at(ms(125)).0, DRAG_OPACITY));
         assert_eq!(dim.at(ms(125)), (DRAG_OPACITY, true));
         // Ease-out-quad: three quarters of the way at the halfway mark.
-        assert!(close(dim.at(ms(62)).0, 1.0 - (1.0 - DRAG_OPACITY) * 0.75));
+        assert!(close(
+            dim.at(Duration::from_micros(62_500)).0,
+            1.0 - (1.0 - DRAG_OPACITY) * 0.75
+        ));
         // Released half way down, it fades back up from where it stands.
         let up = drag_fade_tween(0.75, false, ms(62), FULL);
         assert_eq!(up.at(ms(62)), (0.75, false));
