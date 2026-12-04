@@ -46,6 +46,16 @@ def on_scroll(controller, dx, dy):
 
 
 def on_event(controller, _event):
+    # An exception in a signal handler only reaches stderr; log it as a
+    # record so an assertion's tail of the log shows it.
+    try:
+        return log_event(controller)
+    except Exception as error:  # noqa: BLE001
+        emit({"event": "error", "error": repr(error)})
+        return False
+
+
+def log_event(controller):
     # PyGObject hands the GdkEvent over as None; the controller has it.
     event = controller.get_current_event()
     if event is None:
@@ -54,11 +64,11 @@ def on_event(controller, _event):
     if kind in GESTURES:
         record = {
             "event": GESTURES[kind],
-            "phase": event.get_touchpad_gesture_phase().value_nick,
-            "fingers": event.get_touchpad_n_fingers(),
+            "phase": event.get_gesture_phase().value_nick,
+            "fingers": event.get_n_fingers(),
         }
         if kind == Gdk.EventType.TOUCHPAD_PINCH:
-            record["scale"] = round(event.get_touchpad_scale(), 3)
+            record["scale"] = round(event.get_pinch_scale(), 3)
         emit(record)
     elif kind == Gdk.EventType.MOTION_NOTIFY:
         found, x, y = event.get_position()
