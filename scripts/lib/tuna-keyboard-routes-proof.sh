@@ -487,8 +487,11 @@ keyboard_grid_home_end_proof() {
             >"$XDG_DATA_HOME/applications/tuna-home-end-$kr_n.desktop"
     done
     sleep 1.5
-    # shellcheck disable=SC2016 # jq's own variables
-    kr_grid_focus='[foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])] | any(.[0] == "App Grid" and .[1].focused and .[1].role != "frame")'
+    kr_grid_focus=$(
+        cat <<'JQ'
+[foreach .[] as $n (null; if $n.role == "frame" then $n.name else . end; [., $n])] | any(.[0] == "App Grid" and .[1].focused and .[1].role != "frame")
+JQ
+    )
     kr_first_page='(any(.[]; .showing and .name == "Previous Page") | not) and any(.[]; .showing and .name == "Next Page")'
     kr_last_page='any(.[]; .showing and .name == "Previous Page") and (any(.[]; .showing and .name == "Next Page") | not)'
     xdotool key super+a
