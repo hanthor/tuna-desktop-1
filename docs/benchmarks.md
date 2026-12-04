@@ -1,0 +1,182 @@
+# Benchmarks: Tuna against GNOME Shell
+
+How much memory, CPU time, wakeups and (on real hardware) power Tuna Desktop
+uses compared with GNOME Shell 51, measured the same way on both. Real-hardware
+runs are tracked in [#1518](https://github.com/tuna-os/tuna-desktop/issues/1518).
+
+Two benchmarks share one workload:
+
+| | VM A/B | Real hardware |
+|---|---|---|
+| Script | [`scripts/bench-vs-gnome`](../scripts/bench-vs-gnome) | [`scripts/himachal-bench.sh`](../scripts/himachal-bench.sh) |
+| GNOME | Dakota (`ghcr.io/projectbluefin/dakota:stable`), with default extensions and with extensions disabled | Utah (GNOME 51 on Fedora) |
+| Tuna | Ohio (`ghcr.io/tuna-os/ohio:stable`) | Ohio |
+| What differs | only the desktop: Ohio is Dakota with GNOME Shell replaced by Tuna | the whole OS (kernel, Mesa, power tooling) |
+| Measures | RAM, CPU, wakeups, start-up | the same, plus RAPL and battery power |
+| Runs | CI ([`bench-vs-gnome.yml`](../.github/workflows/bench-vs-gnome.yml)) on every release, or locally | by hand, on battery |
+
+Both run [`scripts/lib/bench_workload.py`](../scripts/lib/bench_workload.py)
+as root on the measured machine. It is standard-library Python, so one file
+runs on GNOME OS, Fedora and anywhere else.
+
+## Workload
+
+The workload drives the logged-in session through a uinput keyboard and mouse
+(virtual devices, so both compositors receive them through libinput like real
+hardware). It starts its own GTK 4 / libadwaita windows in the session through
+the user's systemd manager, so no flatpak or app version differs between
+desktops. Phases, in order:
+
+| Phase | What happens | Length |
+|---|---|---|
+| settle | wait 120 s after `graphical-session.target`, then until the desktop uses < 3% of a CPU for 10 s (at most 180 s more) | ≈ 2–5 min, not measured |
+| `idle1` | nothing | 300 s |
+| `overview` | 50 × (Super, 1 s, Super, 1 s): overview open and close | ≈ 105 s |
+| `windows` | 10 GTK windows (a header bar and a 60-row list each) opened 1.5 s apart, 5 s shown, closed 1 s apart | ≈ 33 s |
+| `appgrid` | 5 × (Super+A, wheel 4 notches down and up, Page Down ×2, Page Up ×2, Super+A) | ≈ 35 s |
+| `typing` | a maximised GTK text editor; click into it; type a fixed English text at about 12 characters a second | 60 s |
+| `idle2` | nothing | 300 s |
+
+Both desktops use the same keys: Tuna implements GNOME's overlay key and
+`toggle-application-view` from the same gsettings. An idle and suspend
+inhibitor (`org.gnome.SessionManager.Inhibit`, flags 4|8, implemented by
+gnome-session on GNOME and by the compositor on Tuna) is held for the whole run
+so neither desktop blanks, locks or suspends during the five-minute idle
+phases; `org.gnome.ScreenSaver.GetActive` is recorded after each phase to
+check it.
+
+The workload checks itself: the number of windows that mapped and the number
+of characters the editor received (against the number typed) are in
+`summary.json` and in the report's *Workload checks* table. In the VM the host
+also takes a screendump at fixed moments (overview open, app grid open and
+scrolled, windows open, end of typing) into `measured/shots/`.
+
+## Metrics
+
+Per phase, in `summary.json`:
+
+| Metric | Source |
+|---|---|
+| Desktop memory: PSS, RSS, USS (private clean + dirty) at the end of the phase, and peak PSS | `/proc/PID/smaps_rollup`, every 5 s |
+| Desktop CPU-seconds (utime + stime) and context switches | `/proc/PID/stat` and `status`, every second; a process that exits counts up to its last sample |
+| Session memory: PSS of every process of the user | `smaps_rollup` |
+| System: MemAvailable, used memory (MemTotal − MemAvailable), busy CPU-seconds and utilisation, interrupts and context switches per second | `/proc/meminfo`, `/proc/stat` |
+| Wakeups per second, of the desktop's threads and of the whole system | a `sched:sched_wakeup` hist trigger in tracefs, keyed by woken thread; also a `powertop --csv` of each idle phase where powertop exists (GNOME OS has it), saved as `powertop-idle*.csv` |
+| Start-up | from the logind session's creation (GDM login) to `graphical-session.target` active in the user's manager; also each desktop unit's own time |
+| Power (`--power`, hardware only) | `/sys/class/powercap/intel-rapl:*/energy_uj` (package, core, uncore, psys) and the battery's `power_now` (or `current_now × voltage_now`) and `energy_now`, every second |
+
+The **desktop processes** are the ones that make up each desktop, matched by
+executable among the session user's processes:
+
+- **GNOME:** `gnome-shell`, its `Xwayland`, `mutter-x11-frames`,
+  `gnome-shell-calendar-server`, `gnome-shell-portal-helper` and the `gjs`
+  `org.gnome.Shell.*` services (Notifications, ScreenSaver).
+- **Tuna:** every `tuna-*` process (`tuna-compositor`, `tuna-shell-gtk`,
+  `tuna-shell-host`, `tuna-ibus-bridge`, `tuna-x11-frames`,
+  `tuna-wallpaper-svg`) except `tuna-session` and `tuna-greeter`, and its
+  `Xwayland`.
+
+The session managers (`gnome-session*`, `tuna-session`) and ibus are kept in
+groups of their own (`session_manager`, `ibus` in `summary.json`), so the
+desktop groups compare the same roles. `processes.json` lists every process
+of the session at the end of each phase, for audit.
+
+## VM A/B
+
+```sh
+scripts/bench-vs-gnome all /var/tmp/bench-results     # install both, 3 runs each, report
+scripts/bench-vs-gnome report /var/tmp/bench-results  # re-print the tables
+```
+
+`all` installs each published image with its own `bootc install to-disk`
+(composefs, systemd-boot, btrfs: the flags of Ohio's
+`just generate-bootable-image`) and then, offline, adds the `bench` user,
+GDM automatic login for it, sshd and `gnome-initial-setup-done`, after
+[Ohio's desktop-proof preparation](https://github.com/tuna-os/ohio/blob/testing/scripts/desktop-proof-prepare.sh).
+Every run boots a fresh copy-on-write overlay of that disk twice in the same
+QEMU configuration:
+
+1. **Warm-up boot:** first-boot work happens here. Waits for the session,
+   then 120 s. For `dakota-noext` it sets
+   `org.gnome.shell disable-user-extensions true` (and records the extension
+   state of every variant in `warmup/extensions.txt`), then powers off.
+2. **Measured boot:** GDM logs `bench` in; the workload runs; results,
+   journal and screendumps are copied out.
+
+Runs are interleaved (Dakota, Dakota without extensions, Ohio, then again),
+so drift on the host lands on every variant alike.
+
+| QEMU setting | Value |
+|---|---|
+| Machine | `q35`, KVM, `-cpu host` |
+| vCPUs, RAM | 4, 8 GiB (`VM_CPUS`, `VM_MEM`) |
+| GPU | `virtio-vga` at 1920×1080, no virgl (`BENCH_GPU=virgl` uses `virtio-vga-gl` with `egl-headless` where the host has a GPU) |
+| Firmware | OVMF, no Secure Boot |
+| Network | user-mode with `restrict=on`: only the forwarded ssh port; no updates, flatpak installs or NTP during runs |
+| Input | none from QEMU; only the workload's uinput keyboard and mouse |
+
+CI: [`bench-vs-gnome.yml`](../.github/workflows/bench-vs-gnome.yml) runs on
+GitHub-hosted `ubuntu-24.04` (4 vCPUs, 16 GiB; the privileged `bootc install`
+cannot run on the self-hosted runners, see [ci-runners.md](ci-runners.md)).
+Every published release and every dispatch runs the full benchmark (about
+four hours); a pull request labelled `bench-full` does too. Other pull
+requests touching the benchmark run one short pass of each variant to show
+the wiring works. The job summary has the report; the artifact
+`bench-vs-gnome-<run id>` has every `summary.json`, `samples.csv`,
+`processes.json`, journal, serial log and screendump.
+
+## Real hardware (himachal)
+
+[`scripts/himachal-bench.sh`](../scripts/himachal-bench.sh), as root in the
+desktop session to measure (log in fresh first so start-up is meaningful):
+
+```sh
+sudo ./himachal-bench.sh --check   # preflight only, changes nothing
+sudo ./himachal-bench.sh           # 3 runs, about an hour
+```
+
+It stops unless the laptop is on battery with enough charge, RAPL is
+readable and Wi-Fi is on, and warns about open applications or load. It fixes
+the backlight (40% by default) and restores it on exit or Ctrl-C; changes
+nothing else on the system; and never reboots. Results go to
+`~/bench/<desktop>-<timestamp>/` (`summary.json`, `samples.csv` with a row a
+second, `processes.json`, `run.log`), and `~/bench/report.md` aggregates every
+run so far, so running it under Ohio and then under Utah gives the comparison.
+
+## Confounders
+
+Read the numbers with these in mind:
+
+- **VM and software rendering.** CI guests have no GPU: both compositors
+  render with llvmpipe (`compositor_maps_llvm` in `summary.json` confirms it).
+  Rendering cost lands in the compositor's CPU time and is far higher than on
+  a GPU, so the CPU numbers of phases that animate (overview, app grid) mostly
+  measure how much each desktop draws, not how it would cost on hardware.
+  Memory and idle wakeups are less affected.
+- **Shared host.** GitHub-hosted runners are VMs on shared hosts, and the
+  4-vCPU guest runs on a 4-vCPU runner. Interleaving and three runs bound
+  this; the spread is in every cell.
+- **Extensions.** Dakota enables GNOME Shell extensions by default (its
+  extension state per run is in `warmup/extensions.txt` and
+  `measured/extensions.txt`); Ohio ships Tuna's own ports instead. Both GNOME
+  rows are reported.
+- **Initial setup and first boot.** Both images get the same user, the same
+  `gnome-initial-setup-done` and the same warm-up boot; each desktop's own
+  first-login work (for example GNOME's welcome tour or Tuna's) can still
+  differ. The journal of every measured boot is kept.
+- **Image versions.** `:stable` of each image is pulled at run time; the
+  digests are in each run's `image.txt`. The two images are built at
+  different times, so the shared parts can differ slightly.
+- **Start-up time** is from logind session creation to
+  `graphical-session.target`. Each desktop reaches that target at a different
+  point of its own start-up, so the per-unit times are recorded too.
+- **Real hardware: different OS.** Utah is Fedora; Ohio is GNOME OS. Kernel,
+  Mesa, firmware settings and power daemons differ, so the hardware results
+  compare whole systems; the VM A/B isolates the desktop.
+
+## Results
+
+The latest VM results are in the job summary of the most recent
+[bench-vs-gnome run](https://github.com/tuna-os/tuna-desktop/actions/workflows/bench-vs-gnome.yml);
+real-hardware results are posted to
+[#1518](https://github.com/tuna-os/tuna-desktop/issues/1518).
