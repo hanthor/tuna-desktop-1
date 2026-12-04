@@ -182,6 +182,17 @@ def main():
                 raise GateFailure(gate, f"timed out after {timeout}s: {what}")
             time.sleep(0.2)
 
+    def wait_for_quiet(predicate, timeout):
+        """Like wait_for, but a timeout returns None; a dead compositor still fails."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if compositor is not None and compositor.poll() is not None:
+                raise GateFailure(gate, f"the compositor exited with {compositor.returncode}")
+            value = predicate()
+            if value or time.monotonic() > deadline:
+                return value
+            time.sleep(0.2)
+
     def fail(detail):
         raise GateFailure(gate, detail)
 
@@ -410,9 +421,28 @@ while True:
             # (the first start says it; the run that failed here spoke only
             # the focus after the second), so its speech is proved by
             # reading the panel's menu, as tuna-greeter-proof does.
-            dump("orca-4", "--press", "Accessibility")
-            said(s, r"Accessibility|expanded|High Contrast|Initial Setup Panel")
-            dump("orca-5", "--press", "Accessibility")
+            # The compositor reports the new Orca active before Orca has
+            # registered its AT-SPI listeners, and the restart has no
+            # startup message to wait for (the run that failed here spoke
+            # nothing at all after the second start). A menu change made
+            # too early is never heard, so toggle the menu again until
+            # Orca speaks. An even number of presses leaves it closed.
+            menu_words = r"Accessibility|expanded|High Contrast|Initial Setup Panel"
+            presses = 0
+            heard = None
+            for attempt in range(8):
+                dump(f"orca-4-{attempt}", "--press", "Accessibility")
+                presses += 1
+                heard = wait_for_quiet(lambda: next(
+                    (line for line in spoken.read_text(errors="replace").splitlines()[s:]
+                     if re.search(menu_words, line)), None), 8)
+                if heard:
+                    break
+            if not heard:
+                fail(f"the restarted Orca (pid {second}) said nothing matching {menu_words!r} "
+                     f"in {presses} menu toggles")
+            if presses % 2:
+                dump("orca-5", "--press", "Accessibility")
             keys("super+alt+s")
             wait_for("Super+Alt+S to stop Orca again", lambda: reader_state() == "disabled", 30)
             version = (out / "orca-version.txt").read_text().strip().splitlines()[:1]
