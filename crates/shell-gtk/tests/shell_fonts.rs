@@ -11,9 +11,9 @@
 //! a 1.25 text scale, so a size that ignores either key fails.
 //!
 //! Run with a display: `xvfb-run -a env GDK_BACKEND=x11 cargo test -p
-//! tuna-shell-gtk --test shell_fonts -- --include-ignored`.
+//! tuna-shell-gtk --test shell_fonts` (TUNA_REQUIRE_DISPLAY=1 makes a
+//! missing display a failure).
 
-#[allow(dead_code)]
 #[path = "../src/fonts.rs"]
 mod fonts;
 
@@ -139,9 +139,17 @@ fn check(provider: &gtk::CssProvider, font_name: &str, scale: f64) -> Vec<String
 }
 
 #[test]
-#[ignore = "needs a display: run under xvfb-run with GDK_BACKEND=x11"]
 fn shell_text_follows_gnome51_font_name_and_text_scaling() {
-    gtk::init().expect("actual GTK display required");
+    // Needs a display. Without one it skips, unless the CI step that runs
+    // it under Xvfb sets TUNA_REQUIRE_DISPLAY=1, where skipping is a failure.
+    if gtk::init().is_err() {
+        assert!(
+            std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none(),
+            "actual GTK display required"
+        );
+        eprintln!("shell_fonts: no display, skipped (run under xvfb-run with GDK_BACKEND=x11)");
+        return;
+    }
     let provider = gtk::CssProvider::new();
     gtk::style_context_add_provider_for_display(
         &gtk::gdk::Display::default().expect("display"),

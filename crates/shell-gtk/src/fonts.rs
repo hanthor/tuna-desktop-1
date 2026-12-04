@@ -91,7 +91,7 @@ pub fn xft_dpi(text_scaling_factor: f64) -> i32 {
 
 /// One shell label and the size GNOME Shell 51 gives its counterpart.
 // The table is for the proofs (here and tests/shell_fonts.rs), not the shell.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct Surface {
     /// What the label is, for reports.
@@ -108,7 +108,7 @@ pub struct Surface {
 }
 
 /// A GNOME Shell 51 text size.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Size {
     /// `font-size: <n>em`, relative to the interface font.
@@ -117,7 +117,7 @@ pub enum Size {
     Pt(f64),
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl Size {
     /// Pixels at `font_pt` (the interface font's size in points) and a
     /// text scaling factor, as St computes them at scale 1.
@@ -133,7 +133,7 @@ impl Size {
 /// Every shell surface the #1481 audit covers, with GNOME Shell 51.0's
 /// compiled `gnome-shell-dark.css` size for it. Labels GNOME leaves
 /// unsized inherit `stage`'s 1em.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const GNOME51: &[Surface] = &[
     Surface {
         name: "top bar clock",
@@ -483,6 +483,17 @@ mod tests {
         assert!((Size::Em(0.818).px(11.0, 1.0) - 12.0).abs() < 0.01);
         assert!((Size::Em(6.546).px(11.0, 1.0) - 96.0).abs() < 0.05);
         assert!((Size::Pt(34.0).px(13.0, 1.25) - 56.667).abs() < 0.01);
+    }
+
+    /// Every surface cites its gnome-shell selector and a size within
+    /// what St draws text at (8px to 96px at the default font).
+    #[test]
+    fn gnome51_table_cites_selectors_and_sane_sizes() {
+        for surface in GNOME51 {
+            assert!(!surface.gnome.trim().is_empty(), "{}", surface.name);
+            let px = surface.size.px(11.0, 1.0);
+            assert!((8.0..=96.5).contains(&px), "{}: {px}px", surface.name);
+        }
     }
 
     /// Every class a surface path names is one the stylesheet styles or

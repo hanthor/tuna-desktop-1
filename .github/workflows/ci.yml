@@ -1185,7 +1185,7 @@ jobs:
       - name: Prove shell text sizes against GNOME Shell 51
         run: |
           cargo test --locked -p tuna-shell-gtk --test shell_fonts --no-run
-          env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET dbus-run-session -- xvfb-run -a env GDK_BACKEND=x11 cargo test --locked -p tuna-shell-gtk --test shell_fonts -- --include-ignored --test-threads=1 --nocapture
+          env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET dbus-run-session -- xvfb-run -a env GDK_BACKEND=x11 TUNA_REQUIRE_DISPLAY=1 cargo test --locked -p tuna-shell-gtk --test shell_fonts -- --test-threads=1 --nocapture
       - name: Prove live accessibility widgets and focus timers
         run: |
           cargo test -p tuna-shell-gtk --bin tuna-shell-gtk --no-run --message-format=json > "$RUNNER_TEMP/tuna-gtk-a11y-build.json"
