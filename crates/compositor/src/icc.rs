@@ -417,8 +417,10 @@ fn parse_curve(tag: &[u8]) -> Option<Curve> {
                     let end = count.checked_mul(2)?.checked_add(12)?;
                     let table = tag
                         .get(12..end)?
-                        .chunks_exact(2)
-                        .map(|entry| u16::from_be_bytes([entry[0], entry[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|entry| u16::from_be_bytes(*entry))
                         .collect();
                     Some(Curve::Table(table))
                 }
