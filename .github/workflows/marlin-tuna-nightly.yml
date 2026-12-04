@@ -83,6 +83,9 @@ jobs:
           git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag" \
             || { echo "no release tag $tag for $package" >&2; exit 1; }
           harness_ref="refs/tags/$tag^{commit}"
+          # The payload ships the release tag's source; a harness pin changes
+          # only which scripts qualify it, never the payload's revision.
+          git rev-parse "$harness_ref" | tee /mnt/vm/source-commit
           # packaging/marlin/vm-lane/published-harness names a later main
           # commit for a release whose tag cannot qualify the published image.
           pin=$(awk -v v="${package#tuna-desktop }" '$1 == v { print $2 }' packaging/marlin/vm-lane/published-harness)
@@ -141,9 +144,13 @@ jobs:
           SOAK_SECONDS: ${{ github.event_name == 'pull_request' && '900' || '3000' }}
           SOAK_WARMUP: ${{ github.event_name == 'pull_request' && '300' || '600' }}
         run: |
-          # The release harness and its tag commit come from the resolve step.
-          revision=$(cat /mnt/vm/harness-commit)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "no release harness commit" >&2; exit 1; }
+          # The shipped payload's source commit (the release tag's) and the
+          # harness commit come from the resolve step; they differ when a
+          # harness pin is in effect.
+          revision=$(cat /mnt/vm/source-commit)
+          harness_commit=$(cat /mnt/vm/harness-commit)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "no shipped source commit" >&2; exit 1; }
+          [[ "$harness_commit" =~ ^[0-9a-f]{40}$ ]] || { echo "no release harness commit" >&2; exit 1; }
           release-harness/scripts/tuna-vm-lane --disk /mnt/vm/disk.raw --out published-vm-soak --published --require-kvm \
             --soak "$SOAK_SECONDS" --soak-warmup "$SOAK_WARMUP" --soak-revision "$revision" \
             --meta "published_image=ghcr.io/tuna-os/marlin@$(cat /mnt/vm/published-digest)" \
@@ -153,7 +160,8 @@ jobs:
             --meta "run_id=${{ github.run_id }}" \
             --meta "harness_commit=${{ github.sha }}" \
             --meta "release_harness_tag=$(cat /mnt/vm/harness-tag)" \
-            --meta "release_harness_commit=$revision"
+            --meta "release_harness_commit=$harness_commit" \
+            --meta "shipped_source_commit=$revision"
       - name: Publish per-check results for the digest under test
         if: always()
         env:
