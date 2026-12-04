@@ -209,12 +209,17 @@
     <key name="require-pressure-to-show" type="b">
       <default>true</default>
       <summary>Require pressure to show the dock</summary>
-      <description>Not read yet: Tuna reveals the dock on its edge after show-delay.</description>
+      <description>
+        A hidden dock's edge is a pointer barrier: the pointer has to push
+        pressure-threshold pixels past it within a second. Off, resting on
+        the edge for show-delay reveals the dock. Without relative pointer
+        motion (a nested session), reaching the edge is the push.
+      </description>
     </key>
     <key name="pressure-threshold" type="d">
       <default>100</default>
       <summary>Pressure threshold</summary>
-      <description>Not read yet (see require-pressure-to-show).</description>
+      <description>Logical pixels of push past the edge (see require-pressure-to-show).</description>
     </key>
     <key name="show-delay" type="d">
       <default>0.25</default>
@@ -260,6 +265,19 @@
     <key name="show-favorites" type="b">
       <default>true</default>
       <summary>Show favorite apps</summary>
+    </key>
+    <key name="multi-monitor" type="b">
+      <default>false</default>
+      <summary>Show a dock on every monitor</summary>
+    </key>
+    <key name="preferred-monitor-by-connector" type="s">
+      <default>'primary'</default>
+      <summary>The monitor the dock goes on</summary>
+      <description>
+        A connector name (DP-1, HDMI-A-1...) or "primary". A monitor that is
+        not connected falls back to the primary; with multi-monitor every
+        monitor gets one.
+      </description>
     </key>
     <key name="show-apps-at-top" type="b">
       <default>false</default>

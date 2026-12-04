@@ -160,6 +160,10 @@ dock_gates() {
     xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT - 1))
     dock_wait "$dock_mark" "tuna-shell-gtk: dock shown" ||
         fail G-DOCK-INTELLIHIDE "the pointer at the bottom edge did not reveal the dock"
+    # require-pressure-to-show (on by default) runs through the
+    # compositor's barrier; nested, reaching the strip is the push.
+    dock_has "$dock_mark" "tuna-compositor: dock pressure on" ||
+        fail G-DOCK-INTELLIHIDE "the reveal did not come from the compositor's pressure barrier"
     dock_frame revealed
     dock_shown_share="$(dock_drawn revealed)"
     [ "$dock_shown_share" -ge 40 ] ||

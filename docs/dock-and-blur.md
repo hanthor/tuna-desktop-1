@@ -61,7 +61,9 @@ Every key applies live.
 | `autohide-in-fullscreen` | Off (default): no dock over a fullscreen window. On: the edge reveals it there |
 | `show-delay`, `hide-delay` | Honoured, in seconds |
 | `animation-time` | The dock fades in and out over it, ease-out-quad (Dash to Dock slides as it fades; Tuna fades only). Animations off make it instant; reduced motion keeps the fade; the slow-down factor stretches it |
-| `require-pressure-to-show`, `pressure-threshold` | Not read yet: the edge reveals the dock after `show-delay` without pointer-barrier pressure |
+| `require-pressure-to-show`, `pressure-threshold` | Honoured. On (default), a hidden dock's edge strip is a pointer barrier in the compositor (`dock_pressure.rs`, GNOME's `PressureBarrier`): relative pointer motion pushing past it adds up, and `pressure-threshold` logical pixels within a second reveal the dock (`SetDockPressure`/`DockPressure`, control protocol 0.70). A nested session has no relative motion: reaching the strip is the push. Off, resting on the strip for `show-delay` reveals it |
+| `multi-monitor` | Honoured: a dock on every monitor, each dodging its own windows; one appears or goes as a monitor is plugged or unplugged. The docks on other monitors show the same apps, places and Show Apps with the same click and scroll actions, but take no drag-to-pin |
+| `preferred-monitor-by-connector` | Honoured: the dock's monitor by connector (`DP-1`...), `primary` by default; one that is not plugged in falls back to the primary. `preferred-monitor` (an index) is not read |
 | `extend-height` | Panel mode: the dock spans its whole edge (below the top bar on a side), square, icons from the start |
 | `height-fraction` | The longest a dock that is not extended may be, as a fraction of its edge |
 | `dash-max-icon-size` | Icon size, 16 to 128 px (default 48) |
@@ -107,6 +109,15 @@ tracked by the dock, since the shell's window model keeps the last
 focused window marked active until another takes the focus.
 
 ### Proof
+
+Across real outputs, `scripts/tuna-dock-monitors-proof` (CI: the hotplug
+lane on vkms, step "Dash to Dock on several outputs and its pressure
+barrier"): D-DOCK-PRIMARY, D-DOCK-PREFERRED, D-DOCK-MULTI (plugging and
+unplugging), D-DOCK-PRESSURE (a uinput relative mouse pushing at the
+edge). On a laptop with an external monitor,
+`scripts/tuna-dock-hardware-check` runs the same steps on the installed
+session over ssh with portal screenshots, putting every key it changes
+back.
 
 `scripts/tuna-gtk-shell-proof --dock-only` (CI: the gtk-shell lane, step
 "Dash to Dock dock"; frames in `gtk-shell-artifacts/dock/dock-*.png`):
