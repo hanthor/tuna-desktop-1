@@ -129,7 +129,8 @@ fn smartcard_lock_pam_service_ships_in_the_arch_package() {
     assert!(pkgbuild.contains(
         "install -Dm0644 \"$root/share/pam.d/tuna-lock-smartcard\" \"$pkgdir/etc/pam.d/tuna-lock-smartcard\""
     ));
-    let rules: Vec<Vec<&str>> = read_workspace("share/pam.d/tuna-lock-smartcard")
+    let service = read_workspace("share/pam.d/tuna-lock-smartcard");
+    let rules: Vec<Vec<&str>> = service
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
