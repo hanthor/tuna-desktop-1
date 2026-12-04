@@ -21,8 +21,16 @@ fn helper_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
-    let output = exchange(bytes, crate::MAX_DECODED_BYTES + 16)?;
+    let output = exchange(&[], bytes, crate::MAX_DECODED_BYTES + 16)?;
     parse_output(output)
+}
+
+/// One exchange with the helper in another of its modes (`--cursor`):
+/// `bytes` on its stdin, at most `maximum` bytes of its stdout back, under
+/// the same wall-time bound and process-group cleanup as [`decode`].
+/// Blocks; call only from a worker thread.
+pub fn exchange_mode(mode: &str, bytes: &[u8], maximum: usize) -> Option<Vec<u8>> {
+    exchange(&[mode], bytes, maximum)
 }
 
 /// Accept only the exact header plus straight RGBA8 rows of admitted
@@ -52,12 +60,13 @@ fn nonblocking(fd: &impl AsRawFd) -> Option<()> {
     Some(())
 }
 
-fn exchange(bytes: &[u8], maximum: usize) -> Option<Vec<u8>> {
+fn exchange(args: &[&str], bytes: &[u8], maximum: usize) -> Option<Vec<u8>> {
     if bytes.len() > MAX_INPUT {
         return None;
     }
     let mut command = Command::new(helper_path()?);
     command
+        .args(args)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
