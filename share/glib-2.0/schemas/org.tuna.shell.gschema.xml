@@ -45,4 +45,16 @@
       </description>
     </key>
   </schema>
+  <schema id="org.tuna.shell.screenshot" path="/org/tuna/shell/screenshot/">
+    <key name="gradia-integration" type="b">
+      <default>false</default>
+      <summary>Hand screenshots to Gradia</summary>
+      <description>
+        When Gradia is installed, the notification for a saved screenshot
+        offers Open in Gradia and Extract Text, as the Gradia integration
+        extension does. Off by default: GNOME Shell 51's notification has
+        no such actions.
+      </description>
+    </key>
+  </schema>
 </schemalist>

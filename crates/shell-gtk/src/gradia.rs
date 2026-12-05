@@ -60,7 +60,7 @@ fn gradia() -> Option<gio::AppInfo> {
 pub fn post_saved(notify: &Rc<NotifyUi>, summary: &str, body: &str, path: Option<&Path>) {
     const SOURCE: &str = "Screenshot";
     const ICON: &str = "screenshot-recorded-symbolic";
-    let app = path.and_then(|_| gradia());
+    let app = path.filter(|_| enabled()).and_then(|_| gradia());
     let actions = actions(app.is_some(), path.is_some());
     let (Some(app), Some(path), false) = (app, path, actions.is_empty()) else {
         notify.post(SOURCE, ICON, summary, body);
@@ -101,6 +101,17 @@ pub fn post_saved(notify: &Rc<NotifyUi>, summary: &str, body: &str, path: Option
             }
         }),
     );
+}
+
+/// `org.tuna.shell.screenshot gradia-integration`: Gradia's actions on
+/// the screenshot notification (docs/extension-ports.md). Off by default,
+/// so the notification is GNOME 51's; an image such as Ohio turns it on
+/// for its Dakota heritage.
+fn enabled() -> bool {
+    thread_local! {
+        static SETTINGS: Option<gio::Settings> = crate::settings("org.tuna.shell.screenshot");
+    }
+    SETTINGS.with(|s| s.as_ref().is_some_and(|s| s.boolean("gradia-integration")))
 }
 
 #[cfg(test)]
