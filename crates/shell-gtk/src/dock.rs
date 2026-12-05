@@ -282,7 +282,18 @@ pub fn shell_extension_enabled(shell: Option<&gio::Settings>, uuids: &[&str]) ->
     if schema.has_key("disable-user-extensions") && shell.boolean("disable-user-extensions") {
         return false;
     }
-    let (enabled, disabled) = (list("enabled-extensions"), list("disabled-extensions"));
+    // Only a list the user set: an image that enables an extension for its
+    // GNOME session by default (TunaOS Marlin, Ubuntu) leaves Tuna's
+    // session GNOME 51's until the user asks.
+    let enabled: Vec<String> = if schema.has_key("enabled-extensions") {
+        shell
+            .user_value("enabled-extensions")
+            .and_then(|value| value.get::<Vec<String>>())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let disabled = list("disabled-extensions");
     uuids
         .iter()
         .any(|uuid| enabled.iter().any(|e| e == uuid) && !disabled.iter().any(|d| d == uuid))
@@ -1094,6 +1105,13 @@ mod tests {
         let fixture = SettingsFixture::new(SHELL_FIXTURE);
         let shell = fixture.settings(SHELL_SCHEMA);
         assert!(!extension_enabled(Some(&shell)));
+        // An image's default list (Marlin's GNOME session enables Dash to
+        // Dock) is not the user's choice.
+        let image = SettingsFixture::new(&SHELL_FIXTURE.replace(
+            r#"name="enabled-extensions" type="as"><default>[]"#,
+            r#"name="enabled-extensions" type="as"><default>['dash-to-dock@micxgx.gmail.com']"#,
+        ));
+        assert!(!extension_enabled(Some(&image.settings(SHELL_SCHEMA))));
         shell
             .set_strv("enabled-extensions", ["dash-to-dock@micxgx.gmail.com"])
             .unwrap();
