@@ -1238,7 +1238,7 @@ mod tests {
         // (Super) opens the overview in the compositor.
         ("set-spew-mark", "debug only: no reader in GNOME Shell 51"),
         ("panel-main-menu", "deprecated: no reader in GNOME Shell 51"),
-        // Not implemented yet (docs/keybinding-parity.md, #347).
+        // Not implemented yet (docs/keybinding-parity.md, #1536).
         (
             "switch-monitor",
             "not implemented: GNOME's display switcher",

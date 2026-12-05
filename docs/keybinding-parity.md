@@ -194,8 +194,8 @@ runs, without writing GNOME's keys, so it needs no restore.
 | Key | GNOME 51 default | Dakota | Tuna Desktop | Evidence |
 |---|---|---|---|---|
 | `cancel-input-capture` | `<Super><Shift>Escape` |  | Compositor, fixed to the default (rebinding ignored) | docs/input-capture.md |
-| `rotate-monitor` | `XF86RotateWindows` |  | **Gap**: not implemented | #347 |
-| `switch-monitor` | `<Super>p`, `XF86Display` |  | **Gap**: not implemented (GNOME's display switcher popup); Super+P reaches the app | #347 |
+| `rotate-monitor` | `XF86RotateWindows` |  | **Gap**: not implemented | [#1536](https://github.com/tuna-os/tuna-desktop/issues/1536) |
+| `switch-monitor` | `<Super>p`, `XF86Display` |  | **Gap**: not implemented (GNOME's display switcher popup); Super+P reaches the app | [#1536](https://github.com/tuna-os/tuna-desktop/issues/1536) |
 | `toggle-tiled-left` | `<Super>Left` |  | Grabbed, GNOME behaviour | proof:G-EXT-RESTORE |
 | `toggle-tiled-right` | `<Super>Right` |  | Grabbed, GNOME behaviour | cargo:every_gnome_51_keybinding_is_grabbed_with_gnome_51s_defaults |
 
