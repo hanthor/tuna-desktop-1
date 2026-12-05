@@ -6,7 +6,6 @@
 //! [`crate::is_raster`]).
 use std::{
     io::{Read, Write},
-    os::fd::AsRawFd,
     os::unix::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -49,15 +48,9 @@ fn parse_output(mut output: Vec<u8>) -> Option<image::DynamicImage> {
     image::RgbaImage::from_raw(w, h, output).map(image::DynamicImage::ImageRgba8)
 }
 
-fn nonblocking(fd: &impl AsRawFd) -> Option<()> {
-    // SAFETY: live owned pipe descriptor, flags queried before modification.
-    unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return None;
-        }
-    }
-    Some(())
+fn nonblocking(fd: &impl std::os::fd::AsFd) -> Option<()> {
+    let flags = rustix::fs::fcntl_getfl(fd).ok()?;
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).ok()
 }
 
 fn exchange(args: &[&str], bytes: &[u8], maximum: usize) -> Option<Vec<u8>> {

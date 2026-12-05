@@ -45,27 +45,21 @@ type Status = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Data = unsafe extern "C" fn(*mut c_void) -> *mut u8;
 type Dimension = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-struct Native {
-    new_from_data: NewFromData,
-    intrinsic_size: IntrinsicSize,
-    render_document: RenderDocument,
-    surface_create: SurfaceCreate,
-    create: Create,
-    destroy: Destroy,
-    status: Status,
-    surface_status: Status,
-    surface_flush: Destroy,
-    surface_destroy: Destroy,
-    data: Data,
-    stride: Dimension,
-}
+type Error = Box<dyn std::error::Error>;
+/// One frame: `(width, height, packed premultiplied ARGB32 rows)`.
+type Raster = (u32, u32, Vec<u8>);
 
-/// The process's librsvg and Cairo, as GNOME Shell links them.
-fn native() -> Result<Native, Box<dyn std::error::Error>> {
-    // SAFETY: the libraries stay mapped until this single-use process
-    // exits; each symbol is cast to its public C prototype.
+/// Every `(factor, svg)` frame through the process's librsvg and Cairo, as
+/// GNOME Shell links them. One FFI region: library loading, rendering and
+/// cleanup of each native object on every path.
+fn render_all(frames: &[(f64, &[u8])]) -> Result<Vec<Raster>, Error> {
+    // SAFETY: the libraries stay mapped until this single-use process exits
+    // and each symbol is cast to its public C prototype. Every handle,
+    // surface and context is created, checked and released here, the
+    // GErrors librsvg returns are freed once, and the pixel copy stays
+    // within height * stride of the flushed surface.
     unsafe {
-        let open = |name: &CStr| -> Result<*mut c_void, Box<dyn std::error::Error>> {
+        let open = |name: &CStr| -> Result<*mut c_void, Error> {
             let library = libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if library.is_null() {
                 return Err(format!("{} unavailable", name.to_string_lossy()).into());
@@ -83,126 +77,118 @@ fn native() -> Result<Native, Box<dyn std::error::Error>> {
                 std::mem::transmute::<*mut c_void, $ty>(pointer)
             }};
         }
-        Ok(Native {
-            new_from_data: symbol!(rsvg, "rsvg_handle_new_from_data", NewFromData),
-            intrinsic_size: symbol!(
-                rsvg,
-                "rsvg_handle_get_intrinsic_size_in_pixels",
-                IntrinsicSize
-            ),
-            render_document: symbol!(rsvg, "rsvg_handle_render_document", RenderDocument),
-            surface_create: symbol!(cairo, "cairo_image_surface_create", SurfaceCreate),
-            create: symbol!(cairo, "cairo_create", Create),
-            destroy: symbol!(cairo, "cairo_destroy", Destroy),
-            status: symbol!(cairo, "cairo_status", Status),
-            surface_status: symbol!(cairo, "cairo_surface_status", Status),
-            surface_flush: symbol!(cairo, "cairo_surface_flush", Destroy),
-            surface_destroy: symbol!(cairo, "cairo_surface_destroy", Destroy),
-            data: symbol!(cairo, "cairo_image_surface_get_data", Data),
-            stride: symbol!(cairo, "cairo_image_surface_get_stride", Dimension),
-        })
-    }
-}
+        let new_from_data = symbol!(rsvg, "rsvg_handle_new_from_data", NewFromData);
+        let intrinsic_size = symbol!(
+            rsvg,
+            "rsvg_handle_get_intrinsic_size_in_pixels",
+            IntrinsicSize
+        );
+        let render_document = symbol!(rsvg, "rsvg_handle_render_document", RenderDocument);
+        let surface_create = symbol!(cairo, "cairo_image_surface_create", SurfaceCreate);
+        let create = symbol!(cairo, "cairo_create", Create);
+        let destroy = symbol!(cairo, "cairo_destroy", Destroy);
+        let status = symbol!(cairo, "cairo_status", Status);
+        let surface_status = symbol!(cairo, "cairo_surface_status", Status);
+        let surface_flush = symbol!(cairo, "cairo_surface_flush", Destroy);
+        let surface_destroy = symbol!(cairo, "cairo_surface_destroy", Destroy);
+        let data = symbol!(cairo, "cairo_image_surface_get_data", Data);
+        let stride = symbol!(cairo, "cairo_image_surface_get_stride", Dimension);
 
-fn error_text(error: *mut GError) -> String {
-    if error.is_null() {
-        return "unknown error".into();
-    }
-    // SAFETY: a GError librsvg returned; freed once here.
-    unsafe {
-        let text = if (*error).message.is_null() {
-            "unknown error".into()
-        } else {
-            CStr::from_ptr((*error).message)
-                .to_string_lossy()
-                .into_owned()
-        };
-        glib::ffi::g_error_free(error.cast());
-        text
-    }
-}
-
-/// One frame: `(width, height, packed premultiplied ARGB32 rows)`.
-fn render(
-    native: &Native,
-    svg: &[u8],
-    factor: f64,
-) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
-    // SAFETY: every native object below is created, checked and destroyed
-    // in this function; the pixel copy stays within height * stride.
-    unsafe {
-        let mut error = std::ptr::null_mut();
-        let handle = (native.new_from_data)(svg.as_ptr(), svg.len(), &mut error);
-        if handle.is_null() {
-            return Err(format!("SVG rejected: {}", error_text(error)).into());
-        }
-        let handle = Handle(handle);
-        let (mut width, mut height) = (0.0, 0.0);
-        // st-cursor.c reads the intrinsic size the same way and ignores
-        // the return value; a missing size stays 0 and fails below.
-        (native.intrinsic_size)(handle.0, &mut width, &mut height);
-        let (w, h) = (width * factor, height * factor);
-        if !(w >= 1.0 && h >= 1.0 && w <= MAX_SIDE && h <= MAX_SIDE) {
-            return Err("frame size out of bounds".into());
-        }
-        // cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h) with
-        // doubles: C truncates them to whole pixels.
-        let surface = (native.surface_create)(0, w as c_int, h as c_int);
-        if surface.is_null() || (native.surface_status)(surface) != 0 {
-            return Err("Cairo surface unavailable".into());
-        }
-        let surface = Surface(surface, native.surface_destroy);
-        let cr = (native.create)(surface.0);
-        if cr.is_null() || (native.status)(cr) != 0 {
-            if !cr.is_null() {
-                (native.destroy)(cr);
+        let error_text = |error: *mut GError| -> String {
+            if error.is_null() {
+                return "unknown error".into();
             }
-            return Err("Cairo context unavailable".into());
-        }
-        let viewport = RsvgRectangle {
-            x: 0.0,
-            y: 0.0,
-            width: w,
-            height: h,
+            let text = if (*error).message.is_null() {
+                "unknown error".into()
+            } else {
+                CStr::from_ptr((*error).message)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            glib::ffi::g_error_free(error.cast());
+            text
         };
-        let mut error = std::ptr::null_mut();
-        let drawn = (native.render_document)(handle.0, cr, &viewport, &mut error);
-        (native.destroy)(cr);
-        if drawn == 0 {
-            return Err(format!("SVG not drawn: {}", error_text(error)).into());
+        // Draw into a fresh surface; `surface` is released by the caller.
+        let draw =
+            |handle: *mut c_void, surface: *mut c_void, w: f64, h: f64| -> Result<Raster, Error> {
+                if surface.is_null() || surface_status(surface) != 0 {
+                    return Err("Cairo surface unavailable".into());
+                }
+                let cr = create(surface);
+                if cr.is_null() || status(cr) != 0 {
+                    if !cr.is_null() {
+                        destroy(cr);
+                    }
+                    return Err("Cairo context unavailable".into());
+                }
+                let viewport = RsvgRectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: h,
+                };
+                let mut error = std::ptr::null_mut();
+                let drawn = render_document(handle, cr, &viewport, &mut error);
+                destroy(cr);
+                if drawn == 0 {
+                    return Err(format!("SVG not drawn: {}", error_text(error)).into());
+                }
+                surface_flush(surface);
+                let (w, h) = (w as usize, h as usize);
+                let row_stride = stride(surface) as usize;
+                let pixels = data(surface);
+                if pixels.is_null() || row_stride < w * 4 {
+                    return Err("Cairo pixels unavailable".into());
+                }
+                let mut out = Vec::with_capacity(w * h * 4);
+                for row in 0..h {
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        pixels.add(row * row_stride),
+                        w * 4,
+                    ));
+                }
+                Ok((w as u32, h as u32, out))
+            };
+        // One frame as st-cursor.c's create_surface_for_frame draws it.
+        let frame = |svg: &[u8], factor: f64| -> Result<Raster, Error> {
+            let mut error = std::ptr::null_mut();
+            let handle = new_from_data(svg.as_ptr(), svg.len(), &mut error);
+            if handle.is_null() {
+                return Err(format!("SVG rejected: {}", error_text(error)).into());
+            }
+            let (mut width, mut height) = (0.0, 0.0);
+            // st-cursor.c reads the intrinsic size the same way and ignores
+            // the return value; a missing size stays 0 and fails below.
+            intrinsic_size(handle, &mut width, &mut height);
+            let (w, h) = (width * factor, height * factor);
+            let result = if !(w >= 1.0 && h >= 1.0 && w <= MAX_SIDE && h <= MAX_SIDE) {
+                Err("frame size out of bounds".into())
+            } else {
+                // cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h)
+                // with doubles: C truncates them to whole pixels.
+                let surface = surface_create(0, w as c_int, h as c_int);
+                let result = draw(handle, surface, w, h);
+                if !surface.is_null() {
+                    surface_destroy(surface);
+                }
+                result
+            };
+            glib::gobject_ffi::g_object_unref(handle.cast());
+            result
+        };
+        let mut total = 0usize;
+        let mut rasters = Vec::with_capacity(frames.len());
+        for (factor, svg) in frames {
+            let raster = frame(svg, *factor)?;
+            total = total.checked_add(raster.2.len()).ok_or("pixel bound")?;
+            if total > MAX_PIXEL_BYTES {
+                return Err("pixel bound".into());
+            }
+            rasters.push(raster);
         }
-        (native.surface_flush)(surface.0);
-        let (w, h) = (w as usize, h as usize);
-        let stride = (native.stride)(surface.0) as usize;
-        let data = (native.data)(surface.0);
-        if data.is_null() || stride < w * 4 {
-            return Err("Cairo pixels unavailable".into());
-        }
-        let mut pixels = Vec::with_capacity(w * h * 4);
-        for row in 0..h {
-            pixels.extend_from_slice(std::slice::from_raw_parts(data.add(row * stride), w * 4));
-        }
-        Ok((w as u32, h as u32, pixels))
+        Ok(rasters)
     }
 }
-
-struct Handle(*mut c_void);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the RsvgHandle GObject this process created.
-        unsafe { glib::gobject_ffi::g_object_unref(self.0.cast()) }
-    }
-}
-
-struct Surface(*mut c_void, Destroy);
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // SAFETY: the Cairo surface this process created.
-        unsafe { (self.1)(self.0) }
-    }
-}
-
-type Error = Box<dyn std::error::Error>;
 
 /// Parse the request: `(factor, svg)` per frame.
 pub fn parse(bytes: &[u8]) -> Result<Vec<(f64, &[u8])>, Error> {
@@ -243,17 +229,11 @@ pub fn run(max_input: u64) -> Result<(), Box<dyn std::error::Error>> {
         return Err("input bound".into());
     }
     let frames = parse(&bytes)?;
-    let native = native()?;
+    let rasters = render_all(&frames)?;
     let mut output = Vec::new();
     output.extend_from_slice(MAGIC);
-    output.extend_from_slice(&(frames.len() as u32).to_le_bytes());
-    let mut total = 0usize;
-    for (factor, svg) in frames {
-        let (w, h, pixels) = render(&native, svg, factor)?;
-        total = total.checked_add(pixels.len()).ok_or("pixel bound")?;
-        if total > MAX_PIXEL_BYTES {
-            return Err("pixel bound".into());
-        }
+    output.extend_from_slice(&(rasters.len() as u32).to_le_bytes());
+    for (w, h, pixels) in rasters {
         output.extend_from_slice(&w.to_le_bytes());
         output.extend_from_slice(&h.to_le_bytes());
         output.extend_from_slice(&pixels);
@@ -299,21 +279,24 @@ mod tests {
 
     #[test]
     fn frames_render_like_st_cursor_when_librsvg_is_installed() {
-        let Ok(native) = native() else {
-            eprintln!("librsvg not installed; skipped");
-            return;
-        };
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="#ff0000" opacity="0.5"/></svg>"##;
         // A fractional factor truncates the surface but not the viewport.
-        let (w, h, pixels) = render(&native, svg, 1.1).unwrap();
-        assert_eq!((w, h), (35, 17));
+        let rasters = match render_all(&[(1.1, &svg[..])]) {
+            Err(error) if error.to_string().ends_with("unavailable") => {
+                eprintln!("librsvg not installed; skipped");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        let (w, h, pixels) = &rasters[0];
+        assert_eq!((*w, *h), (35, 17));
         assert_eq!(pixels.len(), 35 * 17 * 4);
         // Premultiplied native-endian ARGB: B, G, R, A in memory.
         let pixel = &pixels[..4];
         assert_eq!((pixel[0], pixel[1]), (0, 0));
         assert_eq!(pixel[2], pixel[3]);
         assert!((127..=128).contains(&pixel[3]), "{pixel:?}");
-        assert!(render(&native, b"not svg", 1.0).is_err());
-        assert!(render(&native, svg, 1000.0).is_err());
+        assert!(render_all(&[(1.0, &b"not svg"[..])]).is_err());
+        assert!(render_all(&[(1000.0, &svg[..])]).is_err());
     }
 }

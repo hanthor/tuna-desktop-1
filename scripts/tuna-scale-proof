@@ -252,11 +252,10 @@ if [ -n "$CURSOR_SCALE" ]; then
             fail S-CURSOR-GNOME51 "the $shape cursor probe did not map"
         # The map effect settles before the window is the backdrop.
         sleep 1
-        rect="$(jq -r '.windows[] | select(.app_id == "tuna-cursor-probe") | .rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")"
-        # shellcheck disable=SC2086
-        set -- $rect
-        cx="$(phys "$1")"
-        cy="$(phys "$2")"
+        probe_x="$(jq -r '.windows[] | select(.app_id == "tuna-cursor-probe") | .rect | .[0] + .[2] / 2 | floor' "$CSTATE")"
+        probe_y="$(jq -r '.windows[] | select(.app_id == "tuna-cursor-probe") | .rect | .[1] + .[3] / 2 | floor' "$CSTATE")"
+        cx="$(phys "$probe_x")"
+        cy="$(phys "$probe_y")"
         # The wait cursor animates: freeze the clock before it first shows,
         # so it holds its first frame.
         [ "$shape" != wait ] || printf '0\n' >"$TUNA_ANIMATION_CLOCK"
