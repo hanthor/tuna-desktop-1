@@ -1992,16 +1992,19 @@ if "$PY" -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("Ay
     # GNOME's popup menu as the AppIndicator extension builds it: every
     # row keeps the ornament column, so the submenu row's label lines up
     # with the plain and check rows' (himachal's Tailscale "Exit Nodes"
-    # sat flush left), and the separator is a visible line between its
-    # rows (it had no height).
+    # sat flush left), and the separator has height and draws a hairline
+    # between its rows (it had none). GTK reports the separator row's own
+    # bounds offset from its rows (CI: [1146,54,210,19] between rows
+    # ending at 63 and starting at 82), so the line itself is checked.
     jq -e '
         def label_x($n): [.[] | select(.role == "label" and .name == $n and .showing) | .bounds[0]][0];
         def row($n): [.[] | select(.role != "label" and .name == $n and .showing and .bounds != null)][0].bounds;
         (label_x("Ayatana Open") != null) and
         (label_x("Ayatana Open") == label_x("Ayatana Check")) and
         (label_x("Ayatana Open") == label_x("Ayatana More")) and
+        any(.[]; .role == "separator" and .showing and .bounds != null and .bounds[3] >= 1) and
         (row("Ayatana Open") as $open | row("Ayatana Check") as $check |
-         any(.[]; .role == "separator" and .showing and .bounds != null and .bounds[3] >= 1 and
+         any(.[]; .showing and .bounds != null and .bounds[3] >= 1 and .bounds[3] <= 2 and
              .bounds[1] >= ($open[1] + $open[3]) and (.bounds[1] + .bounds[3]) <= $check[1]))
     ' "$ARTIFACTS/a11y-ayatana-menu.json" >/dev/null ||
         fail G-TRAY-MENU-STYLE "tray menu rows are not aligned on the ornament column, or the separator is missing"
