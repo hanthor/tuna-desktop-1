@@ -78,14 +78,12 @@ gn_record_has() {
 # Leaves dump TAG-expanded showing BUTTON.
 gn_expand() {
     gn_at="$(gn_point "$2" "$3")" || fail "$1" "the banner has no place on screen"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $gn_at
+    xdotool mousemove --window "$WID" "${gn_at% *}" "${gn_at#* }"
     sleep 1
     gn_dump "$2-expanded" "$1"
     if ! gn_point "$2-expanded" "$4" >/dev/null; then
         gn_at="$(gn_point "$2-expanded" Expand "push button")" || fail "$1" "the banner has no Expand button"
-        # shellcheck disable=SC2086
-        xdotool mousemove --window "$WID" $gn_at click 1
+        xdotool mousemove --window "$WID" "${gn_at% *}" "${gn_at#* }" click 1
         sleep 1
         gn_dump "$2-expanded" "$1"
     fi
@@ -158,8 +156,7 @@ gtk_notifications_proof() {
         fail G-GTK-NOTIFY-GAPP "the banner is not under the app's .desktop name"
     scrot "$ARTIFACTS/gtk-notify-gapp.png" >/dev/null
     gn_at="$(gn_point gapp "GApplication Proof")" || fail G-GTK-NOTIFY-GAPP "the banner has no place on screen"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $gn_at click 1
+    xdotool mousemove --window "$WID" "${gn_at% *}" "${gn_at#* }" click 1
     gn_record_has G-GTK-NOTIFY-GAPP "$gn_record" '.action == "open" and .parameter == 42 and (.token // "") != ""' \
         "clicking the banner did not activate app.open(42) with a token"
     kill "$gn_gapp_pid" 2>/dev/null
@@ -191,8 +188,7 @@ gtk_notifications_proof() {
     gn_expand G-GTK-NOTIFY-PORTAL portal "Portal Proof" Reply
     scrot "$ARTIFACTS/gtk-notify-portal.png" >/dev/null
     gn_at="$(gn_point portal-expanded Reply)"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $gn_at click 1
+    xdotool mousemove --window "$WID" "${gn_at% *}" "${gn_at#* }" click 1
     gn_record_has G-GTK-NOTIFY-PORTAL "$gn_record" '.action == "reply" and .parameter == "thread-7" and (.token // "") != ""' \
         "clicking Reply did not reach the sandboxed app as app.reply(\"thread-7\") with a token"
     kill "$gn_portal_pid" 2>/dev/null
@@ -214,8 +210,7 @@ gtk_notifications_proof() {
     gn_expand G-GTK-NOTIFY-INVOKED p51 "Portal 51 Proof" Snooze
     scrot "$ARTIFACTS/gtk-notify-portal51.png" >/dev/null
     gn_at="$(gn_point p51-expanded Snooze)"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $gn_at click 1
+    xdotool mousemove --window "$WID" "${gn_at% *}" "${gn_at#* }" click 1
     gn_record_has G-GTK-NOTIFY-INVOKED "$gn_record" \
         ".app_id == \"$GN_51\" and .id == \"portal-7\" and .action == \"snooze\" and .parameter == [5] and (.platform_data[\"activation-token\"] // \"\") != \"\"" \
         "clicking Snooze emitted no ActionInvoked(app id, id, snooze, [5], activation-token)"
