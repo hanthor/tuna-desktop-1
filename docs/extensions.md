@@ -203,10 +203,14 @@ the owner's executable and `argv[0]`, so `tailscale systray` matches
 | `revoked-capabilities` (`a{sas}`) | Id to the capabilities taken back. A running extension restarts without them at once |
 | `gnome-migrated` (`b`) | Set after the one-time import below |
 
-On first start the shell reads GNOME Shell's
-`/org/gnome/shell/enabled-extensions` from dconf, if the user ever set
-it. An extension that lists a `gnome-uuid` is then enabled exactly when
-the user had that GNOME extension enabled.
+On first start the shell reads GNOME Shell's `enabled-extensions`, but
+only a list the user set. An extension that lists a `gnome-uuid` is then
+enabled exactly when the user had that GNOME extension enabled. An
+image's own default list (a gschema override or system dconf) is the
+image's choice, not the user's, and is ignored, as the dock ignores it.
+An image enables Tuna extensions through `org.tuna.shell.extensions`
+instead. Tuna Desktop itself enables none, as GNOME enables no
+extension.
 
 `tuna-extensions` (Extensions in the app grid) lists the installed
 extensions with what each may do. It turns them on and off, revokes
@@ -231,8 +235,11 @@ It reads live state from the shell's `org.tuna.Shell.Extensions`
 - Proof `G-EXTENSIONS` (`scripts/tuna-gtk-shell-proof`): in a nested
   session the sample is enabled through gsettings and draws its
   indicator, which reacts to a press. It hides a tray item while it runs.
-  The item comes back when the sample is killed with SIGSEGV, hides again
-  after the restart, and comes back when the sample is disabled.
+  The sample is then killed (SIGKILL) and made to fail on every relaunch.
+  The item comes back at once and stays while the restart budget runs
+  out and the extension is turned off. After Restart from
+  `org.tuna.Shell.Extensions` it hides again, and it comes back when the
+  sample is disabled. `--extensions-only` runs this gate alone.
 
 ## Legacy: Rhai scripts in tuna-shell-host
 

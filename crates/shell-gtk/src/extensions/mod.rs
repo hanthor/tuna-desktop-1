@@ -213,8 +213,13 @@ impl Host {
     }
 
     /// Carry GNOME Shell's `enabled-extensions` over once
-    /// (`gnome-migrated`), read straight from dconf: GNOME's schema is
-    /// not installed beside Tuna.
+    /// (`gnome-migrated`): only a list the *user* set counts. An image's
+    /// default (a gschema override or system dconf, as Ohio sets for its
+    /// GNOME heritage) is the image's choice, not the user's, so it never
+    /// overrides `org.tuna.shell.extensions` defaults; the dock reads
+    /// GNOME's list the same way. With GNOME's schema installed that is
+    /// its `user_value`; without it, `dconf read` compared with
+    /// `dconf read -d` (the system default).
     fn migrate_gnome_once(self: &Rc<Self>) {
         let Some(settings) = self.settings.clone() else {
             return;
@@ -222,29 +227,9 @@ impl Host {
         if settings.boolean("gnome-migrated") {
             return;
         }
-        let Ok(process) = gio::Subprocess::newv(
-            &[
-                std::ffi::OsStr::new("dconf"),
-                std::ffi::OsStr::new("read"),
-                std::ffi::OsStr::new("/org/gnome/shell/enabled-extensions"),
-            ],
-            gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
-        ) else {
-            return;
-        };
-        process.communicate_utf8_async(None, gio::Cancellable::NONE, move |result| {
+        let apply = move |gnome: Option<Vec<String>>| {
             let _ = settings.set_boolean("gnome-migrated", true);
-            let Ok((Some(out), _)) = result else { return };
-            let text = out.trim();
-            if text.is_empty() {
-                return;
-            }
-            let Ok(value) = glib::Variant::parse(Some(glib::VariantTy::STRING_ARRAY), text) else {
-                return;
-            };
-            let Some(gnome) = value.get::<Vec<String>>() else {
-                return;
-            };
+            let Some(gnome) = gnome else { return };
             let found = discovery::discover(&discovery::default_dirs());
             let current: BTreeSet<String> = settings
                 .strv("enabled-extensions")
@@ -256,6 +241,39 @@ impl Host {
                 let list: Vec<&str> = next.iter().map(String::as_str).collect();
                 let _ = settings.set_strv("enabled-extensions", list.as_slice());
             }
+        };
+        if let Some(shell) = crate::settings("org.gnome.shell") {
+            let has_key = shell
+                .settings_schema()
+                .is_some_and(|schema| schema.has_key("enabled-extensions"));
+            let user = has_key
+                .then(|| shell.user_value("enabled-extensions"))
+                .flatten()
+                .and_then(|value| value.get::<Vec<String>>());
+            apply(user);
+            return;
+        }
+        let Ok(process) = gio::Subprocess::newv(
+            &[
+                std::ffi::OsStr::new("/bin/sh"),
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new(
+                    "dconf read /org/gnome/shell/enabled-extensions; echo '#'; \
+                     dconf read -d /org/gnome/shell/enabled-extensions",
+                ),
+            ],
+            gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+        ) else {
+            apply(None);
+            return;
+        };
+        process.communicate_utf8_async(None, gio::Cancellable::NONE, move |result| {
+            let out = match result {
+                Ok((Some(out), _)) => out.to_string(),
+                _ => String::new(),
+            };
+            let (read, default) = out.split_once("#\n").unwrap_or((out.as_str(), ""));
+            apply(registry::user_gnome_list(read, default));
         });
     }
 

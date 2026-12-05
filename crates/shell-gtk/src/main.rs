@@ -2788,6 +2788,10 @@ fn build(app: &adw::Application) {
     end.append(&extension_host.panel());
     end.append(&tray_box);
     extension_host.start();
+    // The host lives for the session: its callbacks hold it weakly, so
+    // without this its settings watch and connections went with this
+    // function's frame.
+    std::mem::forget(extension_host.clone());
     end.append(&remote_access.sharing);
     end.append(&dwell_chooser.button);
     end.append(&input);
