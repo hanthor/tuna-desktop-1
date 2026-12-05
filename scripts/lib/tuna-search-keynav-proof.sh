@@ -85,17 +85,18 @@ sk_highlighted() {
     sk_first_x="$(echo "$sk_rows" | head -1 | cut -d' ' -f1)"
     sk_first_y="$(echo "$sk_rows" | head -1 | cut -d' ' -f2)"
     # The row's backdrop, level with the samples.
-    # shellcheck disable=SC2046
-    set -- $(px "$sk_png" $((sk_first_x - 20)) "$sk_first_y")
-    sk_bg_r=$1 sk_bg_g=$2 sk_bg_b=$3
+    read -r sk_bg_r sk_bg_g sk_bg_b <<EOF
+$(px "$sk_png" $((sk_first_x - 20)) "$sk_first_y" </dev/null)
+EOF
     sk_lit=""
     echo "$sk_rows" | {
         while read -r sk_x sk_y sk_name; do
             # ffmpeg would read the rows' stdin.
-            # shellcheck disable=SC2046
-            set -- $(px "$sk_png" $((sk_x + 2)) "$sk_y" </dev/null)
-            echo "${sk_png##*/} $sk_name ($((sk_x + 2)),$sk_y) $1 $2 $3 backdrop $sk_bg_r $sk_bg_g $sk_bg_b" >>"$ARTIFACTS/search-keynav-pixels.txt"
-            sk_d=$(( ($1 - sk_bg_r) * ($1 - sk_bg_r) + ($2 - sk_bg_g) * ($2 - sk_bg_g) + ($3 - sk_bg_b) * ($3 - sk_bg_b) ))
+            read -r sk_r sk_g sk_b <<EOF
+$(px "$sk_png" $((sk_x + 2)) "$sk_y" </dev/null)
+EOF
+            echo "${sk_png##*/} $sk_name ($((sk_x + 2)),$sk_y) $sk_r $sk_g $sk_b backdrop $sk_bg_r $sk_bg_g $sk_bg_b" >>"$ARTIFACTS/search-keynav-pixels.txt"
+            sk_d=$(( (sk_r - sk_bg_r) * (sk_r - sk_bg_r) + (sk_g - sk_bg_g) * (sk_g - sk_bg_g) + (sk_b - sk_bg_b) * (sk_b - sk_bg_b) ))
             [ "$sk_d" -gt 48 ] && sk_lit="${sk_lit:+$sk_lit,}$sk_name"
         done
         echo "$sk_lit"
@@ -205,8 +206,10 @@ search_keynav_proof() {
     sk_ox="$(jq '[.layers[] | select(.namespace == "tuna-shell-overview") | .rect[0]][0]' "$CSTATE")"
     sk_oy="$(jq '[.layers[] | select(.namespace == "tuna-shell-overview") | .rect[1]][0]' "$CSTATE")"
     sk_hover="$(jq -r --arg n "$sk_third" --argjson ox "$sk_ox" --argjson oy "$sk_oy" '[.[] | select(.showing and .name == $n and (.role == "push button" or .role == "button"))][0].bounds | "\((.[0] + .[2] / 2 + $ox) | floor) \((.[1] + .[3] / 2 + $oy) | floor)"' "$ARTIFACTS/a11y-keynav-retyped.json")"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $sk_hover
+    read -r sk_hover_x sk_hover_y <<EOF
+$sk_hover
+EOF
+    xdotool mousemove --window "$WID" "$sk_hover_x" "$sk_hover_y"
     sleep 0.5
     sk_observe hover
     [ "$SK_SELECTED" = "$sk_first" ] ||
