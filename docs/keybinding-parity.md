@@ -30,7 +30,7 @@ Mutter and Shell schemas must be grabbed by the shell with exactly GNOME
 
 Every key reads its value live from GSettings when the schema is
 installed and falls back to GNOME 51's default when it is not. On Ohio
-before tuna-os/ohio#35, GNOME Shell's and Mutter's schemas were not in
+before tuna-os/ohio#41, GNOME Shell's and Mutter's schemas were not in
 the image, so `org.gnome.shell.keybindings`, `org.gnome.mutter.keybindings`
 and `org.gnome.mutter edge-tiling` always took GNOME's defaults (a user's
 change in dconf was ignored) and GNOME Settings > Keyboard > View and
