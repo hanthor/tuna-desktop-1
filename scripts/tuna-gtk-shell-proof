@@ -3170,10 +3170,10 @@ valent_gate() {
     }
     for _ in $(seq 1 20); do grep -q owns "$ARTIFACTS/valent-mock.out" 2>/dev/null && break; sleep 0.5; done
     grep -q owns "$ARTIFACTS/valent-mock.out" || valent_fail "the Valent stand-in never owned its name"
-    # Installed, as Valent's Flatpak exports its desktop file.
+    # Installed, as Tuna's Valent Flatpak (org.tunaos.valent) exports its desktop file.
     mkdir -p "$XDG_DATA_HOME/applications" "$XDG_DATA_HOME/tuna/extensions"
     printf '[Desktop Entry]\nType=Application\nName=Valent\nExec=true\nNoDisplay=true\n' \
-        >"$XDG_DATA_HOME/applications/ca.andyholmes.Valent.desktop"
+        >"$XDG_DATA_HOME/applications/org.tunaos.valent.desktop"
     sed "s|^exec = .*|exec = \"$VALENT_BIN\"|" "$ROOT/share/tuna/extensions/org.tuna.extensions.Valent.toml" >"$VALENT_MANIFEST"
     gsettings set org.tuna.shell.extensions enabled-extensions "['org.tuna.extensions.Valent']"
     # Open Quick Settings, then the tile's menu.
@@ -3231,7 +3231,7 @@ valent_gate() {
     xdotool key Escape
     kill "$VALENT_PID" 2>/dev/null || true
     gsettings set org.tuna.shell.extensions enabled-extensions "[]"
-    rm -f "$VALENT_MANIFEST" "$XDG_DATA_HOME/applications/ca.andyholmes.Valent.desktop"
+    rm -f "$VALENT_MANIFEST" "$XDG_DATA_HOME/applications/org.tunaos.valent.desktop"
     pass G-VALENT-QS "Valent's tile names the connected device; its menu lists both devices with battery and connection, every action reaches Valent's D-Bus API, and the tile stops the service"
 }
 

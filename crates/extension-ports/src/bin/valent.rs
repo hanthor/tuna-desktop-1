@@ -6,6 +6,8 @@
 //! its bus name coming and going between SDK events; any of them marks
 //! the state dirty, and a dirty state is re-read and sent only when the
 //! tile changed, so battery, connection and new devices update live.
+//! Tuna's Valent build is driven when it runs or is installed, upstream's
+//! otherwise (`valent::choose`).
 
 use std::cell::Cell;
 use std::io;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tuna_extension::protocol::{Event, Request};
 use tuna_extension::sdk::Extension;
-use tuna_extension_ports::valent::{self, Device};
+use tuna_extension_ports::valent::{self, App, Device};
 
 const ID: &str = "org.tuna.extensions.Valent";
 /// Re-check without signals too: an installation is not signalled.
@@ -45,21 +47,21 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn icon(dirs: &[PathBuf]) -> &'static str {
-    let file = format!("{}.svg", valent::ICON);
+fn icon(dirs: &[PathBuf], app: &App) -> &'static str {
+    let file = format!("{}.svg", app.icon);
     let found = dirs
         .iter()
         .any(|d| d.join("icons/hicolor/symbolic/apps").join(&file).exists());
     if found {
-        valent::ICON
+        app.icon
     } else {
         valent::FALLBACK_ICON
     }
 }
 
-fn desktop_installed(dirs: &[PathBuf]) -> bool {
+fn desktop_installed(dirs: &[PathBuf], app: &App) -> bool {
     dirs.iter()
-        .any(|d| d.join("applications").join(valent::DESKTOP_FILE).exists())
+        .any(|d| d.join("applications").join(app.desktop_file).exists())
 }
 
 fn main() -> io::Result<()> {
@@ -71,35 +73,34 @@ fn main() -> io::Result<()> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let dirs = data_dirs();
-    let icon = icon(&dirs);
 
     let dirty = Rc::new(Cell::new(true));
-    let _signals = {
-        let dirty = dirty.clone();
-        bus.subscribe_to_signal(
-            Some(valent::BUS_NAME),
+    let mut _signals = Vec::new();
+    for app in valent::APPS {
+        let mark = dirty.clone();
+        _signals.push(bus.subscribe_to_signal(
+            Some(app.bus_name),
             None,
             None,
             None,
             None,
             gio::DBusSignalFlags::NONE,
-            move |_| dirty.set(true),
-        )
-    };
-    let _owner_signals = {
-        let dirty = dirty.clone();
-        bus.subscribe_to_signal(
+            move |_| mark.set(true),
+        ));
+        let mark = dirty.clone();
+        _signals.push(bus.subscribe_to_signal(
             Some("org.freedesktop.DBus"),
             Some("org.freedesktop.DBus"),
             Some("NameOwnerChanged"),
             Some("/org/freedesktop/DBus"),
-            Some(valent::BUS_NAME),
+            Some(app.bus_name),
             gio::DBusSignalFlags::NONE,
-            move |_| dirty.set(true),
-        )
-    };
+            move |_| mark.set(true),
+        ));
+    }
 
     let mut last: Option<Request> = None;
+    let mut current: Option<App> = None;
     let mut devices: Vec<Device> = Vec::new();
     let mut checked = Instant::now();
     loop {
@@ -108,14 +109,18 @@ fn main() -> io::Result<()> {
         }
         if dirty.replace(false) || checked.elapsed() >= RECHECK {
             checked = Instant::now();
-            let next = if valent::installed(&bus, desktop_installed(&dirs)) {
-                let active = valent::running(&bus);
+            current = valent::choose(
+                |app| valent::running(&bus, app),
+                |app| valent::installed(&bus, app, desktop_installed(&dirs, app)),
+            );
+            let next = if let Some(app) = &current {
+                let active = valent::running(&bus, app);
                 devices = if active {
-                    valent::fetch_devices(&bus)
+                    valent::fetch_devices(&bus, app)
                 } else {
                     Vec::new()
                 };
-                Some(valent::toggle(active, &devices, icon))
+                Some(valent::toggle(active, &devices, icon(&dirs, app)))
             } else {
                 // Not installed: no tile until it is.
                 devices.clear();
@@ -138,10 +143,11 @@ fn main() -> io::Result<()> {
         };
         match event {
             Event::Activate { key, active } if key == valent::TOGGLE_KEY => {
+                let Some(app) = &current else { continue };
                 let result = if active {
-                    valent::start(&bus)
+                    valent::start(&bus, app)
                 } else {
-                    valent::app_action(&bus, "quit", None)
+                    valent::app_action(&bus, app, "quit", None)
                 };
                 if let Err(e) = result {
                     eprintln!("tuna-ext-valent: {e}");
@@ -151,10 +157,12 @@ fn main() -> io::Result<()> {
             Event::MenuItem { item, .. } => {
                 // Valent opens its own windows: it runs with the
                 // session's display, which an extension lacks.
-                if let Some(command) = valent::command(&devices, &item) {
-                    if let Err(e) = valent::run_with_fallback(&bus, &command) {
-                        eprintln!("tuna-ext-valent: {item}: {e}");
-                    }
+                let (Some(app), Some(command)) = (&current, valent::command(&devices, &item))
+                else {
+                    continue;
+                };
+                if let Err(e) = valent::run_with_fallback(&bus, app, &command) {
+                    eprintln!("tuna-ext-valent: {item}: {e}");
                 }
             }
             _ => {}

@@ -6,13 +6,16 @@
 //! talks to the application only through its public D-Bus surface, and
 //! so does this port:
 //!
-//! - the application `ca.andyholmes.Valent` at `/ca/andyholmes/Valent`
+//! - the application at its object path: `org.tunaos.valent` at
+//!   `/org/tunaos/valent` for Tuna's build (tuna-os/valent, from
+//!   FlatPark), `ca.andyholmes.Valent` at `/ca/andyholmes/Valent` for
+//!   upstream's (Flathub); see [`App`]
 //!   (`org.freedesktop.Application`: `Activate` starts it,
 //!   `ActivateAction("quit")` stops it, `ActivateAction("window", <id>)`
 //!   opens the main window (`"main"`) or a device's page,
 //!   `share-dialog` and `messages-window` open those windows);
 //! - an `org.freedesktop.DBus.ObjectManager` there exporting each device
-//!   at `/ca/andyholmes/Valent/Device/<id>` with
+//!   at `<object path>/Device/<id>` with
 //!   `ca.andyholmes.Valent.Device` (`IconName`, `Id`, `Name`, `State`: 1
 //!   connected, 2 paired) and the device's `org.gtk.Actions`
 //!   (`battery.state` `a{sv}`, `findmyphone.ring`, `clipboard.push`,
@@ -32,11 +35,48 @@ use gio::prelude::*;
 use tuna_extension::limits::{valid_icon_name, MAX_MENU_ITEMS};
 use tuna_extension::protocol::{MenuItem, Request};
 
-pub const BUS_NAME: &str = "ca.andyholmes.Valent";
-pub const OBJECT_PATH: &str = "/ca/andyholmes/Valent";
+/// A Valent build. Both serve the same D-Bus API (the device interface
+/// keeps upstream's name); the bus name, object path, desktop file and
+/// icon follow the app id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct App {
+    pub bus_name: &'static str,
+    pub object_path: &'static str,
+    /// The desktop file its Flatpak exports.
+    pub desktop_file: &'static str,
+    /// Its symbolic icon, from its Flatpak.
+    pub icon: &'static str,
+}
+
+/// Tuna's build (tuna-os/valent), as Ohio preinstalls it from FlatPark.
+pub const TUNA: App = App {
+    bus_name: "org.tunaos.valent",
+    object_path: "/org/tunaos/valent",
+    desktop_file: "org.tunaos.valent.desktop",
+    icon: "org.tunaos.valent-symbolic",
+};
+
+/// Upstream's build (Flathub's `ca.andyholmes.Valent`).
+pub const UPSTREAM: App = App {
+    bus_name: "ca.andyholmes.Valent",
+    object_path: "/ca/andyholmes/Valent",
+    desktop_file: "ca.andyholmes.Valent.desktop",
+    icon: "ca.andyholmes.Valent-symbolic",
+};
+
+/// The builds, in the order they are preferred.
+pub const APPS: [App; 2] = [TUNA, UPSTREAM];
+
+/// The build to drive: the first running one, else the first installed
+/// one, else none (no tile).
+pub fn choose(running: impl Fn(&App) -> bool, installed: impl Fn(&App) -> bool) -> Option<App> {
+    APPS.iter()
+        .find(|app| running(app))
+        .or_else(|| APPS.iter().find(|app| installed(app)))
+        .copied()
+}
+
 pub const DEVICE_IFACE: &str = "ca.andyholmes.Valent.Device";
-/// Valent's symbolic icon, from its Flatpak; the fallback otherwise.
-pub const ICON: &str = "ca.andyholmes.Valent-symbolic";
 pub const FALLBACK_ICON: &str = "phone-symbolic";
 pub const TOGGLE_KEY: &str = "valent";
 pub const PAIR_ITEM: &str = "pair";
@@ -422,6 +462,7 @@ const TIMEOUT_MS: i32 = 3000;
 
 fn call(
     bus: &gio::DBusConnection,
+    app: &App,
     path: &str,
     iface: &str,
     method: &str,
@@ -429,7 +470,7 @@ fn call(
     flags: gio::DBusCallFlags,
 ) -> Result<glib::Variant, glib::Error> {
     bus.call_sync(
-        Some(BUS_NAME),
+        Some(app.bus_name),
         path,
         iface,
         method,
@@ -461,8 +502,8 @@ fn bus_ask(
 }
 
 /// Whether Valent runs now (owns its name): the tile's on state.
-pub fn running(bus: &gio::DBusConnection) -> bool {
-    bus_ask(bus, "NameHasOwner", Some((BUS_NAME,).to_variant()))
+pub fn running(bus: &gio::DBusConnection, app: &App) -> bool {
+    bus_ask(bus, "NameHasOwner", Some((app.bus_name,).to_variant()))
         .and_then(|r| r.try_child_value(0))
         .and_then(|v| v.get::<bool>())
         .unwrap_or(false)
@@ -471,24 +512,22 @@ pub fn running(bus: &gio::DBusConnection) -> bool {
 /// Whether Valent is installed: running, D-Bus activatable (its Flatpak
 /// exports the service file), or its desktop file is in a data dir
 /// (`desktop_installed`, the binary checks the XDG data dirs).
-pub fn installed(bus: &gio::DBusConnection, desktop_installed: bool) -> bool {
+pub fn installed(bus: &gio::DBusConnection, app: &App, desktop_installed: bool) -> bool {
     desktop_installed
-        || running(bus)
+        || running(bus, app)
         || bus_ask(bus, "ListActivatableNames", None)
             .and_then(|r| r.try_child_value(0))
             .and_then(|v| v.get::<Vec<String>>())
-            .is_some_and(|names| names.iter().any(|n| n == BUS_NAME))
+            .is_some_and(|names| names.iter().any(|n| n == app.bus_name))
 }
-
-/// Valent's desktop file, as its Flatpak exports it.
-pub const DESKTOP_FILE: &str = "ca.andyholmes.Valent.desktop";
 
 /// The devices with their actions; empty when Valent is not running
 /// (never starts it).
-pub fn fetch_devices(bus: &gio::DBusConnection) -> Vec<Device> {
+pub fn fetch_devices(bus: &gio::DBusConnection, app: &App) -> Vec<Device> {
     let Ok(reply) = call(
         bus,
-        OBJECT_PATH,
+        app,
+        app.object_path,
         "org.freedesktop.DBus.ObjectManager",
         "GetManagedObjects",
         None,
@@ -503,6 +542,7 @@ pub fn fetch_devices(bus: &gio::DBusConnection) -> Vec<Device> {
         }
         if let Ok(reply) = call(
             bus,
+            app,
             &device.path,
             "org.gtk.Actions",
             "DescribeAll",
@@ -530,10 +570,11 @@ fn activate_args(action: &str, params: Vec<glib::Variant>, with_platform: bool) 
 }
 
 /// Carry out a menu command.
-pub fn run(bus: &gio::DBusConnection, command: &Command) -> Result<(), glib::Error> {
+pub fn run(bus: &gio::DBusConnection, app: &App, command: &Command) -> Result<(), glib::Error> {
     match command {
         Command::Device { path, action } => call(
             bus,
+            app,
             path,
             "org.gtk.Actions",
             "Activate",
@@ -541,14 +582,18 @@ pub fn run(bus: &gio::DBusConnection, command: &Command) -> Result<(), glib::Err
             gio::DBusCallFlags::NO_AUTO_START,
         )
         .map(|_| ()),
-        Command::App { action, param } => app_action(bus, action, param.as_deref()),
+        Command::App { action, param } => app_action(bus, app, action, param.as_deref()),
     }
 }
 
 /// [`run`], and when Valent lacks `app.preferences` (stock Valent; the
 /// tuna-os fork adds it), open its main window, where its preferences are.
-pub fn run_with_fallback(bus: &gio::DBusConnection, command: &Command) -> Result<(), glib::Error> {
-    match run(bus, command) {
+pub fn run_with_fallback(
+    bus: &gio::DBusConnection,
+    app: &App,
+    command: &Command,
+) -> Result<(), glib::Error> {
+    match run(bus, app, command) {
         Err(_)
             if matches!(
                 command,
@@ -558,7 +603,7 @@ pub fn run_with_fallback(bus: &gio::DBusConnection, command: &Command) -> Result
                 }
             ) =>
         {
-            app_action(bus, "window", Some("main"))
+            app_action(bus, app, "window", Some("main"))
         }
         result => result,
     }
@@ -566,11 +611,12 @@ pub fn run_with_fallback(bus: &gio::DBusConnection, command: &Command) -> Result
 
 /// Start Valent (`org.freedesktop.Application.Activate`), D-Bus
 /// activating it.
-pub fn start(bus: &gio::DBusConnection) -> Result<(), glib::Error> {
+pub fn start(bus: &gio::DBusConnection, app: &App) -> Result<(), glib::Error> {
     let args = (glib::VariantDict::new(None).end(),).to_variant();
     call(
         bus,
-        OBJECT_PATH,
+        app,
+        app.object_path,
         "org.freedesktop.Application",
         "Activate",
         Some(args),
@@ -582,6 +628,7 @@ pub fn start(bus: &gio::DBusConnection) -> Result<(), glib::Error> {
 /// An application action (`quit`, `window`, `share-dialog`, ...).
 pub fn app_action(
     bus: &gio::DBusConnection,
+    app: &App,
     action: &str,
     param: Option<&str>,
 ) -> Result<(), glib::Error> {
@@ -594,7 +641,8 @@ pub fn app_action(
     };
     call(
         bus,
-        OBJECT_PATH,
+        app,
+        app.object_path,
         "org.freedesktop.Application",
         "ActivateAction",
         Some(activate_args(action, params, true)),

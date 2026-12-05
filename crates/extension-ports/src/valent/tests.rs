@@ -107,7 +107,7 @@ fn battery_rows_show_level_icon_and_charging() {
 
 #[test]
 fn the_menu_lists_paired_devices_actions_and_footer() {
-    let request = toggle(true, &devices(), ICON);
+    let request = toggle(true, &devices(), TUNA.icon);
     let rows = items(&request);
     let labels: Vec<(&str, &str, &str)> = rows
         .iter()
@@ -152,7 +152,7 @@ fn disabled_actions_are_not_offered() {
     let mut list = devices();
     list[1].actions.insert("sftp.browse".into(), action(false));
     list[1].actions.remove("sms.sync");
-    let request = toggle(true, &list, ICON);
+    let request = toggle(true, &list, TUNA.icon);
     let labels: Vec<&str> = items(&request).iter().map(|i| i.label.as_str()).collect();
     assert!(!labels.contains(&"Browse Files"));
     assert!(!labels.contains(&"Messages"));
@@ -161,9 +161,9 @@ fn disabled_actions_are_not_offered() {
 
 #[test]
 fn off_and_empty_states_say_so() {
-    let off = toggle(false, &devices(), ICON);
+    let off = toggle(false, &devices(), TUNA.icon);
     assert_eq!(items(&off)[0].label, "Turn on to connect to devices");
-    let empty = toggle(true, &[], ICON);
+    let empty = toggle(true, &[], TUNA.icon);
     assert_eq!(items(&empty)[0].label, "No available or connected devices");
     assert!(matches!(off, Request::SetToggle { active: false, .. }));
 }
@@ -226,7 +226,7 @@ fn many_devices_stay_within_the_menu_limit() {
             ..base[1].clone()
         })
         .collect();
-    let request = toggle(true, &many, ICON);
+    let request = toggle(true, &many, TUNA.icon);
     assert!(items(&request).len() <= MAX_MENU_ITEMS);
     assert_eq!(items(&request).last().unwrap().label, "Valent Settings");
 }
@@ -286,4 +286,32 @@ fn manifest_parses() {
     assert!(m
         .gnome_uuids
         .contains(&"gsconnect@andyholmes.github.io".to_string()));
+}
+
+#[test]
+fn tunas_build_is_driven_before_upstreams() {
+    let all = |_: &App| true;
+    let none = |_: &App| false;
+    assert_eq!(choose(all, all), Some(TUNA));
+    // Only upstream's runs: drive it, even with Tuna's installed.
+    assert_eq!(choose(|a: &App| *a == UPSTREAM, all), Some(UPSTREAM));
+    // Neither runs: the tile starts the first installed one.
+    assert_eq!(choose(none, |a: &App| *a == UPSTREAM), Some(UPSTREAM));
+    assert_eq!(choose(none, all), Some(TUNA));
+    assert_eq!(choose(none, none), None);
+}
+
+#[test]
+fn both_builds_share_the_api_but_not_the_name() {
+    assert_ne!(TUNA.bus_name, UPSTREAM.bus_name);
+    for app in APPS {
+        // The object path is the bus name as GApplication derives it.
+        assert_eq!(
+            app.object_path,
+            format!("/{}", app.bus_name.replace('.', "/"))
+        );
+        assert_eq!(app.desktop_file, format!("{}.desktop", app.bus_name));
+        assert_eq!(app.icon, format!("{}-symbolic", app.bus_name));
+        assert!(valid_icon_name(app.icon));
+    }
 }

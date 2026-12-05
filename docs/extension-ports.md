@@ -205,7 +205,10 @@ successor to GSConnect. `tuna-ext-valent`
 on GSConnect's, talking only to the public D-Bus surface that Valent's own
 GNOME Shell extension (`valent@andyholmes.ca`) uses:
 
-- **The application.** `ca.andyholmes.Valent` at `/ca/andyholmes/Valent`.
+- **The application.** Tuna's build, `org.tunaos.valent` at
+  `/org/tunaos/valent`, or upstream's, `ca.andyholmes.Valent` at
+  `/ca/andyholmes/Valent`. The tile drives whichever runs, Tuna's first;
+  with neither running, the first installed. Both serve the same API.
   `org.freedesktop.Application` `Activate` starts it, and
   `ActivateAction` runs `quit`, `window` (`"main"` or a device id),
   `share-dialog` or `messages-window`.
@@ -235,8 +238,19 @@ The tile:
 - **Live updates.** Battery, connection and new devices update without
   reopening, from Valent's D-Bus signals.
 
-Off by default in Tuna; Ohio enables it (with Valent preinstalled) in
-place of Dakota's default GSConnect. A user who had GSConnect or Valent's
+Off by default in Tuna; Ohio enables it in place of Dakota's default
+GSConnect, and preinstalls Tuna's Valent build from FlatPark.
+
+**Tuna's Valent build.** tuna-os/valent carries the changes in
+[Valent parity](valent-parity.md) under its own app id,
+`org.tunaos.valent`, as tuna-os/blueshell does, because Flathub's
+`ca.andyholmes.Valent` is upstream's own package. Its releases attach
+the built Flatpak tree, which FlatPark (`registry/org.tunaos.valent`)
+installs as extra-data. Flatpak keys app data on the id, so someone
+moving from Flathub's Valent re-pairs, or copies
+`~/.var/app/ca.andyholmes.Valent/config/valent` and `…/data/valent` to
+the same places under `~/.var/app/org.tunaos.valent/` before its first
+start. A user who had GSConnect or Valent's
 extension enabled under GNOME gets it through `gnome-uuid`.
 
 **Migrating from GSConnect.** Paired devices do not carry over: GSConnect

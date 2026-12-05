@@ -3,7 +3,9 @@
 The owner chose [Valent](https://github.com/andyholmes/valent) over
 GSConnect for phone integration ([extension ports](extension-ports.md#valent-tuna-extension)).
 If Valent lacks something a daily driver needs, Tuna forks it
-(`tuna-os/valent`), builds the feature there, and upstreams it. Small gaps
+(`tuna-os/valent`), builds the feature there, and upstreams it. The fork
+ships as `org.tunaos.valent` from FlatPark
+([Tuna's Valent build](extension-ports.md#valent-tuna-extension)). Small gaps
 that Valent's maintainer is already working on are tracked, not forked.
 
 **Sources.** Checked 2026-12-05 against:

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""A stand-in for Valent (ca.andyholmes.Valent) on the session bus.
+"""A stand-in for Valent on the session bus.
 
 Serves the same public surface Valent's own GNOME Shell extension and
 Tuna's Valent tile use (docs/extension-ports.md, "Valent"):
 
-- org.freedesktop.Application at /ca/andyholmes/Valent: Activate, and
+- org.freedesktop.Application at APP_ID's object path (org.tunaos.valent
+  at /org/tunaos/valent, Tuna's build, unless APP_ID names another, such
+  as upstream's ca.andyholmes.Valent): Activate, and
   ActivateAction for quit, window(s), share-dialog and messages-window;
 - org.freedesktop.DBus.ObjectManager there: two paired devices, "Pixel 8"
   connected with its battery at 64% and charging, "Galaxy Tab"
@@ -16,15 +18,15 @@ Tuna's Valent tile use (docs/extension-ports.md, "Valent"):
 Every activation is appended to LOG as "app NAME [PARAM]" or
 "device ID ACTION". `quit` releases the name and exits, as Valent does.
 
-Usage: tuna-valent-mock.py LOG
+Usage: tuna-valent-mock.py LOG [APP_ID]
 """
 
 import sys
 
 from gi.repository import Gio, GLib
 
-NAME = "ca.andyholmes.Valent"
-PATH = "/ca/andyholmes/Valent"
+NAME = sys.argv[2] if len(sys.argv) > 2 else "org.tunaos.valent"
+PATH = "/" + NAME.replace(".", "/")
 DEVICE_IFACE = "ca.andyholmes.Valent.Device"
 
 XML = """<node>
