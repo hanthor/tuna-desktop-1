@@ -12,20 +12,13 @@ pub struct Decoded {
     pub _objects: Vec<glib::Object>,
 }
 
-/// Whether the actual libglycin-2 is installed. It then stays mapped for
-/// [`decode`], which opens the same library.
-pub fn available() -> bool {
-    // SAFETY: dlopen of a library name; the handle is intentionally kept.
-    !unsafe {
-        libc::dlopen(
-            c"libglycin-2.so.0".as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL,
-        )
-    }
-    .is_null()
-}
-
-pub fn decode(bytes: &[u8]) -> Result<Option<Decoded>, Box<dyn std::error::Error>> {
+/// `prepare` runs once whether the actual libglycin-2 is installed is
+/// known (its argument), before any loader work: the caller's process
+/// limits depend on it.
+pub fn decode(
+    bytes: &[u8],
+    prepare: impl FnOnce(bool) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<Option<Decoded>, Box<dyn std::error::Error>> {
     type New = unsafe extern "C" fn(*mut gio::ffi::GInputStream) -> *mut glib::gobject_ffi::GObject;
     type Formats = unsafe extern "C" fn(*mut glib::gobject_ffi::GObject, u32);
     type Load = unsafe extern "C" fn(
@@ -51,6 +44,7 @@ pub fn decode(bytes: &[u8]) -> Result<Option<Decoded>, Box<dyn std::error::Error
             c"libglycin-2.so.0".as_ptr(),
             libc::RTLD_NOW | libc::RTLD_LOCAL,
         );
+        prepare(!library.is_null())?;
         if library.is_null() {
             // A modern GdkPixbuf must not silently switch to the old module.
             let minor =

@@ -3064,12 +3064,13 @@ gnome_xml_wallpaper_gate() {
         while :; do
             scrot -o "$ARTIFACTS/01e-gnome-xml-$1.png" >/dev/null
             near_rgb=$(px "$ARTIFACTS/01e-gnome-xml-$1.png" 10 $((HEIGHT - 10)))
-            # shellcheck disable=SC2086 # three RGB channels
-            set -- "$1" "$2" "$3" "$4" "$5" $near_rgb
-            if [ $# -eq 8 ] &&
-                [ $(($6 > $2 ? $6 - $2 : $2 - $6)) -le "$5" ] &&
-                [ $(($7 > $3 ? $7 - $3 : $3 - $7)) -le "$5" ] &&
-                [ $(($8 > $4 ? $8 - $4 : $4 - $8)) -le "$5" ]; then
+            read -r near_r near_g near_b near_extra <<RGB
+$near_rgb
+RGB
+            if [ -n "$near_b" ] && [ -z "$near_extra" ] &&
+                [ $((near_r > $2 ? near_r - $2 : $2 - near_r)) -le "$5" ] &&
+                [ $((near_g > $3 ? near_g - $3 : $3 - near_g)) -le "$5" ] &&
+                [ $((near_b > $4 ? near_b - $4 : $4 - near_b)) -le "$5" ]; then
                 return 0
             fi
             [ "$(date +%s)" -ge "$end" ] && return 1

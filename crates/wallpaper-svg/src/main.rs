@@ -97,10 +97,7 @@ fn main() {
     }
 }
 
-/// `identity` selects the receipt mode: it decodes only a fixed built-in
-/// document, then hashes every configured font file, whose CPU cost scales
-/// with the installed fonts rather than with untrusted input.
-fn limits(identity: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn limits() -> Result<(), Box<dyn std::error::Error>> {
     // Bind the helper to its caller. Actual Glycin/bwrap binds its monitor
     // and PID-namespace child with --die-with-parent; other native paths use
     // PDEATHSIG. Killing our helper tears down those owned descendants too.
@@ -111,17 +108,19 @@ fn limits(identity: bool) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("caller lifecycle unavailable".into());
     }
-    // RLIMIT_AS below bounds address space, not use: glibc reserves a 64 MiB
-    // arena per allocating thread, and librsvg's filter threads (one per CPU)
-    // alone exhausted 1 GiB on a 12-thread machine rendering Bluefin's
-    // November wallpaper, which needs about 220 MB. Two arenas keep the
-    // reservation proportionate before any loader thread exists.
-    // SAFETY: plain glibc tunable, set while this process is single-threaded.
-    unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-    }
+    bound(&[(libc::RLIMIT_CORE, 0, 0), (libc::RLIMIT_NOFILE, 128, 128)])
+}
+
+/// The address-space and CPU bounds, once whether Glycin decodes is known.
+/// The caller starts this helper with MALLOC_ARENA_MAX=2: RLIMIT_AS bounds
+/// address space, not use, and glibc's 64 MiB arena per allocating thread
+/// (librsvg's filter threads, one per CPU) alone exhausted 1 GiB on a
+/// 12-thread machine rendering Bluefin's November wallpaper (about 220 MB).
+/// `identity` selects the receipt mode: it decodes only a fixed built-in
+/// document, then hashes every configured font file, whose CPU cost scales
+/// with the installed fonts rather than with untrusted input.
+fn loader_limits(identity: bool, glycin: bool) -> Result<(), Box<dyn std::error::Error>> {
     let cpu = if identity { 60 } else { 4 };
-    let mut bounds = vec![(libc::RLIMIT_CORE, 0, 0), (libc::RLIMIT_NOFILE, 128, 128)];
     // Glycin decodes in its own sandboxed loader process, which inherits
     // this process's limits and bounds its memory itself, as for GNOME
     // Shell; the caller's wall-time bound kills this process group, and
@@ -130,11 +129,19 @@ fn limits(identity: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Bluefin's 5652x3000 November SVG, and the 4 s CPU cap killed its
     // many-threaded loaders mid-decode (zbus i/o error) on an 18-thread
     // laptop. Without Glycin, the loader runs in this process: keep both.
-    if !modern::available() {
-        bounds.push((libc::RLIMIT_AS, 1024 * 1024 * 1024, 1024 * 1024 * 1024));
-        bounds.push((libc::RLIMIT_CPU, cpu, cpu + 1));
+    if glycin {
+        return Ok(());
     }
-    for (resource, soft, hard) in bounds {
+    bound(&[
+        (libc::RLIMIT_AS, 1024 * 1024 * 1024, 1024 * 1024 * 1024),
+        (libc::RLIMIT_CPU, cpu, cpu + 1),
+    ])
+}
+
+fn bound(
+    bounds: &[(libc::__rlimit_resource_t, libc::rlim_t, libc::rlim_t)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for &(resource, soft, hard) in bounds {
         let limit = libc::rlimit {
             rlim_cur: soft,
             rlim_max: hard,
@@ -150,7 +157,7 @@ fn limits(identity: bool) -> Result<(), Box<dyn std::error::Error>> {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let argument = std::env::args().nth(1);
     let identity = matches!(argument.as_deref(), Some("--identity" | "--receipt"));
-    limits(identity)?;
+    limits()?;
     let mut bytes = Vec::new();
     if identity {
         // Exercise the actual font/text path so the receipt includes its loaded
@@ -164,7 +171,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("input bound".into());
         }
     }
-    let decoded = modern::decode(&bytes)?;
+    let decoded = modern::decode(&bytes, |glycin| loader_limits(identity, glycin))?;
     let (pixbuf, intrinsic) = if let Some(decoded) = decoded.as_ref() {
         (decoded.pixbuf.clone(), decoded.intrinsic)
     } else {

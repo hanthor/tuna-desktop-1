@@ -70,6 +70,9 @@ fn exchange(bytes: &[u8], maximum: usize) -> Option<Vec<u8>> {
     let mut command = Command::new(helper_path()?);
     command
         .process_group(0)
+        // Two glibc arenas keep the helper's address space proportionate to
+        // its use under its 1 GiB RLIMIT_AS (tuna-wallpaper-svg's limits).
+        .env("MALLOC_ARENA_MAX", "2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
