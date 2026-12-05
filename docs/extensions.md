@@ -203,10 +203,14 @@ the owner's executable and `argv[0]`, so `tailscale systray` matches
 | `revoked-capabilities` (`a{sas}`) | Id to the capabilities taken back. A running extension restarts without them at once |
 | `gnome-migrated` (`b`) | Set after the one-time import below |
 
-On first start the shell reads GNOME Shell's
-`/org/gnome/shell/enabled-extensions` from dconf, if the user ever set
-it. An extension that lists a `gnome-uuid` is then enabled exactly when
-the user had that GNOME extension enabled.
+On first start the shell reads GNOME Shell's `enabled-extensions`, but
+only a list the user set. An extension that lists a `gnome-uuid` is then
+enabled exactly when the user had that GNOME extension enabled. An
+image's own default list (a gschema override or system dconf) is the
+image's choice, not the user's, and is ignored, as the dock ignores it.
+An image enables Tuna extensions through `org.tuna.shell.extensions`
+instead. Tuna Desktop itself enables none, as GNOME enables no
+extension.
 
 `tuna-extensions` (Extensions in the app grid) lists the installed
 extensions with what each may do. It turns them on and off, revokes
