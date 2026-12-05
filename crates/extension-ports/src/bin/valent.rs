@@ -152,7 +152,7 @@ fn main() -> io::Result<()> {
                 // Valent opens its own windows: it runs with the
                 // session's display, which an extension lacks.
                 if let Some(command) = valent::command(&devices, &item) {
-                    if let Err(e) = valent::run(&bus, &command) {
+                    if let Err(e) = valent::run_with_fallback(&bus, &command) {
                         eprintln!("tuna-ext-valent: {item}: {e}");
                     }
                 }

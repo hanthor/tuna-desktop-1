@@ -377,9 +377,16 @@ pub enum Command {
 
 /// The command for menu row `item`, given the devices the menu showed.
 pub fn command(devices: &[Device], item: &str) -> Option<Command> {
-    if item == PAIR_ITEM || item == SETTINGS_ITEM {
-        // Pairing and preferences live in the main window; Valent
-        // exports no preferences action (docs/valent-parity.md).
+    if item == SETTINGS_ITEM {
+        // tuna-os/valent's app.preferences; stock Valent has none, so
+        // `run_with_fallback` opens the main window instead.
+        return Some(Command::App {
+            action: "preferences",
+            param: None,
+        });
+    }
+    if item == PAIR_ITEM {
+        // Pairing lives in the main window.
         return Some(Command::App {
             action: "window",
             param: Some("main".into()),
@@ -535,6 +542,25 @@ pub fn run(bus: &gio::DBusConnection, command: &Command) -> Result<(), glib::Err
         )
         .map(|_| ()),
         Command::App { action, param } => app_action(bus, action, param.as_deref()),
+    }
+}
+
+/// [`run`], and when Valent lacks `app.preferences` (stock Valent; the
+/// tuna-os fork adds it), open its main window, where its preferences are.
+pub fn run_with_fallback(bus: &gio::DBusConnection, command: &Command) -> Result<(), glib::Error> {
+    match run(bus, command) {
+        Err(_)
+            if matches!(
+                command,
+                Command::App {
+                    action: "preferences",
+                    ..
+                }
+            ) =>
+        {
+            app_action(bus, "window", Some("main"))
+        }
+        result => result,
     }
 }
 

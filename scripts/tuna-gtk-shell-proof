@@ -3219,6 +3219,7 @@ valent_gate() {
     valent_press "Pixel 8, 64% (charging)" "app window phone"
     valent_press "Galaxy Tab, Disconnected" "app window tablet"
     valent_press "Pair New Device…" "app window main"
+    valent_press "Valent Settings" "app preferences"
     # The tile itself stops the service, and the tile says so.
     valent_press "Valent" "app quit"
     for _ in $(seq 1 20); do

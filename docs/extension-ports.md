@@ -229,8 +229,9 @@ The tile:
 - **Per-device actions.** Under each connected device: Ring, Send Files…,
   Share Clipboard, Messages, Browse Files and Ping. Each is offered only
   while the device enables it.
-- **Footer.** Pair New Device… and Valent Settings. Valent exports no
-  preferences action, so both open its main window.
+- **Footer.** Pair New Device… opens Valent's main window. Valent
+  Settings uses `app.preferences`. The tuna-os fork adds that action;
+  with stock Valent, which lacks it, the main window opens instead.
 - **Live updates.** Battery, connection and new devices update without
   reopening, from Valent's D-Bus signals.
 
