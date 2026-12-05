@@ -243,11 +243,12 @@ GSConnect, and preinstalls Tuna's Valent build from FlatPark.
 
 **Tuna's Valent build.** tuna-os/valent carries the changes in
 [Valent parity](valent-parity.md) under its own app id,
-`org.tunaos.valent`, as tuna-os/blueshell does, because Flathub's
-`ca.andyholmes.Valent` is upstream's own package. Its releases attach
+`org.tunaos.valent`, as tuna-os/blueshell does, because
+`ca.andyholmes.Valent` is upstream's own nightly Flatpak (Valent is not
+on Flathub). Its releases attach
 the built Flatpak tree, which FlatPark (`registry/org.tunaos.valent`)
 installs as extra-data. Flatpak keys app data on the id, so someone
-moving from Flathub's Valent re-pairs, or copies
+moving from upstream's nightly Valent re-pairs, or copies
 `~/.var/app/ca.andyholmes.Valent/config/valent` and `…/data/valent` to
 the same places under `~/.var/app/org.tunaos.valent/` before its first
 start. A user who had GSConnect or Valent's

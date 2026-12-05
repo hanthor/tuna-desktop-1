@@ -9,7 +9,7 @@
 //! - the application at its object path: `org.tunaos.valent` at
 //!   `/org/tunaos/valent` for Tuna's build (tuna-os/valent, from
 //!   FlatPark), `ca.andyholmes.Valent` at `/ca/andyholmes/Valent` for
-//!   upstream's (Flathub); see [`App`]
+//!   upstream's (its own nightly Flatpak); see [`App`]
 //!   (`org.freedesktop.Application`: `Activate` starts it,
 //!   `ActivateAction("quit")` stops it, `ActivateAction("window", <id>)`
 //!   opens the main window (`"main"`) or a device's page,
@@ -56,7 +56,7 @@ pub const TUNA: App = App {
     icon: "org.tunaos.valent-symbolic",
 };
 
-/// Upstream's build (Flathub's `ca.andyholmes.Valent`).
+/// Upstream's build (its nightly Flatpak, `ca.andyholmes.Valent`).
 pub const UPSTREAM: App = App {
     bus_name: "ca.andyholmes.Valent",
     object_path: "/ca/andyholmes/Valent",
