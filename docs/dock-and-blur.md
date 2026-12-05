@@ -30,7 +30,9 @@ gsettings set org.gnome.shell enabled-extensions "['dash-to-dock@micxgx.gmail.co
 
 `ubuntu-dock@ubuntu.com` in `enabled-extensions` counts too. The extension
 listed in `disabled-extensions`, or `disable-user-extensions` set, does not
-turn it on; `enabled` always does.
+turn it on; `enabled` always does. Only a list the user set counts: an image whose GNOME
+session enables Dash to Dock by default (TunaOS Marlin, Ubuntu) leaves the
+Tuna session without a dock until the user turns it on.
 
 ### Settings
 
