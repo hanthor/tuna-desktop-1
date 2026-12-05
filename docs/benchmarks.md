@@ -42,9 +42,8 @@ Dakota's extensions and Tuna both open the overview at login, while Dakota
 with its extensions does not, so before each phase the workload presses
 Escape twice, a second apart (from the app grid, the first goes back to the
 window picker; on the desktop, Escape does nothing). The host takes a
-`start-<phase>` screendump right after, and GNOME's
-`org.gnome.Shell.OverviewActive` is recorded where the shell exports it
-(Tuna does not).
+`start-<phase>` screendump right after, and `org.gnome.Shell.OverviewActive`
+(which GNOME Shell and Tuna both export) is recorded before every phase.
 
 Both desktops use the same keys: Tuna implements GNOME's overlay key and
 `toggle-application-view` from the same gsettings. An idle and suspend
@@ -197,6 +196,37 @@ Read the numbers with these in mind:
   compare whole systems; the VM A/B isolates the desktop.
 
 ## Results
+
+### VM, 2026-12-05
+
+Run [47489491938](https://github.com/tuna-os/tuna-desktop/actions/runs/47489491938)
+(artifact `bench-vs-gnome-47489491938`): three interleaved runs of each
+variant, KVM on GitHub-hosted ubuntu-26.04, 4 vCPUs and 8 GiB, llvmpipe at
+1920×1080. Images `ghcr.io/projectbluefin/dakota@sha256:648cb3bc…` and
+`ghcr.io/tuna-os/ohio@sha256:93729f20…`. Median (min–max); every run mapped
+10/10 windows, the editor received 580/580 typed characters, and every
+phase started with the overview closed.
+
+| | Dakota GNOME (default extensions) | Dakota GNOME (no extensions) | Ohio Tuna |
+|---|---|---|---|
+| Start-up s | 2.11 (1.99–2.17) | 2.14 (2.09–2.32) | 1.06 (1.04–1.15) |
+| Desktop PSS MiB (idle) | 480 (479–483) | 405 (404–406) | 264 (264–267) |
+| Desktop RSS MiB | 663 (661–666) | 583 (582–584) | 310 (310–314) |
+| Desktop USS MiB | 427 (426–430) | 350 (349–351) | 255 (255–258) |
+| Desktop PSS after workload MiB | 487 (486–488) | 410 (408–411) | 333 (328–333) |
+| Session PSS MiB | 811 (810–814) | 710 (708–710) | 471 (467–472) |
+| System used MiB | 1716 (1711–1744) | 1604 (1599–1610) | 1391 (1388–1393) |
+| Desktop CPU-s, idle1 (300 s) | 0.13 (0.12–0.13) | 0.20 (0.19–0.20) | 1.30 (1.26–1.31) |
+| Desktop CPU-s, overview (50 cycles) | 17.35 (17.12–17.38) | 9.85 (9.83–9.90) | 38.83 (37.78–38.92) |
+| Desktop CPU-s, windows (10) | 3.70 (3.68–3.75) | 2.01 (1.97–2.02) | 3.03 (2.95–3.10) |
+| Desktop CPU-s, app grid (5 cycles) | 1.60 (1.57–1.62) | 1.81 (1.79–1.82) | 5.04 (5.02–5.20) |
+| Desktop CPU-s, typing (60 s) | 4.23 (4.09–4.40) | 3.15 (2.98–3.27) | 4.15 (4.02–4.18) |
+| Desktop CPU-s, idle2 (300 s) | 0.26 (0.24–0.27) | 0.20 (0.19–0.20) | 1.66 (1.63–1.72) |
+| Desktop wakeups/s, idle1 | 1.8 (1.0–2.1) | 1.7 (1.7–1.7) | 9.4 (9.3–9.4) |
+| powertop system wakeups/s, idle1 | 73 (72–73) | 72 (72–72) | 73 (73–74) |
+
+The full report, with system CPU per phase and wakeups in every phase, is in
+that run's job summary.
 
 The latest VM results are in the job summary of the most recent
 [bench-vs-gnome run](https://github.com/tuna-os/tuna-desktop/actions/workflows/bench-vs-gnome.yml);
