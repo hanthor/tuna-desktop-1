@@ -43,9 +43,10 @@
 //! `SessionOver`, then `EndSession(flags)` to every client (forceful
 //! after the dialog, as `handle_end_session_dialog_confirmation` sets
 //! `logout_mode = FORCE`) and a wait of up to ten seconds for all their
-//! `EndSessionResponse`s, then, for a logout, `Stop`; only then is logind
-//! or the compositor's exit asked. A power off or restart sends no `Stop`
-//! (see `ClientsHandle::end_and_perform`). While the session ends `IsSessionRunning` is
+//! `EndSessionResponse`s, then `Stop`; only then is the compositor's exit
+//! asked. Only a logout runs these phases: a power off or restart keeps
+//! the `QueryEndSession` round and leaves the rest to logind (see
+//! `really_ends`). While the session ends `IsSessionRunning` is
 //! false and `RegisterClient` fails `NotInRunning`. `Initialized`
 //! (gnome-session-ctl `--signal-init`, from
 //! `gnome-session-initialized.target`) moves the session from
@@ -381,14 +382,23 @@ struct Manager {
     ends: Ends,
 }
 
-/// Whether carrying out `EndSession` really ends this session: a logout
-/// always does; a power off or restart only when logind's session is
-/// ours (the nested preview's is the host's, and nothing is sent there).
-/// Only a real end runs the clients through `EndSession` and `Stop`.
+/// Whether carrying out `EndSession` ends this session here and now, and
+/// so runs the clients through gnome-session's END_SESSION and EXIT
+/// phases (`EndSession`, then `Stop`) first.
 type Ends = Arc<dyn Fn(EndSession) -> bool + Send + Sync>;
 
+/// Only a logout: the compositor, the session leader, ends itself right
+/// after the phases. gnome-session runs them before a power off or
+/// restart as well, but then quits whatever logind answers
+/// (`gsm_manager_quit`). Tuna's manager is the compositor, which stays up
+/// until logind takes the session down, so after a refused power off
+/// (or a proof's stub logind) the session would carry on with the
+/// clients' answers already acted on: at-spi2-registryd quits on
+/// `EndSession` and at-spi-bus-launcher on `Stop`, taking the
+/// accessibility stack with them. A power off or restart keeps the
+/// `QueryEndSession` round before the dialog; logind stops the rest.
 fn really_ends(kind: EndSession) -> bool {
-    kind == EndSession::Logout || logind_session_is_ours()
+    kind == EndSession::Logout
 }
 
 type Answers = Arc<Mutex<HashMap<String, (bool, String)>>>;
@@ -1290,12 +1300,11 @@ impl ClientsHandle {
     /// `do_phase_end_session`, `on_client_end_session_response`,
     /// `do_phase_exit`): `SessionOver`, then `EndSession(flags)` to every
     /// registered client and a wait for all their `EndSessionResponse`s
-    /// (at most [`END_SESSION_TIMEOUT`]), then, when `stop`, `Stop` to
-    /// every client. The caller ends the session afterwards
-    /// (`gsm_manager_quit`). Returns the phase it left, or `None` when the
-    /// session is already ending (`handle_end_session_dialog_confirmation`
-    /// then does nothing).
-    async fn end_phases(&self, flags: u32, stop: bool) -> Option<u8> {
+    /// (at most [`END_SESSION_TIMEOUT`]), then `Stop` to every client.
+    /// The caller ends the session afterwards (`gsm_manager_quit`).
+    /// Returns the phase it left, or `None` when the session is already
+    /// ending (`handle_end_session_dialog_confirmation` then does nothing).
+    async fn end_phases(&self, flags: u32) -> Option<u8> {
         let prior = [PHASE_INITIALIZATION, PHASE_RUNNING]
             .into_iter()
             .find(|&from| {
@@ -1352,9 +1361,7 @@ impl ClientsHandle {
             }
         }
         self.phase.store(PHASE_EXIT, Ordering::Release);
-        if stop {
-            self.notify("Stop", flags).await;
-        }
+        self.notify("Stop", flags).await;
         Some(prior)
     }
 
@@ -1362,22 +1369,13 @@ impl ClientsHandle {
     /// phases first when the end is real, then the performer. A session
     /// still here once the performer returns (logind refused, or the
     /// logout's SIGTERM is under way) goes back to the phase it left.
-    ///
-    /// `Stop` goes out only for a logout, whose SIGTERM follows at once.
-    /// gnome-session also stops its clients before a power off or
-    /// restart, but then quits whatever logind answers (`gsm_manager_quit`).
-    /// Tuna's manager is the compositor, which stays up until logind takes
-    /// the session down, so a `Stop` there would leave a running session
-    /// without its daemons (at-spi-bus-launcher quits on `Stop`, taking
-    /// the accessibility bus with it) whenever logind does not go through.
-    /// systemd stops the daemons with the user session instead.
     async fn end_and_perform(&self, kind: EndSession, flags: u32) {
         let perform = self.perform.clone();
         if !(self.ends)(kind) {
             off_executor(move || perform(Act::End(kind))).await;
             return;
         }
-        let Some(prior) = self.end_phases(flags, kind == EndSession::Logout).await else {
+        let Some(prior) = self.end_phases(flags).await else {
             return;
         };
         off_executor(move || perform(Act::End(kind))).await;
@@ -1528,7 +1526,7 @@ fn serve_with(
         Hooks {
             policy,
             perform,
-            ends: Arc::new(|_| true),
+            ends: Arc::new(really_ends),
             end_timeout: END_SESSION_TIMEOUT,
         },
     )
@@ -2330,22 +2328,14 @@ mod tests {
         assert!(opened.lock().unwrap()[1].3.is_empty());
         answer(&shell, "ConfirmedReboot");
         reboot.join().unwrap().unwrap();
-        wait_until("EndSession", || {
-            seen.lock().unwrap().iter().any(|m| m == "EndSession")
-        });
         assert_eq!(*performed.lock().unwrap(), [Act::End(EndSession::Reboot)]);
-        // The cancelled request never ended the client's session; the
-        // confirmed restart ran gnome-session's END_SESSION phase, with no
-        // Stop: logind, not the manager, takes the daemons down.
+        // The confirmed restart asked the client before the dialog and
+        // leaves the rest to logind: no EndSession (at-spi2-registryd
+        // quits on it) and no Stop.
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             *seen.lock().unwrap(),
-            [
-                "QueryEndSession",
-                "CancelEndSession",
-                "QueryEndSession",
-                "EndSession"
-            ]
+            ["QueryEndSession", "CancelEndSession", "QueryEndSession"]
         );
 
         // Unregistering stops the questions.
@@ -2433,13 +2423,14 @@ mod tests {
                         .unwrap();
                 let manager = proxy(&late, PATH, "org.gnome.SessionManager");
                 let running: bool = zbus::block_on(manager.call("IsSessionRunning", &())).unwrap();
-                let refused = error_name(
-                    zbus::block_on(manager.call::<_, _, zbus::OwnedObjectPath>(
-                        "RegisterClient",
-                        &("org.example.Late", ""),
-                    ))
-                    .map(|_| ()),
-                );
+                // A power off leaves the session running; a logout does not.
+                let refused = match zbus::block_on(manager.call::<_, _, zbus::OwnedObjectPath>(
+                    "RegisterClient",
+                    &("org.example.Late", ""),
+                )) {
+                    Ok(_) => String::from("registered"),
+                    Err(e) => error_name(Err(e)),
+                };
                 performed
                     .lock()
                     .unwrap()
@@ -2456,7 +2447,7 @@ mod tests {
             Hooks {
                 policy: Arc::new(|| (false, true)),
                 perform,
-                ends: Arc::new(|_| true),
+                ends: Arc::new(really_ends),
                 end_timeout: timeout,
             },
         )
@@ -2540,31 +2531,30 @@ mod tests {
         assert!(!announced.lock().unwrap().iter().any(|m| m == "SessionOver"));
         assert!(performed.lock().unwrap().is_empty());
 
-        // Power Off… confirmed: the daemons end their session, but no
-        // Stop: the compositor stays up until logind takes the session
-        // down, and a Stop would leave it running without its daemons
-        // when logind does not go through (here it never does).
+        // Power Off… confirmed: the daemons were asked before the dialog;
+        // no EndSession or Stop, since the compositor stays up until
+        // logind takes the session down, and the session would otherwise
+        // carry on without them when logind does not go through (here it
+        // never does).
         let shutdown = call_in_thread(&bus, "Shutdown", None);
         wait_until("Shutdown's dialog", || opened.lock().unwrap().len() == 2);
         answer(&shell, "ConfirmedShutdown");
         wait_until("the power off", || performed.lock().unwrap().len() == 1);
         shutdown.join().unwrap().unwrap();
-        assert_eq!(
-            performed.lock().unwrap()[0].0,
-            Act::End(EndSession::Shutdown)
-        );
+        {
+            let (act, _, was_running, late) = performed.lock().unwrap()[0].clone();
+            assert_eq!(act, Act::End(EndSession::Shutdown));
+            // logind is asked from a running session that still takes clients.
+            assert!(was_running);
+            assert_eq!(late, "registered");
+        }
         wait_until("the session running again", running);
         std::thread::sleep(Duration::from_millis(200));
         for heard in [&power, &silent] {
             assert_eq!(
                 members(heard),
-                [
-                    "QueryEndSession",
-                    "CancelEndSession",
-                    "QueryEndSession",
-                    "EndSession"
-                ],
-                "a power off stops no daemon"
+                ["QueryEndSession", "CancelEndSession", "QueryEndSession"],
+                "a power off ends no daemon's session"
             );
         }
 
@@ -2592,14 +2582,13 @@ mod tests {
                     ("QueryEndSession", Some(0)),
                     ("CancelEndSession", None),
                     ("QueryEndSession", Some(0)),
-                    ("EndSession", Some(END_FLAG_FORCEFUL)),
                     ("QueryEndSession", Some(0)),
                     ("EndSession", Some(END_FLAG_FORCEFUL)),
                     ("Stop", None),
                 ]
             );
             // Stop waited for the answers: the silent daemon's timeout.
-            let waited = heard[6].2.duration_since(heard[5].2);
+            let waited = heard[5].2.duration_since(heard[4].2);
             assert!(waited >= timeout, "Stop after {waited:?}");
             assert!(
                 waited < timeout + Duration::from_secs(2),
@@ -2609,7 +2598,7 @@ mod tests {
         assert!(announced.lock().unwrap().iter().any(|m| m == "SessionOver"));
         let (act, at, was_running, refused) = performed.lock().unwrap()[1].clone();
         assert_eq!(act, Act::End(EndSession::Logout));
-        assert!(at >= power.lock().unwrap()[5].2 + timeout);
+        assert!(at >= power.lock().unwrap()[4].2 + timeout);
         // While the session ends, it is not running and takes no clients.
         assert!(!was_running);
         assert_eq!(refused, "org.gnome.SessionManager.NotInRunning");
