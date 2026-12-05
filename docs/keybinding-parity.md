@@ -92,8 +92,8 @@ At session start, before grabbing anything, the shell restores them once
   extension's nor Mutter's schema needs to be installed. A key that cannot
   be read yet is not recorded and is tried again next session.
 - It runs in the shell rather than an Ohio user unit: Tuna Desktop knows
-  which extensions it replaces (see the extension port plan,
-  `docs/extension-ports.md` ([#1504](https://github.com/tuna-os/tuna-desktop/pull/1504)), which maps Tiling Shell to
+  which extensions it replaces (see
+  the extension port plan in [#1504](https://github.com/tuna-os/tuna-desktop/pull/1504), which maps Tiling Shell to
   Tuna's tiling and scroll mode), it runs on every distribution, and it
   runs before the keys are grabbed. Proof: G-EXT-RESTORE.
 
