@@ -10369,6 +10369,16 @@ WWW_DESKTOP
     gsd_custom_marker="$GSD_DIR/custom-terminal-ran"
     gsd_custom_path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/
     gsd_custom="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$gsd_custom_path"
+    # gnome-settings-daemon before 49 has its own `terminal` launcher key
+    # on Ctrl+Alt+T, which GNOME 51 dropped; it would take the chord
+    # first. Unbind it where the host's daemon still has it.
+    gsd_old_terminal=""
+    if gsettings range org.gnome.settings-daemon.plugins.media-keys terminal >/dev/null 2>&1; then
+        gsd_old_terminal=1
+        gsettings set org.gnome.settings-daemon.plugins.media-keys terminal "[]"
+        gsettings set org.gnome.settings-daemon.plugins.media-keys terminal-static "[]" 2>/dev/null || true
+        sleep 1
+    fi
     gsettings set "$gsd_custom" name 'Terminal'
     gsettings set "$gsd_custom" command "touch $gsd_custom_marker"
     gsettings set "$gsd_custom" binding '<Control><Alt>t'
@@ -10378,6 +10388,10 @@ WWW_DESKTOP
     gsd_until 10 test -e "$gsd_custom_marker" ||
         fail G-GSD-CUSTOM "Ctrl+Alt+T did not run the custom shortcut's command"
     gsettings reset org.gnome.settings-daemon.plugins.media-keys custom-keybindings
+    if [ -n "$gsd_old_terminal" ]; then
+        gsettings reset org.gnome.settings-daemon.plugins.media-keys terminal
+        gsettings reset org.gnome.settings-daemon.plugins.media-keys terminal-static 2>/dev/null || true
+    fi
     pass G-GSD-CUSTOM "Bluefin's Ctrl+Alt+T custom shortcut runs its command through gsd-media-keys' grab"
 
     gsd_sink_held="$(real_volume @DEFAULT_AUDIO_SINK@)"
