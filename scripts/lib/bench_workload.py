@@ -37,6 +37,7 @@ processes.json (per-process memory at the end of each phase).
 """
 import argparse
 import fcntl
+import itertools
 import json
 import os
 import pwd
@@ -795,15 +796,81 @@ def phase_idle(ctx):
     return {"powertop": powertop_summary(csv, names)}
 
 
+class Flips:
+    """Completed page flips (KMS frames presented), from the kernel's
+    drm_vblank_event_delivered tracepoint: every driver sends one per
+    flip event, virtio-gpu included, whatever the desktop. Counted from
+    the trace buffer, so the number is the same for GNOME and Tuna and
+    needs nothing inside either. None where tracefs is unavailable."""
+
+    EVENT = "drm/drm_vblank_event_delivered"
+
+    def __init__(self):
+        self.root = next((Path(p) for p in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+                          if Path(p, "events", self.EVENT).is_dir()), None)
+        if self.root is None:
+            return
+        try:
+            (self.root / "buffer_size_kb").write_text("8192\n")
+            (self.root / "events" / self.EVENT / "enable").write_text("1\n")
+            (self.root / "tracing_on").write_text("1\n")
+            (self.root / "trace").write_text("")
+        except OSError:
+            self.root = None
+
+    def count(self):
+        if self.root is None:
+            return None
+        try:
+            text = (self.root / "trace").read_text(errors="replace")
+        except OSError:
+            return None
+        return text.count("drm_vblank_event_delivered")
+
+    def close(self):
+        if self.root is not None:
+            try:
+                (self.root / "events" / self.EVENT / "enable").write_text("0\n")
+            except OSError:
+                pass
+
+
+def flips_per_transition(ctx, step):
+    """Run step(i) for each transition, returning the flips each took."""
+    counts = []
+    before = ctx.flips.count()
+    for i in itertools.count():
+        if not step(i):
+            break
+        after = ctx.flips.count()
+        counts.append(None if before is None or after is None else after - before)
+        before = after
+    return counts
+
+
+def flip_stats(counts):
+    known = [c for c in counts if c is not None]
+    if not known:
+        return {}
+    known.sort()
+    return {"flips_per_transition": counts,
+            "flips_per_transition_median": known[len(known) // 2],
+            "flips_per_transition_max": known[-1]}
+
+
 def phase_overview(ctx):
-    for i in range(ctx.args.overview_cycles):
+    def step(i):
+        # Even steps open the overview, odd steps close it; each counts
+        # the flips of one transition (and the still second after it).
+        if i >= 2 * ctx.args.overview_cycles:
+            return False
         ctx.input.combo("super")
         time.sleep(1.0)
         if i == 0:
             shot("overview-open")
-        ctx.input.combo("super")
-        time.sleep(1.0)
-    return {"cycles": ctx.args.overview_cycles}
+        return True
+    counts = flips_per_transition(ctx, step)
+    return {"cycles": ctx.args.overview_cycles, **flip_stats(counts)}
 
 
 def phase_windows(ctx):
@@ -822,6 +889,7 @@ def phase_windows(ctx):
 
 
 def phase_appgrid(ctx):
+    before = ctx.flips.count()
     for i in range(ctx.args.appgrid_cycles):
         ctx.input.combo("super+a")
         time.sleep(1.5)
@@ -836,7 +904,9 @@ def phase_appgrid(ctx):
             time.sleep(0.6)
         ctx.input.combo("super+a")
         time.sleep(1.5)
-    return {"cycles": ctx.args.appgrid_cycles}
+    after = ctx.flips.count()
+    flips = None if before is None or after is None else after - before
+    return {"cycles": ctx.args.appgrid_cycles, "flips": flips}
 
 
 def phase_typing(ctx):
@@ -1104,6 +1174,9 @@ def main():
         summary["checks"]["overview_active_at_settle"] = overview_active(ctx)
         processes = {}
         ctx.sampler = sampler
+        ctx.flips = Flips()
+        summary["meta"]["flips_source"] = ("tracefs drm_vblank_event_delivered" if ctx.flips.root
+                                           else "unavailable")
         for name in phases:
             ctx.phase = name
             sampler.phase = name
@@ -1111,8 +1184,12 @@ def main():
             before = ensure_desktop(ctx)
             shot(f"start-{name}")
             a = sampler.snapshot()
+            flips_before = ctx.flips.count()
             extra = PHASE_FN[name](ctx)
             b = sampler.snapshot()
+            flips_after = ctx.flips.count()
+            if flips_before is not None and flips_after is not None:
+                extra = {**(extra or {}), "flips_total": flips_after - flips_before}
             phase = summarise(name, a, b, sampler.rows, extra, sampler)
             phase["screensaver_active"] = ctx.apps.screensaver_active()
             phase["overview_active_at_start"] = before
@@ -1122,6 +1199,7 @@ def main():
                   f"pss {phase['desktop']['pss_mib']} MiB wakeups/s {phase['desktop'].get('wakeups_per_s')}",
                   flush=True)
         sampler.phase = "done"
+        ctx.flips.close()
         (args.out / "processes.json").write_text(json.dumps(processes, indent=1))
         summary["complete"] = True
     except KeyboardInterrupt:

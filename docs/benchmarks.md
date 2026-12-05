@@ -71,6 +71,7 @@ Per phase, in `summary.json`:
 | System: MemAvailable, used memory (MemTotal − MemAvailable), busy CPU-seconds and utilisation, interrupts and context switches per second | `/proc/meminfo`, `/proc/stat` |
 | Desktop wakeups per second | voluntary context switches summed over every thread (`/proc/PID/task/*/status`): each voluntary sleep ends in one wakeup. Works on any kernel; GNOME OS has no tracefs hist triggers and no `perf` |
 | powertop wakeups per second, desktop and whole system | `powertop --csv` over the middle of each idle phase where powertop is installed (GNOME OS has it), saved as `powertop-idle*.csv` |
+| Presented frames (page flips) per overview transition and per phase | the kernel's `drm_vblank_event_delivered` tracepoint, read from the tracefs trace buffer: one event per completed page flip on any driver (virtio-gpu included), so GNOME and Tuna are counted the same way and a desktop that renders faster than the display rate shows it (#1542). `None` in `summary.json` where tracefs or the event is unavailable |
 | Start-up | from the logind session's creation (GDM login) to `graphical-session.target` active in the user's manager; also each desktop unit's own time |
 | Power (`--power`, hardware only) | `/sys/class/powercap/intel-rapl:*/energy_uj` (package, core, uncore, psys) and the battery's `power_now` (or `current_now × voltage_now`) and `energy_now`, every second |
 

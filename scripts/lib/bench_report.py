@@ -180,6 +180,24 @@ def main():
         rows.append([NAMES.get(v, v)] + [metric(v, ("phase:" + p, "desktop", "wakeups_per_s"), 0) for p in PHASES])
     out += ["", "Desktop wakeups/s in every phase:", "", table(["Desktop"] + list(PHASES), rows)]
 
+    # Presented frames (page flips, kernel tracepoint), the same count for
+    # every desktop: over-rendering shows as more flips per transition.
+    if any(get(s, ("phase:overview", "workload", "flips_total")) is not None
+           for v in variants for s in runs[v]):
+        out += ["", "## Presented frames (KMS page flips)", "",
+                "From the kernel's drm_vblank_event_delivered tracepoint. An overview transition is one "
+                "Super press and the second after it; GNOME's animation lasts 250 ms, 15 frames at 60 Hz.", ""]
+        rows = []
+        for v in variants:
+            rows.append([NAMES.get(v, v),
+                         metric(v, ("phase:overview", "workload", "flips_per_transition_median"), 0),
+                         metric(v, ("phase:overview", "workload", "flips_per_transition_max"), 0),
+                         metric(v, ("phase:overview", "workload", "flips_total"), 0),
+                         metric(v, ("phase:appgrid", "workload", "flips_total"), 0),
+                         metric(v, ("phase:idle1", "workload", "flips_total"), 0)])
+        out.append(table(["Desktop", "Flips per overview transition (median)", "max",
+                          "Flips, overview phase", "Flips, appgrid phase", "Flips, idle1"], rows))
+
     if any(get(s, ("phase:idle1", "power", "intel-rapl:0:package-0", "watts")) is not None
            for v in variants for s in runs[v]):
         out += ["", "## Power (W, mean over the phase)", ""]

@@ -139,6 +139,38 @@ Usage,Wakeups/s,GPU ops/s,Disk IO/s,GFX Wakeups/s,Category,Description
         self.assertEqual(out["desktop_wakeups_per_s"], 4.5)
 
 
+class PageFlips(unittest.TestCase):
+    def test_flips_per_transition_from_the_trace(self):
+        traced = Path(tempfile.mkdtemp())
+        (traced / "events/drm/drm_vblank_event_delivered").mkdir(parents=True)
+        flips = wl.Flips.__new__(wl.Flips)
+        flips.root = traced
+        trace = traced / "trace"
+        line = "  tuna-compositor-1 [000] ..... 1.0: drm_vblank_event_delivered: file=x, crtc=0, seq=1\n"
+        per_step = [17, 16, 0]
+        trace.write_text("")
+
+        class Ctx:
+            pass
+        ctx = Ctx()
+        ctx.flips = flips
+
+        def step(i):
+            if i >= len(per_step):
+                return False
+            trace.write_text(trace.read_text() + line * per_step[i])
+            return True
+        counts = wl.flips_per_transition(ctx, step)
+        self.assertEqual(counts, [17, 16, 0])
+        stats = wl.flip_stats(counts)
+        self.assertEqual(stats["flips_per_transition_median"], 16)
+        self.assertEqual(stats["flips_per_transition_max"], 17)
+        # Without tracefs nothing is counted and nothing is claimed.
+        flips.root = None
+        self.assertEqual(wl.flips_per_transition(ctx, lambda i: i < 2), [None, None])
+        self.assertEqual(wl.flip_stats([None, None]), {})
+
+
 class LiveProc(unittest.TestCase):
     def test_reads_own_process(self):
         st = wl.proc_stat(os.getpid())
