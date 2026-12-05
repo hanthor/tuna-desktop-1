@@ -110,6 +110,34 @@ Usage;Wakeups/s;GPU ops/s;Disk IO/s;GFX Wakeups/s;Category;Description;PW Estima
         self.assertEqual(out["system_wakeups_per_s"], 812.3)
         self.assertEqual(out["desktop_wakeups_per_s"], 12.5)
 
+    def test_powertop_2_16_comma_csv(self):
+        csv = """PowerTOP
+System: , 73.1  wakeup/s
+CPU: ,  1.4%  usage
+
+# Top 10 Power Consumers
+
+Usage,Events/s,Category,Description
+  0.7%,  6.0,Process,[PID 1989] python3 /var/tmp/bench_workload.py --user bench
+
+# Overview of Software Power Consumers
+
+Usage,Wakeups/s,GPU ops/s,Disk IO/s,GFX Wakeups/s,Category,Description
+460.4 us/s,  3.5,  0.0,  0.0,  0.0,Process,[PID 1200] /usr/bin/gnome-shell
+200.0 us/s,  1.0,  0.0,  0.0,  0.0,Process,[PID 1300] /usr/bin/Xwayland :0 -rootless -listenfd 4, extra
+209.3 us/s, 10.6,,,,Timer,hrtimer_wakeup
+
+# Device Power Report
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+            f.write(csv)
+        try:
+            out = wl.powertop_summary(f.name, ["gnome-shell", "Xwayland"])
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(out["system_wakeups_per_s"], 73.1)
+        self.assertEqual(out["desktop_wakeups_per_s"], 4.5)
+
 
 class LiveProc(unittest.TestCase):
     def test_reads_own_process(self):

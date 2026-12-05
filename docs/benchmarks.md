@@ -37,6 +37,15 @@ desktops. Phases, in order:
 | `typing` | a maximised GTK text editor; click into it; type a fixed English text at about 12 characters a second | 60 s |
 | `idle2` | nothing | 300 s |
 
+Every phase starts from the desktop with the overview closed: GNOME without
+Dakota's extensions and Tuna both open the overview at login, while Dakota
+with its extensions does not, so before each phase the workload presses
+Escape twice, a second apart (from the app grid, the first goes back to the
+window picker; on the desktop, Escape does nothing). The host takes a
+`start-<phase>` screendump right after, and GNOME's
+`org.gnome.Shell.OverviewActive` is recorded where the shell exports it
+(Tuna does not).
+
 Both desktops use the same keys: Tuna implements GNOME's overlay key and
 `toggle-application-view` from the same gsettings. An idle and suspend
 inhibitor (`org.gnome.SessionManager.Inhibit`, flags 4|8, implemented by
@@ -163,6 +172,12 @@ Read the numbers with these in mind:
 - **Shared host.** GitHub-hosted runners are VMs on shared hosts, and the
   4-vCPU guest runs on a 4-vCPU runner. Interleaving and three runs bound
   this; the spread is in every cell.
+- **Tuna's wallpaper renders black in the VM.** `tuna-compositor` decodes
+  Dakota's wallpaper (its journal says so) but draws black under llvmpipe, so
+  Tuna composites no wallpaper there while GNOME composites the full image
+  (and, with extensions, blur-my-shell's blurred copies). That favours Tuna's
+  rendering CPU and memory a little; it is likely a Tuna bug to fix on
+  software GL.
 - **Extensions.** Dakota enables GNOME Shell extensions by default (its
   extension state per run is in `warmup/extensions.txt` and
   `measured/extensions.txt`); Ohio ships Tuna's own ports instead. Both GNOME

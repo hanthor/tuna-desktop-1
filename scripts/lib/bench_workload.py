@@ -735,16 +735,30 @@ TEXT = ("The quick brown fox jumps over the lazy dog. Tuna and GNOME are measure
 
 
 def powertop_summary(path, desktop_names):
-    """Wakeups/s from a powertop CSV: the system summary and the sum of the
-    rows whose description names a desktop process."""
+    """Wakeups/s from a powertop CSV: the system total and the sum of the
+    software-consumer rows whose description names a desktop process.
+    Handles powertop 2.16's comma-separated CSV ("System: , 73.1 wakeup/s")
+    and the older semicolon one ("Summary: 812.3 wakeups/second")."""
     text = read(path)
     out = {}
-    m = re.search(r"Summary:\s*([\d.]+)\s*wakeups/second", text)
+    m = (re.search(r"^System:\s*,\s*([\d.]+)\s*wakeup", text, re.M)
+         or re.search(r"Summary:\s*([\d.]+)\s*wakeups/second", text))
     if m:
         out["system_wakeups_per_s"] = float(m.group(1))
-    total, rows = 0.0, []
+    total, rows, sep, in_table = 0.0, [], None, False
     for line in text.splitlines():
-        cols = [c.strip() for c in line.split(";")]
+        if line.startswith("Usage") and "Wakeups/s" in line and "Category" in line:
+            sep = ";" if ";" in line else ","
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.strip() or line.startswith("#") or line.startswith("_"):
+            if rows or total:
+                break
+            continue
+        # Commas can occur in a command line (the last column), semicolons not.
+        cols = [c.strip() for c in (line.split(";") if sep == ";" else line.split(",", 6))]
         if len(cols) < 7 or cols[5] != "Process":
             continue
         desc = cols[6]
@@ -851,6 +865,28 @@ def phase_typing(ctx):
     received = int(read(chars_file, "-1").strip() or -1)
     time.sleep(2.0)
     return {"typed": typed, "received": received, "mapped": ctx.apps.mapped(marker)}
+
+
+def overview_active(ctx):
+    """org.gnome.Shell's OverviewActive where the shell has it (GNOME
+    Shell; Tuna does not export it), else None."""
+    r = run(["systemd-run", "--user", "-M", f"{ctx.args.user}@", "--wait", "--pipe", "--quiet", *ctx.apps.setenv,
+             "gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path", "/org/gnome/Shell",
+             "--method", "org.freedesktop.DBus.Properties.Get", "org.gnome.Shell", "OverviewActive"],
+            check=False, timeout=20)
+    return {"(<true>,)": True, "(<false>,)": False}.get((r.stdout or "").strip())
+
+
+def ensure_desktop(ctx):
+    """Start every phase from the desktop with the overview closed. Both
+    GNOME (without Dakota's extensions) and Tuna open the overview at login;
+    Escape closes it from the window picker, a second Escape from the app
+    grid, and does nothing on the desktop, on either shell."""
+    for _ in range(2):
+        ctx.input.combo("esc")
+        time.sleep(1.0)
+    time.sleep(1.0)
+    return overview_active(ctx)
 
 
 PHASE_FN = {"idle1": phase_idle, "overview": phase_overview, "windows": phase_windows,
@@ -1065,17 +1101,21 @@ def main():
 
         shot("settled")
         ctx.input = Input()
+        summary["checks"]["overview_active_at_settle"] = overview_active(ctx)
         processes = {}
         ctx.sampler = sampler
         for name in phases:
             ctx.phase = name
             sampler.phase = name
             print(f"PHASE {name}", flush=True)
+            before = ensure_desktop(ctx)
+            shot(f"start-{name}")
             a = sampler.snapshot()
             extra = PHASE_FN[name](ctx)
             b = sampler.snapshot()
             phase = summarise(name, a, b, sampler.rows, extra, sampler)
             phase["screensaver_active"] = ctx.apps.screensaver_active()
+            phase["overview_active_at_start"] = before
             summary["phases"].append(phase)
             processes[name] = process_table(b)
             print(f"{name}: {phase['seconds']}s desktop cpu {phase['desktop']['cpu_s']}s "

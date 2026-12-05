@@ -10,6 +10,7 @@ over the runs, with the spread as (min-max). Incomplete runs are listed but
 not counted.
 """
 import argparse
+import importlib.util
 import json
 import statistics
 import sys
@@ -19,6 +20,26 @@ PHASES = ("idle1", "overview", "windows", "appgrid", "typing", "idle2")
 ORDER = ("dakota", "dakota-noext", "ohio", "gnome", "tuna")
 NAMES = {"dakota": "Dakota GNOME (default extensions)", "dakota-noext": "Dakota GNOME (no extensions)",
          "ohio": "Ohio Tuna"}
+
+
+def _workload():
+    spec = importlib.util.spec_from_file_location("bench_workload", Path(__file__).with_name("bench_workload.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def reparse_powertop(run_dir, summary):
+    """Re-read each idle phase's powertop CSV with the current parser, so a
+    parser fix applies to runs already recorded."""
+    wl = None
+    for p in summary.get("phases", []):
+        csv = Path(run_dir) / f"powertop-{p['name']}.csv"
+        if not csv.exists():
+            continue
+        wl = wl or _workload()
+        names = (p.get("desktop") or {}).get("processes") or []
+        p.setdefault("workload", {})["powertop"] = wl.powertop_summary(csv, names)
 
 
 def load(root):
@@ -33,6 +54,7 @@ def load(root):
             bad.append((path.parent.name, "incomplete: " + str(s.get("interrupted", "workload failed"))))
             continue
         s["_dir"] = path.parent.name
+        reparse_powertop(path.parent, s)
         runs.setdefault(s.get("label") or s.get("desktop") or "?", []).append(s)
     return runs, bad
 
@@ -184,6 +206,15 @@ def main():
                          str((s.get("meta") or {}).get("kernel", "n/a"))])
     out.append(table(["Desktop", "Run", "Windows mapped", "Chars received/typed", "Settle s", "llvmpipe", "Kernel"],
                      rows))
+    rows = []
+    for v in variants:
+        for s in runs[v]:
+            starts = [str(p.get("overview_active_at_start", "n/a")) for p in s["phases"]]
+            rows.append([NAMES.get(v, v), s["_dir"], str((s.get("checks") or {}).get("overview_active_at_settle", "n/a"))]
+                        + starts)
+    if any("overview_active_at_start" in p for v in variants for s in runs[v] for p in s["phases"]):
+        out += ["", "Overview open (org.gnome.Shell OverviewActive; None where the shell does not export it):", "",
+                table(["Desktop", "Run", "after settle"] + [f"start of {p}" for p in PHASES], rows)]
     if bad:
         out += ["", "Runs not counted:", ""] + [f"- {name}: {why}" for name, why in bad]
     print("\n".join(out))
