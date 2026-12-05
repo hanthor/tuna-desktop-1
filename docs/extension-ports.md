@@ -38,7 +38,7 @@ its port is written from a description of its behaviour alone.
 | Dash to Dock (`dash-to-dock@micxgx.gmail.com`) | on | GPL-2.0 | Covered elsewhere: native dock | Owned by the dock stream | other stream |
 | Fuzzy Application Search (`fuzzy-application-search@mkhl.codeberg.page`) | on | 0BSD | Built-in: app search ranking in `crates/shell-host/src/apps.rs` | No settings | planned |
 | Gradia (`gradia-integration@alexandervanhee.github.io`) | on | GPL-3.0 | Built-in: the screenshot UI's "Open in Gradia" and "Extract Text" | `org.gnome.shell.extensions.gradia-companion` keys that still apply, read in place | planned |
-| GSConnect (`gsconnect@andyholmes.github.io`) | on | GPL-2.0+ | Tuna extension: Quick Settings toggle and device menu over the GSConnect daemon | `org.gnome.Shell.Extensions.GSConnect` is the daemon's own schema: unchanged | `tuna-ext-gsconnect` |
+| GSConnect (`gsconnect@andyholmes.github.io`) | on | GPL-2.0+ | Tuna extension for **Valent** (owner decision): a Quick Settings tile and device menu over Valent's D-Bus API; Valent replaces GSConnect's daemon | Paired devices do not carry over; re-pair in Valent ([Valent](#valent-tuna-extension)) | `tuna-ext-valent` |
 | Custom Command Menu (`custom-command-list@storageb.github.com`) | on | GPL-3.0 | Tuna extension: a top-bar menu | `org.gnome.shell.extensions.custom-command-list`, read in place | planned |
 | BudsLink Companion (`BudsLink-Companion@maniacx.github.com`) | on | GPL-3.0 | Tuna extension: battery indicator and controls over the BudsLink app's D-Bus API | `org.gnome.shell.extensions.BudsLink-Companion`, read in place | planned |
 | Tiling Shell (`tilingshell@ferrarodomenico.com`) | on | GPL-3.0 | Covered elsewhere: Tuna's tiling and scroll (strip) mode | Not mapped (different model) | other stream |
@@ -62,7 +62,7 @@ its port is written from a description of its behaviour alone.
 - The audio hider and renamer do nothing until a device is listed.
 - Ohio's image (tuna-os/ohio `files/tuna-extensions/`) turns on exactly
   the equivalents of Dakota's default set:
-  - GSConnect, Custom Command Menu and BudsLink, as Tuna extensions;
+  - Valent (for GSConnect), Custom Command Menu and BudsLink, as Tuna extensions;
   - Caffeine, fuzzy search, Bazaar and Gradia, as built-ins.
 - Image defaults are never taken for the user's choice. The shell
   imports GNOME's `enabled-extensions` only when the user set it.
@@ -126,8 +126,7 @@ installed. Ports therefore:
 | `org.gnome.shell.extensions.appindicator`: `legacy-tray-enabled`, `icon-*`, `tray-pos`, `custom-icons` | Not carried. XEmbed tray icons are not hosted (P-TR-01), and icon effects are theming |
 | `org.gnome.shell.extensions.custom-command-list`: `command1`…`command99` `(sssb)`, `command-order`, `menuoptions-setting`, `menutitle-setting`, `menuicon-setting` | Read in place by the port |
 | custom-command-list: `menulocation-setting`, `menuposition-setting` | v1 places extension menus left of the tray. Left-box placement needs a placement hint in a later API minor |
-| `org.gnome.Shell.Extensions.GSConnect` and its `.Device` / `.Plugin.*` relocatable schemas | Unchanged: they belong to the GSConnect daemon, which keeps running |
-| GSConnect: `show-indicators`, device `menu-actions` | Read in place by the port; per-device indicators use `add-panel-menu` |
+| `org.gnome.Shell.Extensions.GSConnect` and its `.Device` / `.Plugin.*` relocatable schemas | Not carried: Valent replaces GSConnect and keeps its own settings (`ca.andyholmes.Valent.*`). Devices are re-paired ([Valent](#valent-tuna-extension)) |
 | `org.gnome.shell.extensions.BudsLink-Companion`: `indicator-type`, `level-indicator-color`, `enable-battery-indicator-text`, `default-selected-path` | Read in place. Mode 0 (system tray) and mode 1 (panel button) both become one `add-panel-menu` |
 | BudsLink: `level-indicator-type`, `level-bar-position`, `*-custom-colors`, `indicator-size`, `on-hover-*` | Not representable in declarative v1 (custom drawing) |
 | `org.gnome.shell.extensions.syncthing-toggle`: `start-stop-only`, `service-name`, `port`, `icon-name` | Read in place. Dakota's default `start-stop-only=true` is the only mode the first port implements |
@@ -197,26 +196,72 @@ StatusNotifier item (`Id` `tailscale`, process `tailscale`). Hiding it
 needs no change to the systray process, and the icon returns when the
 extension is off or crashes.
 
-### GSConnect (Tuna extension)
+### Valent (Tuna extension)
 
-GSConnect's daemon (`service/daemon.js`, D-Bus name
-`org.gnome.Shell.Extensions.GSConnect`) is a GApplication that runs
-outside GNOME Shell. The port is the shell half:
+The owner chose [Valent](https://github.com/andyholmes/valent) over
+GSConnect. Valent is Andy Holmes's GTK 4 KDE Connect implementation, the
+successor to GSConnect. `tuna-ext-valent`
+(`crates/extension-ports/src/valent.rs`) is a Quick Settings tile modelled
+on GSConnect's, talking only to the public D-Bus surface that Valent's own
+GNOME Shell extension (`valent@andyholmes.ca`) uses:
 
-- A Quick Settings toggle bound to the daemon's `enabled` key, with
-  subtitle "%d Connected" or the device name.
-- A menu with one row per paired, connected device: its battery level,
-  plus Ring, Ping, Mount and Share from the device's `org.gtk.Actions`.
-- "Mobile Settings" opens the daemon's preferences.
+- **The application.** `ca.andyholmes.Valent` at `/ca/andyholmes/Valent`.
+  `org.freedesktop.Application` `Activate` starts it, and
+  `ActivateAction` runs `quit`, `window` (`"main"` or a device id),
+  `share-dialog` or `messages-window`.
+- **The device model.** An ObjectManager there exports each device at
+  `…/Device/<id>`:
+  - `ca.andyholmes.Valent.Device` gives `IconName`, `Id`, `Name` and
+    `State` (1 connected, 2 paired).
+  - The device's `org.gtk.Actions`: `battery.state` (an `a{sv}` with
+    `charging`, `percentage` and `is-present`), `findmyphone.ring`,
+    `clipboard.push`, `sftp.browse`, `ping.ping` and `sms.sync`.
 
-Clipboard sync needs the shell-side
-`org.gnome.Shell.Extensions.GSConnect.Clipboard` service. That service
-needs clipboard access no extension gets, so clipboard sync is not
-offered.
+The tile:
 
-Implemented as `tuna-ext-gsconnect` (`crates/extension-ports/src/gsconnect.rs`).
-On by default, as in Dakota. Ohio ships the daemon without GNOME Shell
-(tuna-os/ohio `elements/tuna/gsconnect.bst`).
+- **Title and subtitle.** It reads "Valent". Underneath it shows the
+  connected device's name, "N Connected", "Disconnected" or "Off".
+  Clicking it starts or stops Valent.
+- **Menu ("Devices").** One row per paired device, connected first, with
+  its icon and name. On the right is its battery icon and level, with
+  "(charging)", or "Disconnected". Choosing a device opens its page in
+  Valent.
+- **Per-device actions.** Under each connected device: Ring, Send Files…,
+  Share Clipboard, Messages, Browse Files and Ping. Each is offered only
+  while the device enables it.
+- **Footer.** Pair New Device… and Valent Settings. Valent exports no
+  preferences action, so both open its main window.
+- **Live updates.** Battery, connection and new devices update without
+  reopening, from Valent's D-Bus signals.
+
+Off by default in Tuna; Ohio enables it (with Valent preinstalled) in
+place of Dakota's default GSConnect. A user who had GSConnect or Valent's
+extension enabled under GNOME gets it through `gnome-uuid`.
+
+**Migrating from GSConnect.** Paired devices do not carry over: GSConnect
+and Valent keep their own certificates and pairing data, and Valent has
+no importer. Re-pair once:
+
+1. Open Valent (Quick Settings → Valent → Pair New Device…).
+2. On the phone, open KDE Connect, choose the computer, and tap Pair.
+3. Accept the request in Valent.
+
+The phone keeps its KDE Connect settings. GSConnect's old pairing data
+under `~/.config/gsconnect` can be removed afterwards.
+
+Proof `G-VALENT-QS` drives the tile against a stand-in Valent
+(`scripts/lib/tuna-valent-mock.py`). Two devices are paired: one connected
+at 64% and charging, one disconnected. The proof checks:
+
+- the tile's subtitle;
+- every menu row;
+- that every action reaches Valent's D-Bus API;
+- that the tile stops the service.
+
+It saves screenshots of the tile and of its open menu.
+
+Feature parity with GSConnect, and the gaps Tuna fills, are in
+[Valent parity](valent-parity.md).
 
 ### Custom Command Menu (Tuna extension)
 
@@ -272,7 +317,7 @@ capability for restyling shell widgets. Off by default, as in Dakota.
    shell's host, the Extensions window, and capability-boundary tests.
 2. Built-ins: Caffeine (#1500), then the audio device hider and renamer
    (#1499).
-3. Tuna extensions in daily-use order: Tailscale, GSConnect, Custom
+3. Tuna extensions in daily-use order: Tailscale, Valent (for GSConnect), Custom
    Command Menu, BudsLink, Sync Folder Toggle, Power Status Color.
 4. Built-ins that touch busier files: Bazaar (app menu), Gradia
    (screenshot UI) and fuzzy search.
@@ -283,4 +328,4 @@ capability for restyling shell widgets. Off by default, as in Dakota.
 
 Each port lands with unit tests of its pure logic, a docs entry here,
 and its manifest. Ports that talk to a daemon (Tailscale, Syncthing,
-GSConnect, BudsLink) also get tests against a fake of that daemon's API.
+Valent, BudsLink) also get tests against a fake of that daemon's API.

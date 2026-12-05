@@ -9,8 +9,8 @@
 //! - [`command`]: run a program with a timeout and a bounded output.
 
 pub mod command;
-pub mod gsconnect;
 pub mod http;
+pub mod valent;
 
 use std::path::PathBuf;
 
