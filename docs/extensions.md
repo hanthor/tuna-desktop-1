@@ -231,8 +231,11 @@ It reads live state from the shell's `org.tuna.Shell.Extensions`
 - Proof `G-EXTENSIONS` (`scripts/tuna-gtk-shell-proof`): in a nested
   session the sample is enabled through gsettings and draws its
   indicator, which reacts to a press. It hides a tray item while it runs.
-  The item comes back when the sample is killed with SIGSEGV, hides again
-  after the restart, and comes back when the sample is disabled.
+  The sample is then killed (SIGKILL) and made to fail on every relaunch.
+  The item comes back at once and stays while the restart budget runs
+  out and the extension is turned off. After Restart from
+  `org.tuna.Shell.Extensions` it hides again, and it comes back when the
+  sample is disabled. `--extensions-only` runs this gate alone.
 
 ## Legacy: Rhai scripts in tuna-shell-host
 
