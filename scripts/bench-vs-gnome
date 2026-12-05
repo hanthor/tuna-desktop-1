@@ -35,8 +35,14 @@
 #   BENCH_ACCEL [kvm]        tcg only to smoke-test the wiring on a host
 #                            without KVM; such runs are not results
 #
-# Needs: podman (root), qemu-system-x86_64 with KVM, OVMF, qemu-img, socat,
-# ssh, python3; ImageMagick's convert for PNG screenshots (optional).
+#   INSTALL_VIA [bcvk]       bcvk: `bcvk to-disk` (bootc install in a KVM guest
+#                            on the image's own kernel); podman: bootc install
+#                            on this host (needs a recent kernel)
+#   BCVK [bcvk]              path to the bcvk binary
+#
+# Needs: podman, bcvk (github.com/bootc-dev/bcvk) with virtiofsd,
+# qemu-system-x86_64 with KVM, OVMF, qemu-img, socat, ssh, openssl, python3;
+# ImageMagick's convert for PNG screenshots (optional).
 # docs/benchmarks.md describes method, metrics and confounders.
 set -euo pipefail
 
@@ -74,39 +80,48 @@ cmd_install() {
 	local image=${1:?IMAGE} disk=${2:?DISK}
 	key
 	mkdir -p "$(dirname "$disk")"
-	log "pulling $image"
-	$SUDO podman pull -q "$image" >/dev/null
-	local digest
-	digest=$($SUDO podman image inspect --format '{{.Digest}}' "$image")
-	printf '%s@%s\n' "${image%:*}" "$digest" > "$disk.image"
-	log "installing $image ($digest) to $disk"
 	rm -f "$disk"
-	truncate -s 30G "$disk"
-	# The same flags as ohio's `just generate-bootable-image`, plus
-	# --generic-image so the install leaves no firmware entries on this host.
-	# /run/udev: bootc checks the type of the partitions it just created with
-	# lsblk, which reads udev's database; without it the check can see
-	# "type <none>" on some hosts. --wipe makes a retry start from scratch.
-	local udev=() attempt
-	[ -d /run/udev ] && udev=(-v /run/udev:/run/udev:ro)
-	for attempt in 1 2 3; do
-		$SUDO udevadm settle 2>/dev/null || true
-		if $SUDO podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
-			-v /dev:/dev -v /var/lib/containers:/var/lib/containers "${udev[@]}" \
-			-v "$(dirname "$disk"):/output" -v "$WORK/id_ed25519.pub:/bench.pub:ro" \
-			"$image" bootc install to-disk --via-loopback --generic-image --wipe \
-			--composefs-backend --bootloader systemd --filesystem btrfs \
-			--karg systemd.firstboot=no --karg console=tty0 --karg console=ttyS0,115200 \
-			--root-ssh-authorized-keys /bench.pub \
-			"/output/$(basename "$disk")"; then
-			break
-		fi
-		[ "$attempt" -lt 3 ] || die "bootc install of $image failed 3 times"
-		log "install attempt $attempt failed; retrying"
-		$SUDO losetup -j "$disk" | cut -d: -f1 | xargs -r $SUDO losetup -d 2>/dev/null || true
-		sleep 5
-	done
-	$SUDO chown "$(id -u):$(id -g)" "$disk"
+	# The same bootc flags as ohio's `just generate-bootable-image`.
+	local flags=(--composefs-backend --bootloader systemd --filesystem btrfs
+		--karg systemd.firstboot=no --karg console=tty0 --karg "console=ttyS0,115200")
+	local digest
+	case "${INSTALL_VIA:-bcvk}" in
+	bcvk)
+		# `bcvk to-disk` runs `bootc install to-disk` inside a throwaway KVM
+		# guest booted from the image's own kernel, so the host's kernel
+		# and udev play no part (a 7.0 runner kernel failed bootc's
+		# partition-type check; a 6.8 one cannot mount the composefs EROFS).
+		# Both images go through exactly this path.
+		command -v "${BCVK:-bcvk}" >/dev/null || die "bcvk not found (set BCVK=/path/to/bcvk)"
+		log "pulling $image"
+		podman pull -q "$image" >/dev/null
+		digest=$(podman image inspect --format '{{.Digest}}' "$image")
+		printf '%s@%s\n' "${image%:*}" "$digest" > "$disk.image"
+		log "installing $image ($digest) to $disk with bcvk"
+		mkdir -p "$disk.install-logs"
+		"${BCVK:-bcvk}" to-disk "${flags[@]}" --disk-size 30G --format raw --memory 4G --vcpus "$VM_CPUS" \
+			--log-dir="journal,console=$disk.install-logs/" "$image" "$disk" \
+			|| die "bcvk to-disk of $image failed (logs: $disk.install-logs/)"
+		podman rmi -f "$image" >/dev/null 2>&1 || true
+		;;
+	podman)
+		# Directly on this host, as `just generate-bootable-image` does. Needs
+		# a host kernel that mounts composefs EROFS images from files.
+		log "pulling $image"
+		$SUDO podman pull -q "$image" >/dev/null
+		digest=$($SUDO podman image inspect --format '{{.Digest}}' "$image")
+		printf '%s@%s\n' "${image%:*}" "$digest" > "$disk.image"
+		log "installing $image ($digest) to $disk with podman"
+		truncate -s 30G "$disk"
+		$SUDO podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+			-v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$(dirname "$disk"):/output" \
+			"$image" bootc install to-disk --via-loopback --generic-image --wipe "${flags[@]}" \
+			"/output/$(basename "$disk")"
+		$SUDO chown "$(id -u):$(id -g)" "$disk"
+		$SUDO podman rmi -f "$image" >/dev/null 2>&1 || true
+		;;
+	*) die "INSTALL_VIA is bcvk or podman" ;;
+	esac
 	cmd_prepare "$disk"
 }
 
@@ -115,7 +130,8 @@ cmd_install() {
 # assistant. After scripts in tuna-os/ohio desktop-proof-prepare.sh.
 cmd_prepare() {
 	local disk=${1:?DISK}
-	$SUDO env BENCH_USER="$BENCH_USER" bash -s "$disk" <<-'EOF'
+	key
+	$SUDO env BENCH_USER="$BENCH_USER" BENCH_PUBKEY="$(cat "$WORK/id_ed25519.pub")" bash -s "$disk" <<-'EOF'
 	set -euo pipefail
 	disk=$1
 	loop=$(losetup --find --show --partscan "$disk")
@@ -163,6 +179,10 @@ cmd_prepare() {
 		done
 		echo "prepared ${etc#"$mnt"}"
 	done
+	ssh="$var/roothome/.ssh"
+	mkdir -p "$ssh"
+	printf '%s\n' "$BENCH_PUBKEY" > "$ssh/authorized_keys"
+	chmod 700 "$ssh"; chmod 600 "$ssh/authorized_keys"; chown -R 0:0 "$ssh"
 	home="$var/home/$BENCH_USER"
 	mkdir -p "$home/.config"
 	echo yes > "$home/.config/gnome-initial-setup-done"
@@ -368,5 +388,5 @@ prepare) shift; cmd_prepare "$@" ;;
 run) shift; cmd_run "$@" ;;
 all) shift; cmd_all "$@" ;;
 report) shift; cmd_report "$@" ;;
-*) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

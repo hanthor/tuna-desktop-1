@@ -91,8 +91,13 @@ scripts/bench-vs-gnome report /var/tmp/bench-results  # re-print the tables
 
 `all` installs each published image with its own `bootc install to-disk`
 (composefs, systemd-boot, btrfs: the flags of Ohio's
-`just generate-bootable-image`) and then, offline, adds the `bench` user,
-GDM automatic login for it, sshd and `gnome-initial-setup-done`, after
+`just generate-bootable-image`), run through
+[`bcvk to-disk`](https://github.com/bootc-dev/bcvk) inside a throwaway KVM
+guest booted from that image's own kernel, so both images install the same
+way whatever the host kernel is (`INSTALL_VIA=podman` installs on the host
+instead). It then, offline, adds the `bench` user,
+GDM automatic login for it, sshd with a generated root key and
+`gnome-initial-setup-done`, after
 [Ohio's desktop-proof preparation](https://github.com/tuna-os/ohio/blob/testing/scripts/desktop-proof-prepare.sh).
 Every run boots a fresh copy-on-write overlay of that disk twice in the same
 QEMU configuration:
@@ -117,11 +122,9 @@ so drift on the host lands on every variant alike.
 | Input | none from QEMU; only the workload's uinput keyboard and mouse |
 
 CI: [`bench-vs-gnome.yml`](../.github/workflows/bench-vs-gnome.yml) runs on
-GitHub-hosted `ubuntu-26.04` (4 vCPUs, 16 GiB). The privileged `bootc
-install` cannot run on the self-hosted runners (see
-[ci-runners.md](ci-runners.md)), and its composefs step mounts an EROFS image
-that needs a newer kernel than 24.04's 6.8; locally, run it on a host with
-KVM and a kernel newer than 6.8 (the 26.04 runners have 7.0).
+GitHub-hosted `ubuntu-26.04` (4 vCPUs, 16 GiB) with KVM, with bcvk
+v0.22.0 downloaded and checked against a pinned SHA-256. Locally it needs
+KVM, podman, virtiofsd and bcvk.
 Every published release and every dispatch runs the full benchmark (about
 four hours); a pull request labelled `bench-full` does too. Other pull
 requests touching the benchmark run one short pass of each variant to show
