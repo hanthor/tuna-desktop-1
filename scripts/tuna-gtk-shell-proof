@@ -4826,7 +4826,7 @@ cstate '.overview_app_grid and .overview_motion.last_morph.cause == "app-grid" a
 # GNOME keeps the workspace strip above the app display: the shell's grid
 # surface starts at or below every card the compositor draws (himachal,
 # 1920x1200, drew the strip over the first icon row).
-cstate '.overview_app_grid and (.workspace_cards | length) > 0 and ([.layers[] | select(.namespace == "tuna-shell-appgrid") | .rect[1]] | first) as $grid | $grid != null and ([.workspace_cards[] | .rect[1] + .rect[3]] | max) <= $grid' "workspace strip above the grid" ||
+cstate '.overview_app_grid and (.workspace_cards | length) > 0 and ([.layers[] | select(.namespace == "tuna-shell-appgrid")] | length) > 0 and ([.workspace_cards[] | .rect[1] + .rect[3]] | max) <= ([.layers[] | select(.namespace == "tuna-shell-appgrid") | .rect[1]] | first)' "workspace strip above the grid" ||
     fail G-OV-APPGRID "the workspace strip overlaps the app grid"
 pass G-OV-APPGRID "Show Apps eases the window picker into the app grid, the workspace strip above it"
 # GNOME's animateSwitch: the grid fades in over 400 ms after 100 ms.
