@@ -690,15 +690,17 @@ mod tests {
 /// GNOME-style app search ranking (#57): names starting with the query
 /// first, then names with a word starting with it, then any other match
 /// on name, generic name, keywords, or id; ties keep discovery order.
-/// After those, the apps only a fuzzy match finds, best first, as Fuzzy
-/// Application Search (Dakota's default extension) ranks them: the
-/// query's characters in order in the name or a keyword
-/// ([`tuna_shell_host::fuzzy`], docs/extension-ports.md).
+/// With `fuzzy` (`org.tuna.shell.search fuzzy-app-search`, off by
+/// default as in GNOME), after those come the apps only a fuzzy match
+/// finds, best first, as Fuzzy Application Search (Dakota's default
+/// extension) ranks them: the query's characters in order in the name or
+/// a keyword ([`tuna_shell_host::fuzzy`], docs/extension-ports.md).
 /// Case-insensitive; a blank query matches nothing.
 pub fn rank_apps<'a>(
     apps: &'a [tuna_shell_host::apps::AppEntry],
     query: &str,
     limit: usize,
+    fuzzy: bool,
 ) -> Vec<&'a tuna_shell_host::apps::AppEntry> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -729,10 +731,13 @@ pub fn rank_apps<'a>(
                 if hay.contains(&needle) {
                     2
                 } else {
-                    let fuzzy =
+                    if !fuzzy {
+                        return None;
+                    }
+                    let score =
                         tuna_shell_host::fuzzy::app_score(&needle, &app.name, &app.keywords);
-                    if fuzzy > 0.0 {
-                        return Some((3, fuzzy, i, app));
+                    if score > 0.0 {
+                        return Some((3, score, i, app));
                     }
                     return None;
                 }
@@ -785,7 +790,7 @@ mod search_tests {
             app("b.desktop", "Edit Tool", None, &[]),
             app("c.desktop", "Credits", None, &["editing"]),
         ];
-        let names: Vec<&str> = rank_apps(&apps, "edit", 10)
+        let names: Vec<&str> = rank_apps(&apps, "edit", 10, false)
             .iter()
             .map(|a| a.name.as_str())
             .collect();
@@ -800,13 +805,13 @@ mod search_tests {
             Some("File Manager"),
             &["folder"],
         )];
-        assert_eq!(rank_apps(&apps, "folder", 5).len(), 1);
-        assert_eq!(rank_apps(&apps, "manager", 5).len(), 1);
-        assert_eq!(rank_apps(&apps, "nautilus", 5).len(), 1);
+        assert_eq!(rank_apps(&apps, "folder", 5, false).len(), 1);
+        assert_eq!(rank_apps(&apps, "manager", 5, false).len(), 1);
+        assert_eq!(rank_apps(&apps, "nautilus", 5, false).len(), 1);
     }
 
     fn names(apps: &[AppEntry], query: &str) -> Vec<String> {
-        rank_apps(apps, query, 10)
+        rank_apps(apps, query, 10, true)
             .iter()
             .map(|a| a.name.clone())
             .collect()
@@ -847,12 +852,27 @@ mod search_tests {
     }
 
     #[test]
+    fn fuzzy_matching_is_off_unless_enabled() {
+        let apps = vec![app("org.mozilla.firefox.desktop", "Firefox", None, &[])];
+        assert!(
+            rank_apps(&apps, "fx", 10, false).is_empty(),
+            "GNOME's default"
+        );
+        assert_eq!(rank_apps(&apps, "fx", 10, true).len(), 1);
+        assert_eq!(
+            rank_apps(&apps, "fire", 10, false).len(),
+            1,
+            "substring still matches"
+        );
+    }
+
+    #[test]
     fn blank_queries_match_nothing_and_limits_apply() {
         let apps: Vec<AppEntry> = (0..20)
             .map(|i| app(&format!("{i}.desktop"), &format!("App {i}"), None, &[]))
             .collect();
-        assert!(rank_apps(&apps, "   ", 5).is_empty());
-        assert_eq!(rank_apps(&apps, "app", 6).len(), 6);
+        assert!(rank_apps(&apps, "   ", 5, false).is_empty());
+        assert_eq!(rank_apps(&apps, "app", 6, false).len(), 6);
     }
 }
 
