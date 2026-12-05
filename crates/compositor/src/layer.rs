@@ -632,12 +632,26 @@ impl State {
     /// [`reserved`]'s `(top, right, bottom, left)`. The GTK top bar's
     /// zone is among them; a fixed Dash to Dock dock adds its own, which
     /// maximized and tiled windows keep clear of.
+    ///
+    /// The top bar is left out: the work area keeps GNOME's strip under
+    /// it ([`crate::windows::WORK_AREA_TOP`]) whatever its zone, so the
+    /// window geometry every proof measures is unchanged until a dock
+    /// reserves space.
     pub fn primary_reserved(&self) -> (i32, i32, i32, i32) {
         let primary = self.primary_output_name();
+        let bar = |surface: &WlSurface| {
+            self.panel_surfaces.iter().any(|record| {
+                &record.surface == surface
+                    && (record.namespace == tuna_shell_control::GTK_PANEL_NAMESPACE
+                        || record.namespace == tuna_shell_control::PANEL_NAMESPACE)
+            })
+        };
         let reqs: Vec<LayerRequest> = output_requests(self)
             .into_iter()
             .filter(|(key, _)| key.is_none() || *key == primary)
-            .flat_map(|(_, list)| list.into_iter().map(|(_, req, _)| req))
+            .flat_map(|(_, list)| list.into_iter())
+            .filter(|(surface, _, _)| !bar(surface))
+            .map(|(_, req, _)| req)
             .collect();
         reserved(&reqs)
     }

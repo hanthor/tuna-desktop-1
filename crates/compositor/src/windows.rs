@@ -10276,12 +10276,13 @@ impl WindowManager {
     }
 }
 
-/// The work area of a `w` x `h` primary output whose layer surfaces
-/// reserve `(top, right, bottom, left)`: never above the top bar's strip
-/// ([`WORK_AREA_TOP`]), and never negative.
+/// The work area of a `w` x `h` primary output whose layer surfaces other
+/// than the top bar reserve `(top, right, bottom, left)`: below the bar's
+/// strip ([`WORK_AREA_TOP`], as before any dock) and whatever reserves
+/// more at the top, never negative.
 fn work_area_within(w: i32, h: i32, reserved: (i32, i32, i32, i32)) -> Rectangle<i32, Logical> {
     let (top, right, bottom, left) = reserved;
-    let top = top.clamp(WORK_AREA_TOP, h.max(WORK_AREA_TOP));
+    let top = (WORK_AREA_TOP + top.max(0)).min(h.max(WORK_AREA_TOP));
     let left = left.clamp(0, w);
     let right = right.clamp(0, w - left);
     let bottom = bottom.clamp(0, (h - top).max(0));
@@ -10689,32 +10690,32 @@ mod tests {
     #[test]
     fn a_fixed_dock_shrinks_the_work_area_like_a_strut() {
         let at = |x, y, w, h| Rectangle::new((x, y).into(), (w, h).into());
-        // The bar alone: GNOME's work area below it.
-        assert_eq!(
-            work_area_within(1280, 800, (32, 0, 0, 0)),
-            at(0, 32, 1280, 768)
-        );
-        // Nothing mapped yet still keeps the bar's strip.
+        // Nothing but the bar: GNOME's work area below its strip, as
+        // before any dock, whatever the bar's own zone.
         assert_eq!(
             work_area_within(1280, 800, (0, 0, 0, 0)),
             at(0, 32, 1280, 768)
         );
-        // A bottom dock 72 px tall, a left one 74 px wide.
+        // A bottom dock 72 px tall, a left one 74 px wide, a top one 60.
         assert_eq!(
-            work_area_within(1280, 800, (32, 0, 72, 0)),
+            work_area_within(1280, 800, (0, 0, 72, 0)),
             at(0, 32, 1280, 696)
         );
         assert_eq!(
-            work_area_within(1280, 800, (32, 0, 0, 74)),
+            work_area_within(1280, 800, (0, 0, 0, 74)),
             at(74, 32, 1206, 768)
         );
         assert_eq!(
-            work_area_within(1280, 800, (32, 74, 0, 0)),
+            work_area_within(1280, 800, (0, 74, 0, 0)),
             at(0, 32, 1206, 768)
+        );
+        assert_eq!(
+            work_area_within(1280, 800, (60, 0, 0, 0)),
+            at(0, 92, 1280, 708)
         );
         // Zones larger than the output never go negative.
         assert_eq!(
-            work_area_within(100, 100, (32, 90, 900, 90)),
+            work_area_within(100, 100, (0, 90, 900, 90)),
             at(90, 32, 0, 0)
         );
     }
