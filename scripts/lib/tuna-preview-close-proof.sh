@@ -39,15 +39,13 @@ pc_click_close() {
     pc_centre="$(jq -r --argjson id "$pc_id" \
         '[.previews[] | select(.id == $id)][0].rect // empty | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")"
     [ -n "$pc_centre" ] || fail G-OV-CLOSE "the overview shows no preview of the $pc_name window"
-    # shellcheck disable=SC2086 # exactly two numeric coordinates
-    pc_glide $pc_centre
+    pc_glide "${pc_centre% *}" "${pc_centre#* }"
     cstate ".preview_hovered == $pc_id and .preview_close != null" "$pc_name preview hovered" ||
         fail G-OV-CLOSE "hovering the $pc_name preview did not show its close button"
     # Let the caption and close button fade in (200 ms), as a user sees it.
     sleep 0.5
     pc_button="$(jq -r '.preview_close | "\(.[0] + .[2] / 2) \(.[1] + .[3] / 2)"' "$CSTATE")"
-    # shellcheck disable=SC2086
-    pc_glide $pc_button
+    pc_glide "${pc_button% *}" "${pc_button#* }"
     # The time a hand takes to aim before it clicks.
     sleep 0.6
     cp "$CSTATE" "$ARTIFACTS/preview-close-$pc_name-aimed.json"
@@ -149,8 +147,9 @@ preview_close_proof() {
     xdotool key Tab Return
     pc_end=$(($(date +%s) + 10))
     while kill -0 "$PC_UNSAVED_PID" 2>/dev/null && [ "$(date +%s)" -lt "$pc_end" ]; do sleep 0.2; done
-    # shellcheck disable=SC2086
-    kill $PC_PIDS 2>/dev/null || true
+    for pc_pid in $PC_PIDS; do
+        kill "$pc_pid" 2>/dev/null || true
+    done
     grep -q panicked "$LOG" && fail G-NOPANIC "panic in nested log"
     pass G-OV-CLOSE "the overview's preview close button closes Wayland and XWayland windows and honours a save-changes dialog, without activating the window"
 }
