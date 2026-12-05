@@ -43,8 +43,9 @@
 //! `SessionOver`, then `EndSession(flags)` to every client (forceful
 //! after the dialog, as `handle_end_session_dialog_confirmation` sets
 //! `logout_mode = FORCE`) and a wait of up to ten seconds for all their
-//! `EndSessionResponse`s, then `Stop`; only then is logind or the
-//! compositor's exit asked. While the session ends `IsSessionRunning` is
+//! `EndSessionResponse`s, then, for a logout, `Stop`; only then is logind
+//! or the compositor's exit asked. A power off or restart sends no `Stop`
+//! (see `ClientsHandle::end_and_perform`). While the session ends `IsSessionRunning` is
 //! false and `RegisterClient` fails `NotInRunning`. `Initialized`
 //! (gnome-session-ctl `--signal-init`, from
 //! `gnome-session-initialized.target`) moves the session from
@@ -1289,11 +1290,12 @@ impl ClientsHandle {
     /// `do_phase_end_session`, `on_client_end_session_response`,
     /// `do_phase_exit`): `SessionOver`, then `EndSession(flags)` to every
     /// registered client and a wait for all their `EndSessionResponse`s
-    /// (at most [`END_SESSION_TIMEOUT`]), then `Stop` to every client.
-    /// The caller ends the session afterwards (`gsm_manager_quit`).
-    /// Returns the phase it left, or `None` when the session is already
-    /// ending (`handle_end_session_dialog_confirmation` then does nothing).
-    async fn end_phases(&self, flags: u32) -> Option<u8> {
+    /// (at most [`END_SESSION_TIMEOUT`]), then, when `stop`, `Stop` to
+    /// every client. The caller ends the session afterwards
+    /// (`gsm_manager_quit`). Returns the phase it left, or `None` when the
+    /// session is already ending (`handle_end_session_dialog_confirmation`
+    /// then does nothing).
+    async fn end_phases(&self, flags: u32, stop: bool) -> Option<u8> {
         let prior = [PHASE_INITIALIZATION, PHASE_RUNNING]
             .into_iter()
             .find(|&from| {
@@ -1350,7 +1352,9 @@ impl ClientsHandle {
             }
         }
         self.phase.store(PHASE_EXIT, Ordering::Release);
-        self.notify("Stop", flags).await;
+        if stop {
+            self.notify("Stop", flags).await;
+        }
         Some(prior)
     }
 
@@ -1358,13 +1362,22 @@ impl ClientsHandle {
     /// phases first when the end is real, then the performer. A session
     /// still here once the performer returns (logind refused, or the
     /// logout's SIGTERM is under way) goes back to the phase it left.
+    ///
+    /// `Stop` goes out only for a logout, whose SIGTERM follows at once.
+    /// gnome-session also stops its clients before a power off or
+    /// restart, but then quits whatever logind answers (`gsm_manager_quit`).
+    /// Tuna's manager is the compositor, which stays up until logind takes
+    /// the session down, so a `Stop` there would leave a running session
+    /// without its daemons (at-spi-bus-launcher quits on `Stop`, taking
+    /// the accessibility bus with it) whenever logind does not go through.
+    /// systemd stops the daemons with the user session instead.
     async fn end_and_perform(&self, kind: EndSession, flags: u32) {
         let perform = self.perform.clone();
         if !(self.ends)(kind) {
             off_executor(move || perform(Act::End(kind))).await;
             return;
         }
-        let Some(prior) = self.end_phases(flags).await else {
+        let Some(prior) = self.end_phases(flags, kind == EndSession::Logout).await else {
             return;
         };
         off_executor(move || perform(Act::End(kind))).await;
@@ -2317,18 +2330,21 @@ mod tests {
         assert!(opened.lock().unwrap()[1].3.is_empty());
         answer(&shell, "ConfirmedReboot");
         reboot.join().unwrap().unwrap();
-        wait_until("Stop", || seen.lock().unwrap().iter().any(|m| m == "Stop"));
+        wait_until("EndSession", || {
+            seen.lock().unwrap().iter().any(|m| m == "EndSession")
+        });
         assert_eq!(*performed.lock().unwrap(), [Act::End(EndSession::Reboot)]);
-        // The cancelled request never stopped the client; the confirmed
-        // one ran gnome-session's END_SESSION and EXIT phases.
+        // The cancelled request never ended the client's session; the
+        // confirmed restart ran gnome-session's END_SESSION phase, with no
+        // Stop: logind, not the manager, takes the daemons down.
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             *seen.lock().unwrap(),
             [
                 "QueryEndSession",
                 "CancelEndSession",
                 "QueryEndSession",
-                "EndSession",
-                "Stop"
+                "EndSession"
             ]
         );
 
@@ -2404,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn gnome_session_ctl_initializes_and_a_confirmed_end_stops_every_client() {
+    fn gnome_session_ctl_initializes_and_only_a_confirmed_logout_stops_clients() {
         let bus = TestBus::spawn();
         let service = bus.connect();
         // The performer notes, while it runs, what a newcomer sees.
@@ -2524,6 +2540,34 @@ mod tests {
         assert!(!announced.lock().unwrap().iter().any(|m| m == "SessionOver"));
         assert!(performed.lock().unwrap().is_empty());
 
+        // Power Off… confirmed: the daemons end their session, but no
+        // Stop: the compositor stays up until logind takes the session
+        // down, and a Stop would leave it running without its daemons
+        // when logind does not go through (here it never does).
+        let shutdown = call_in_thread(&bus, "Shutdown", None);
+        wait_until("Shutdown's dialog", || opened.lock().unwrap().len() == 2);
+        answer(&shell, "ConfirmedShutdown");
+        wait_until("the power off", || performed.lock().unwrap().len() == 1);
+        shutdown.join().unwrap().unwrap();
+        assert_eq!(
+            performed.lock().unwrap()[0].0,
+            Act::End(EndSession::Shutdown)
+        );
+        wait_until("the session running again", running);
+        std::thread::sleep(Duration::from_millis(200));
+        for heard in [&power, &silent] {
+            assert_eq!(
+                members(heard),
+                [
+                    "QueryEndSession",
+                    "CancelEndSession",
+                    "QueryEndSession",
+                    "EndSession"
+                ],
+                "a power off stops no daemon"
+            );
+        }
+
         // Log Out… confirmed: SessionOver, EndSession(forceful) to each
         // daemon, the wait for every answer (the silent one only until
         // the timeout), Stop to each, then the end itself.
@@ -2531,9 +2575,9 @@ mod tests {
             .join()
             .unwrap()
             .unwrap();
-        wait_until("the second dialog", || opened.lock().unwrap().len() == 2);
+        wait_until("the third dialog", || opened.lock().unwrap().len() == 3);
         answer(&shell, "ConfirmedLogout");
-        wait_until("the logout", || performed.lock().unwrap().len() == 1);
+        wait_until("the logout", || performed.lock().unwrap().len() == 2);
         wait_until("Stop", || {
             [&power, &silent]
                 .iter()
@@ -2549,11 +2593,13 @@ mod tests {
                     ("CancelEndSession", None),
                     ("QueryEndSession", Some(0)),
                     ("EndSession", Some(END_FLAG_FORCEFUL)),
+                    ("QueryEndSession", Some(0)),
+                    ("EndSession", Some(END_FLAG_FORCEFUL)),
                     ("Stop", None),
                 ]
             );
             // Stop waited for the answers: the silent daemon's timeout.
-            let waited = heard[4].2.duration_since(heard[3].2);
+            let waited = heard[6].2.duration_since(heard[5].2);
             assert!(waited >= timeout, "Stop after {waited:?}");
             assert!(
                 waited < timeout + Duration::from_secs(2),
@@ -2561,9 +2607,9 @@ mod tests {
             );
         }
         assert!(announced.lock().unwrap().iter().any(|m| m == "SessionOver"));
-        let (act, at, was_running, refused) = performed.lock().unwrap()[0].clone();
+        let (act, at, was_running, refused) = performed.lock().unwrap()[1].clone();
         assert_eq!(act, Act::End(EndSession::Logout));
-        assert!(at >= power.lock().unwrap()[3].2 + timeout);
+        assert!(at >= power.lock().unwrap()[5].2 + timeout);
         // While the session ends, it is not running and takes no clients.
         assert!(!was_running);
         assert_eq!(refused, "org.gnome.SessionManager.NotInRunning");
