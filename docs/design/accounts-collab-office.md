@@ -1,8 +1,8 @@
 # Accounts, collaboration and the office suite
 
-Status: **proposal**, 2026-12-05. Nothing here is decided until the owner
-answers [the open questions](#open-questions-for-the-owner); the
-[phase 0](#phase-0-this-week) slice is the only part with code behind it.
+Status: **accepted**, 2026-12-05. The owner's answers to the open
+questions are recorded in [Decisions](#decisions). Phase 0 has code
+behind it; phase 1 is under way.
 
 The owner asked how to bring
 [tuna-os/gtk-office-suite](https://github.com/tuna-os/gtk-office-suite)
@@ -37,7 +37,7 @@ discussion, with no code).
   documents say is missing. p2panda becomes a second, peer-to-peer binding
   only after the suite's p2panda spike is re-run on p2panda 0.8.
 - **Phase 0 lands this week:** Ohio preinstalls Letters, Tables and Decks
-  from the tuna-os Flatpak remote, with no file-type defaults while the
+  from FlatPark, the signed remote Ohio already carries, with no file-type defaults while the
   suite is pre-alpha.
 
 ## Where upstream is going
@@ -279,8 +279,12 @@ Flatpak-exported providers are picked up through `XDG_DATA_DIRS`.
 Repository: [tuna-os/gtk-office-suite](https://github.com/tuna-os/gtk-office-suite),
 read at `c3e8773b`.
 
-**Apps.** All ship as Flatpaks on the tuna-os OCI remote
-(`oci+https://tunaos.org/flatpak`, branch `master`, x86_64 and aarch64).
+**Apps.** All ship as Flatpaks:
+- on [FlatPark](https://flatpark.org), branch `stable`. It is GPG-signed,
+  and Ohio already carries it through projectbluefin/common.
+- on the tuna-os OCI remote, `oci+https://tunaos.org/flatpak`, branch
+  `master`. It is unsigned; see
+  [tuna-os/flatpak-index#25](https://github.com/tuna-os/flatpak-index/issues/25).
 
 | App | What it is | State |
 |---|---|---|
@@ -485,8 +489,10 @@ are not two identity portals.
     the "no default" rule, so flipping it is a deliberate change.
 - **Search.** Each app's `SearchProvider2` is exported by Flatpak and
   loaded by the shell (`crates/shell-gtk/src/providers.rs`).
-  - The phase 0 proof shows Flatpak exports all three providers' `.ini`
-    files and D-Bus service files on Ohio.
+  - The phase 0 proofs show the tuna-os OCI builds export all three
+    providers' `.ini` files and D-Bus service files on Ohio, but the
+    FlatPark builds Ohio installs do not. FlatPark's manifests need to
+    ship them.
   - The 20-second service idle timeout and D-Bus activation from the
     sandbox are untested there (INTEGRATION-PLAN B1).
 - **Thumbnails.** `org.tunaos.suite.thumbnailer` runs `suite-convert`,
@@ -514,20 +520,28 @@ are not two identity portals.
 ### Shipping in Ohio
 
 - **Flatpak preinstall, not built in.** The suite releases from its own
-  CI to the tuna-os remote several times a week, and Flatpak updates it
-  independently of the image.
+  CI several times a week, and Flatpak updates it independently of the
+  image.
   - Building it into the image would tie every app fix to an Ohio image
     build, and would need its Rust crates vendored into BuildStream.
   - Ohio already preinstalls Dakota's Flathub set the same way
     (`flatpak-preinstall.service`, `/usr/share/flatpak/preinstall.d`).
-- **The remote.** The tuna-os remote goes into `/usr/share/flatpak/remotes.d`.
-  It is the same remote Ohio's live ISO already installs the installer
-  from.
-  - It is an OCI remote **without a GPG key**: integrity rests on HTTPS to
-    `tunaos.org`.
-  - Signing it, by publishing OCI signatures that flatpak verifies, is a
-    prerequisite before Ohio is *published* (owner question 4).
-- **Mandelbrot and Lifafa** are not in phase 0 (owner question 3).
+- **The remote is FlatPark**, and the suite comes from its `stable`
+  branch.
+  - FlatPark is GPG-signed: its `.flatpakrepo` carries a `GPGKey`, and the
+    repository publishes `summary.sig`.
+  - Ohio already ships it, in `/usr/share/flatpak/remotes.d`, from
+    projectbluefin/common. Its filter denies only a list of Flathub
+    duplicates, none of them the suite's apps.
+  - So Ohio adds no remote, and nothing holds the suite back from
+    `:stable`.
+  - The unsigned tuna-os OCI remote is not used.
+- **GNOME Text Editor** is preinstalled from Flathub, and made the
+  `text/plain` default through `tuna-mimeapps.list`. The session is
+  `XDG_CURRENT_DESKTOP=Tuna:GNOME`, so GIO reads that file before the
+  generic lists. This stops `.txt` files opening in Letters, which also
+  claims `text/plain`.
+- **Mandelbrot and Lifafa** are not preinstalled for now.
 
 ### Collaboration: p2panda, Matrix IDs, invites, presence
 
@@ -646,23 +660,26 @@ Each phase is abandonable. Phases 0 and 1 have no dependency on p2panda.
 
 Tracked in [tuna-os/ohio#50](https://github.com/tuna-os/ohio/issues/50).
 
-- **Ohio** preinstalls Letters, Tables and Decks from the tuna-os remote,
-  with no file-type defaults.
+- **Ohio** preinstalls Letters, Tables and Decks from FlatPark, with no
+  file-type defaults, and GNOME Text Editor as the `text/plain` default
+  ([tuna-os/ohio#51](https://github.com/tuna-os/ohio/pull/51)).
   - Proof: `flatpak preinstall` inside the published Ohio image installs
     the three apps.
-  - Result (2026-12-05, Ohio `testing` image 20261205, Flatpak 1.18.4):
-    - the remote is added from `remotes.d` alone, as
-      `oci,no-gpg-verify`;
-    - the three apps install from `tuna-os` with the GNOME 50 runtime from
-      Flathub;
-    - a second run does nothing;
-    - an app the person uninstalled is not put back;
-    - the desktop files, search providers and D-Bus services are
-      exported;
-    - the thumbnailer is not.
-  - Letters also claims `text/plain` and `text/html`. Ohio has no default
-    for `text/plain` and no graphical text editor, so a `.txt` file may
-    open in Letters (owner question 3).
+  - Proof: `flatpak preinstall` ran inside the published Ohio `testing`
+    image (20261205, Flatpak 1.18.4) with the element's three files in
+    place, and nothing else added.
+    - The suite installed from `flatpark`, branch `stable`, on the GNOME 51
+      runtime from Flathub.
+    - Text Editor installed from Flathub.
+    - FlatPark's commits verified against its key.
+    - In a `Tuna:GNOME` session, `gio mime text/plain` names Text Editor.
+    - DOCX still opens in Letters, which is the only app that claims it.
+    - An app the person uninstalled is not put back.
+  - Gap: FlatPark's builds export neither the suite's search providers nor
+    its thumbnailer. The tuna-os OCI builds export the search providers;
+    neither exports the thumbnailer. This is tracked on the suite side
+    ([tuna-os/gtk-office-suite#2775](https://github.com/tuna-os/gtk-office-suite/issues/2775)
+    follow-up).
 - **This document**, plus tracking issues for each phase.
 
 ### Phase 1: Matrix in Online Accounts (2 to 3 weeks)
@@ -733,27 +750,23 @@ Tracked in #1549.
 - The upstream proposals in the table above.
 - Talk with Modal about the Contacts portal.
 
-## Open questions for the owner
+## Decisions
 
-1. **Downstream GOA fork.** GOA upstream has declined third-party service
-   providers (#249). Do you accept carrying a Matrix provider as an Ohio
-   patch indefinitely? The alternative is a separate Tuna Accounts panel
-   in Settings, which would mean forking gnome-control-center instead.
-2. **p2panda versus RFC-0005.** The suite ruled p2panda out on 0.7.1. Do
-   we re-open it as a binding (phase 4's spike gate), or keep Matrix and
-   Durable Streams only and let p2panda carry identity alone?
-3. **What Ohio preinstalls.** Only Letters, Tables and Decks? Or also
-   Mandelbrot (the Matrix client this design leans on) and Lifafa? And
-   since Letters claims `text/plain` and Ohio has no text editor, should
-   Ohio also preinstall GNOME Text Editor and make it the `text/plain`
-   default?
-4. **The unsigned tuna-os remote.** Is HTTPS-only integrity acceptable for
-   Ohio testing, with signed OCI Flatpaks required before Ohio is
-   published?
-5. **Publishing the binding.** The p2panda key in a public profile field
-   links your peer-to-peer activity to your Matrix ID. Do you want that by
-   default when the account is added, or off until you turn it on (this
-   proposal)?
-6. **Spindle's device code grant.** MAS has one and Spindle's built-in
-   provider does not. Should Spindle add it, for sign-in during first boot
-   (GNOME Initial Setup) where no browser session exists?
+The owner's answers, 2026-12-05:
+
+1. **Carry the Matrix provider** as a permanent Ohio patch on the
+   tuna-os GOA fork. Send the PKCE fix (#468) upstream once it is proven.
+2. **p2panda is for identity now.** It becomes a sync method only if the
+   Spike C re-run on 0.8.2 passes.
+3. **Preinstall only Letters, Tables and Decks**, plus GNOME Text Editor
+   as the `.txt` default. Mandelbrot and Lifafa stay out for now.
+4. **The unsigned tuna-os remote was acceptable on `testing` only.** The
+   suite then turned out to be on FlatPark, which is signed, so Ohio uses
+   that and no gating is needed. Signing the tuna-os remote stays tracked
+   in
+   [tuna-os/flatpak-index#25](https://github.com/tuna-os/flatpak-index/issues/25).
+5. **Publishing the key binding is opt-in**, off by default.
+6. **Spindle gets the device authorization grant** in its built-in
+   provider
+   ([tuna-os/spindle#1002](https://github.com/tuna-os/spindle/issues/1002)),
+   for adding an account during Initial Setup.

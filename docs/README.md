@@ -271,7 +271,7 @@ Design proposals, not yet decisions:
 - [design/accounts-collab-office.md](design/accounts-collab-office.md) —
   Matrix accounts beside GNOME Online Accounts, a p2panda identity bound
   to the Matrix ID, an accounts portal, and the TunaOS office suite in
-  Ohio. Proposal.
+  Ohio. Accepted.
 
 ## Releases
 
