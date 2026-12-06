@@ -1258,6 +1258,11 @@ impl Router {
             ManagerInput::SwipeBegin { .. }
             | ManagerInput::SwipeUpdate { .. }
             | ManagerInput::SwipeEnd { .. }
+            | ManagerInput::PinchBegin { .. }
+            | ManagerInput::PinchUpdate { .. }
+            | ManagerInput::PinchEnd { .. }
+            | ManagerInput::HoldBegin { .. }
+            | ManagerInput::HoldEnd { .. }
             | ManagerInput::TouchDown { .. }
             | ManagerInput::TouchMotion { .. }
             | ManagerInput::TouchUp { .. }
