@@ -108,9 +108,11 @@ mod blur;
 mod brightness;
 mod brightness_service;
 mod bt_menu;
+mod caffeine;
 mod calendar;
 mod captive_portal;
 mod close_dialog;
+mod ctrl_alt_tab;
 mod dash_motion;
 mod display_change;
 mod events;
@@ -139,6 +141,7 @@ mod lockdown;
 mod logic;
 mod magnifier_sync;
 mod media_keys;
+mod monitor_labels;
 mod motion;
 mod mount_operation;
 mod mpris;
@@ -622,6 +625,7 @@ impl overview::OverviewActions for ShellActions {
 /// org.gnome.Shell's methods, routed to the OSD and the overview.
 struct GnomeShellDbus {
     osd: Rc<osd::OsdUi>,
+    monitor_labels: monitor_labels::MonitorLabels,
     overview: Rc<RefCell<overview::OverviewUi>>,
     shell: Rc<RefCell<Shell>>,
 }
@@ -629,6 +633,10 @@ struct GnomeShellDbus {
 impl shell_dbus::ShellActions for GnomeShellDbus {
     fn show_osd(&self, request: &osd::OsdRequest) {
         self.osd.show(request);
+    }
+
+    fn set_monitor_labels(&self, labels: &std::collections::BTreeMap<String, String>) {
+        self.monitor_labels.set(labels);
     }
 
     fn focus_search(&self) {
@@ -840,22 +848,14 @@ fn assert_panel_hold(window: &gtk::ApplicationWindow, held: &Rc<Cell<bool>>) {
     held.set(true);
 }
 
-/// Ctrl+Alt+Tab (`switch-panels`): the panel takes exclusive keyboard
-/// and the first (forward) or last (backward) control takes GTK focus.
-fn focus_panel(
-    window: &gtk::ApplicationWindow,
-    activities: &gtk::Button,
-    system: &gtk::MenuButton,
-    held: &Rc<Cell<bool>>,
-    backward: bool,
-) {
+/// Ctrl+Alt+Tab's Top Bar group (`switch-panels`): the panel takes
+/// exclusive keyboard and its first control takes GTK focus, in either
+/// direction (ctrlAltTab.js `focusGroup` navigates TAB_FORWARD).
+fn focus_panel(window: &gtk::ApplicationWindow, activities: &gtk::Button, held: &Rc<Cell<bool>>) {
     assert_panel_hold(window, held);
     window.present();
     window.set_focus_visible(true);
-    match panel_focus::focus_end(backward) {
-        panel_focus::FocusEnd::First => activities.grab_focus(),
-        panel_focus::FocusEnd::Last => system.grab_focus(),
-    };
+    activities.grab_focus();
 }
 
 fn render_pills(shell: &mut Shell) {
@@ -1218,6 +1218,7 @@ struct PanelIcons {
     location: gtk::Image,
     dnd: gtk::Image,
     airplane: gtk::Image,
+    caffeine: gtk::Image,
     volume: gtk::Image,
     power_profile: gtk::Image,
     battery: gtk::Box,
@@ -1686,6 +1687,14 @@ fn quick_settings_popover(
     // indicator.
     let airplane_tile = qs_tile(rfkill::ICON, rfkill::TITLE, None);
     let airplane = rfkill::Airplane::new(airplane_tile.clone(), icons.airplane);
+    // Caffeine, built in for Dakota's default extension (caffeine.rs).
+    let caffeine_menu_ui = QsMenu::new(caffeine::ICON_ON, caffeine::MENU_TITLE);
+    let caffeine_tile = qs_menu_tile(caffeine::ICON_OFF, caffeine::TITLE, None, &caffeine_menu_ui);
+    let caffeine = caffeine::Caffeine::new(
+        caffeine_tile.clone(),
+        icons.caffeine,
+        caffeine_menu_ui.section.clone(),
+    );
     // Location services: the GeoClue2 agent behind the panel's in-use
     // indicator. GNOME puts the master switch in Settings, not quick
     // settings, so there is no tile: Settings (and the proof) writes
@@ -1714,6 +1723,7 @@ fn quick_settings_popover(
     grid.add(&airplane_tile, None);
     // GNOME 51 panel.js adds `_autoRotate` after `_rfkill`.
     grid.add(&auto_rotate, None);
+    grid.add(&caffeine_tile, Some(&caffeine_menu_ui));
     let (
         wifi_outer,
         wired_outer,
@@ -1767,6 +1777,7 @@ fn quick_settings_popover(
         &wwan_menu_ui.revealer,
         &kbd_menu_ui.revealer,
         &sound_menu_ui.revealer,
+        &caffeine_menu_ui.revealer,
     ] {
         {
             let popover = popover.clone();
@@ -1954,6 +1965,8 @@ fn quick_settings_popover(
     }));
     keyboard.attach();
     airplane.attach();
+    // The toggle and its settings live for the session.
+    std::mem::forget(caffeine);
     // Do Not Disturb drives the shell's notification store (banners
     // held back) and mirrors GNOME's show-banners key.
     let notes_settings = settings(NOTIFICATIONS_SCHEMA).filter(|notes| {
@@ -2027,6 +2040,7 @@ fn quick_settings_popover(
         &dnd_outer,
         &kbd_tile.outer,
         &airplane_tile.outer,
+        &caffeine_tile.outer,
     ] {
         tile.add_css_class("qs-dimmable");
     }
@@ -2443,6 +2457,7 @@ fn build(app: &adw::Application) {
     // GNOME 51 rfkill.js `Indicator`: shown while Airplane Mode is on.
     let panel_airplane = status_icon(rfkill::ICON, false);
     panel_airplane.update_property(&[gtk::accessible::Property::Label(rfkill::TITLE)]);
+    let panel_caffeine = status_icon(caffeine::ICON_ON, false);
     let panel_volume = status_icon("audio-volume-high-symbolic", false);
     let panel_power_profile = status_icon("power-profile-balanced-symbolic", false);
     let panel_battery = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -2645,6 +2660,7 @@ fn build(app: &adw::Application) {
             location: panel_location,
             dnd: panel_dnd,
             airplane: panel_airplane,
+            caffeine: panel_caffeine,
             volume: panel_volume,
             power_profile: panel_power_profile,
             battery: panel_battery,
@@ -3165,6 +3181,16 @@ fn build(app: &adw::Application) {
     // org.gnome.Shell for the rest of GNOME: the OSD gnome-settings-daemon
     // shows for volume and brightness keys, search and the app grid.
     let osd_ui = osd::OsdUi::new(app.upcast_ref());
+    {
+        let osd = osd_ui.clone();
+        caffeine::set_osd(Rc::new(move |icon, label| {
+            osd.show(&osd::OsdRequest {
+                icon: Some(icon.into()),
+                label: Some(label.into()),
+                ..Default::default()
+            });
+        }));
+    }
     let media_keys = media_keys::MediaKeys::new({
         let osd = osd_ui.clone();
         let sound = media_keys::sound_settings();
@@ -3339,6 +3365,7 @@ fn build(app: &adw::Application) {
     }
     let gnome_shell = shell_dbus::start(Rc::new(GnomeShellDbus {
         osd: osd_ui.clone(),
+        monitor_labels: monitor_labels::MonitorLabels::new(app.upcast_ref()),
         overview: overview_ui.clone(),
         shell: shell.clone(),
     }));
@@ -3415,6 +3442,40 @@ fn build(app: &adw::Application) {
     };
     lock_ui.set_osk(osk.clone());
 
+    // GNOME's Ctrl+Alt+Tab popup (ctrlAltTab.js): its chosen group takes
+    // the keyboard.
+    let ctrl_alt_tab = ctrl_alt_tab::CtrlAltTab::new(app.upcast_ref());
+    {
+        let (shell, overview_ui) = (shell.clone(), overview_ui.clone());
+        let (panel_window, activities, held) =
+            (window.clone(), activities.clone(), panel_held.clone());
+        ctrl_alt_tab.set_choose(Rc::new(move |group| {
+            use ctrl_alt_tab::Group;
+            if group == Group::TopBar {
+                focus_panel(&panel_window, &activities, &held);
+                return;
+            }
+            // Every other group takes the keyboard from the bar.
+            if held.get() {
+                release_panel_focus(&panel_window, &held);
+            }
+            if group == Group::Windows {
+                // `focus_default_window`: the focused window keeps the
+                // keyboard; with none, the most recent one takes it.
+                let mut shell = shell.borrow_mut();
+                if let Some(control) = shell.control.as_mut() {
+                    let model = control.model();
+                    let unfocused = !model.windows().iter().any(|w| w.active);
+                    if let Some(id) = model.mru_order().first().copied().filter(|_| unfocused) {
+                        let _ = control.activate_window(id);
+                    }
+                }
+            } else {
+                overview::OverviewUi::focus_group(&overview_ui, group);
+            }
+        }));
+    }
+
     // GNOME Shell's own keybindings (org.gnome.shell.keybindings).
     {
         // The accelerator that fired, for the input-source popup's
@@ -3434,8 +3495,8 @@ fn build(app: &adw::Application) {
             let brightness_controller = brightness_controller.clone();
             let workspace_popup_keys = workspace_popup.clone();
             let run_dialog = run_dialog.clone();
-            let (panel_window_keys, activities_keys, panel_held_keys) =
-                (window.clone(), activities.clone(), panel_held.clone());
+            let (panel_window_keys, panel_held_keys) = (window.clone(), panel_held.clone());
+            let ctrl_alt_tab_keys = ctrl_alt_tab.clone();
             Rc::new(move |action, mode| {
                 use keybindings::Action;
                 // Ctrl+Alt+Tab owns the keyboard while held: a session
@@ -3514,12 +3575,25 @@ fn build(app: &adw::Application) {
                     Action::ToggleMessageTray => toggle(&clock),
                     Action::ToggleQuickSettings => toggle(&system),
                     Action::FocusPanel { backward } => {
-                        focus_panel(
-                            &panel_window_keys,
-                            &activities_keys,
-                            &system,
-                            &panel_held_keys,
+                        // GNOME's CtrlAltTabPopup over the focus groups
+                        // on screen; its choice moves the keyboard.
+                        let monitor_width = gtk::gdk::Display::default()
+                            .and_then(|d| d.monitors().item(0))
+                            .and_downcast::<gtk::gdk::Monitor>()
+                            .map_or(1280, |m| m.geometry().width());
+                        let scene = ctrl_alt_tab::Scene {
+                            overview: overview::OverviewUi::is_open(&overview_ui),
+                            panel: panel_window_keys.is_mapped(),
+                            search_x: overview::OverviewUi::search_entry_x(
+                                &overview_ui,
+                                monitor_width,
+                            ),
+                        };
+                        let accelerator = fired_accelerator.borrow().clone();
+                        ctrl_alt_tab_keys.popup(
+                            ctrl_alt_tab::groups(scene),
                             backward,
+                            &accelerator,
                         );
                     }
                     Action::SwitchToApplication(n) => {

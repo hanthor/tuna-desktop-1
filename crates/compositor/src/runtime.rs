@@ -1187,6 +1187,9 @@ pub struct Runtime {
     auth: auth::Conversations,
     /// org.gnome.Mutter.IdleMonitor.
     idle_monitor: crate::idle_monitor::IdleMonitor,
+    /// The login screen's `org.gnome.ScreenSaver` and idle shield
+    /// (`--greeter` only).
+    login_screen_saver: Option<crate::login_screen_saver::LoginScreenSaver>,
     /// org.gnome.SessionManager's inhibitors and session activity.
     session_manager: crate::session_manager::Share,
     /// Screen magnifier (#349): Settings file cache plus each
@@ -1292,9 +1295,9 @@ impl Runtime {
     ) -> Result<(Self, EventLoop<'static, Self>), RuntimeError> {
         // First: gsd-power, gsd-usb-protection and the portals ask for it
         // while the outputs come up (login_screen_saver.rs).
-        if session.greeter {
-            crate::login_screen_saver::start();
-        }
+        let login_screen_saver = session
+            .greeter
+            .then(crate::login_screen_saver::LoginScreenSaver::start);
         let display: Display<State> =
             Display::new().map_err(|e| RuntimeError::Loop(e.to_string()))?;
         let dh = display.handle();
@@ -1985,6 +1988,7 @@ impl Runtime {
             sleep_delay: crate::sleep::Delay::default(),
             auth: auth::Conversations::default(),
             idle_monitor: crate::idle_monitor::start(),
+            login_screen_saver,
             // gnome-session owns the name at the login screen.
             session_manager: if crate::login_services::Service::SessionManager.runs(session.greeter)
             {
@@ -2016,6 +2020,9 @@ impl Runtime {
         color_share.set_wake(&runtime.wake);
         runtime.orca.set_wake(&runtime.wake);
         runtime.idle_monitor.set_wake(&runtime.wake);
+        if let Some(saver) = &runtime.login_screen_saver {
+            saver.set_wake(&runtime.wake);
+        }
         runtime.session_manager.set_wake(&runtime.wake);
         if let Some(ime) = &runtime.ime {
             ime.set_wake(&runtime.wake);
@@ -2169,7 +2176,18 @@ impl Runtime {
     }
 
     fn blank_alpha(&self) -> f32 {
+        // The login screen's black is its shield's (no shell, no policy).
+        if let Some(saver) = &self.login_screen_saver {
+            return saver.alpha(Instant::now());
+        }
         self.blank.alpha(self.lock.idle_ms(self.lock_now_ms()))
+    }
+
+    /// Input the login screen's shield sees (`_onUserBecameActive`).
+    fn login_screen_activity(&self) {
+        if let Some(saver) = &self.login_screen_saver {
+            saver.user_active();
+        }
     }
 
     /// GNOME's ripples out of the hot corner of the monitor under `pos`
@@ -2207,6 +2225,10 @@ impl Runtime {
             self.engage_lock();
         }
         if wake {
+            // GNOME's shield wakes the screen on resume (`_prepareForSleep`).
+            if let Some(saver) = &self.login_screen_saver {
+                saver.wake_up_screen();
+            }
             // Lock is compositor-owned even if the supervised shell died.
             self.engage_lock();
             #[cfg(feature = "drm")]
@@ -2678,6 +2700,7 @@ impl Runtime {
                 self.lock.note_input(input_time(&input));
                 self.idle_since = Instant::now();
                 self.idle_monitor.activity();
+                self.login_screen_activity();
                 self.state.protocols.idle_notifier.activity(Instant::now());
                 self.active_at = Instant::now();
                 return;
@@ -2701,6 +2724,7 @@ impl Runtime {
         self.lock.note_input(input_time(&input));
         self.idle_since = Instant::now();
         self.idle_monitor.activity();
+        self.login_screen_activity();
         self.state.protocols.idle_notifier.activity(Instant::now());
         self.active_at = Instant::now();
         if self.is_locked() {
@@ -2784,7 +2808,10 @@ impl Runtime {
             }
             return;
         }
-        if waking_blank {
+        // The login screen's lightbox takes pointer and touch input, but
+        // a key still reaches the focused login dialog: in gnome-shell
+        // the dialog's modal grab keeps the key focus under the shield.
+        if waking_blank && !(self.greeter && matches!(input, ManagerInput::Key { .. })) {
             self.manager.discard_key_input(&mut self.state, &input);
             // Activity cancels the idle shield; the wake event belongs to
             // that shield, not the previously focused application.
@@ -4381,8 +4408,12 @@ impl Runtime {
         }
         let path =
             crate::screenshot::target_path(requested, &crate::screenshot::jiff_like::Stamp::now())?;
-        let (w, h, rgba) =
-            self.render_pixels(None, smithay::backend::allocator::Fourcc::Abgr8888, false)?;
+        let (w, h, rgba) = self.render_pixels(
+            None,
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            false,
+            Ghosts::Omitted,
+        )?;
         crate::screenshot::save_png(&path, w as u32, h as u32, &rgba).ok()?;
         eprintln!("tuna-compositor: screenshot saved to {}", path.display());
         Some(path)
@@ -4516,6 +4547,7 @@ impl Runtime {
                 // The UI shows the frozen screen without the pointer,
                 // as GNOME's stage screenshot leaves it out.
                 false,
+                Ghosts::Omitted,
             ) else {
                 continue;
             };
@@ -4723,6 +4755,7 @@ impl Runtime {
         connector: Option<&str>,
         fourcc: smithay::backend::allocator::Fourcc,
         with_pointer: bool,
+        ghosts: Ghosts,
     ) -> Option<(i32, i32, Vec<u8>)> {
         use smithay::backend::renderer::{ExportMem, Offscreen};
         #[cfg(not(feature = "drm"))]
@@ -4831,6 +4864,7 @@ impl Runtime {
             tile.as_ref()
                 .and_then(|(id, _)| self.manager.surface_of(*id))
                 .as_ref(),
+            ghosts,
         );
         if let Some((_, rect)) = tile {
             elements.tile = tile_elements(rect, view, accent);
@@ -5227,7 +5261,7 @@ impl Runtime {
                         #[cfg(feature = "drm")]
                         Backend::Drm(_) => Some(connector.as_str()),
                     };
-                    self.render_pixels(output, fourcc, embed)
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn)
                 }
                 CastTarget::Area(logical) => {
                     // Like meta-stream-source-area.c on_monitors_changed,
@@ -5250,7 +5284,7 @@ impl Runtime {
                     };
                     #[cfg(not(feature = "drm"))]
                     let _ = snapshot;
-                    self.render_pixels(output, fourcc, embed).and_then(|(w, h, pixels)| {
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn).and_then(|(w, h, pixels)| {
                         let cropped = crate::screencast::crop(&pixels, (w, h), area);
                         if cropped.is_none() {
                             eprintln!(
@@ -5744,6 +5778,9 @@ impl Runtime {
         // Orientation lock (#345): tracking stops (the sensor thread
         // releases its claim, as mutter does); the rotation stays.
         self.set_orientation_lock(settings.orientation_lock);
+        if let Some(saver) = &self.login_screen_saver {
+            saver.set_motion(settings.motion);
+        }
         self.input_settings = settings;
     }
 
@@ -5765,7 +5802,7 @@ impl Runtime {
             .into_iter()
             .filter_map(|name| {
                 let (w, h, pixels) =
-                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false)?;
+                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false, Ghosts::Drawn)?;
                 Some((name, w, h, pixels))
             })
             .collect()
@@ -5997,6 +6034,14 @@ impl Runtime {
                     due(FRAME_BUDGET);
                 }
             }
+        }
+        // The login screen's shield: its fades, curtain and beat.
+        if let Some(at) = self
+            .login_screen_saver
+            .as_ref()
+            .and_then(|saver| saver.next_deadline(now))
+        {
+            due(at.saturating_duration_since(now));
         }
         for deadline in [
             self.idle_monitor.next_deadline(),
@@ -6549,6 +6594,9 @@ impl Runtime {
         }
         crate::grid_trace::stage(&self.state, "control_outcome");
         self.idle_monitor.tick();
+        if let Some(saver) = &self.login_screen_saver {
+            saver.tick(Instant::now());
+        }
         // Idle timeout from input timestamps: lock the untouched session.
         // An idle inhibitor on a surface the user sees (video,
         // presentation) counts as activity, and so does its end: the loop
@@ -6925,6 +6973,7 @@ impl Runtime {
             self.lock.note_input(u64::from(time));
             self.idle_since = Instant::now();
             self.idle_monitor.activity();
+            self.login_screen_activity();
             self.state.protocols.idle_notifier.activity(Instant::now());
             self.active_at = Instant::now();
         }
@@ -7533,6 +7582,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -7980,6 +8030,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -9168,6 +9219,29 @@ fn focus_ring_elements(
 /// (locked): nothing beneath the lock surface may show. `split` is the
 /// window being dragged over a snap edge: it and everything above it
 /// draw over the tile preview.
+/// Whether a scene draws the windows that are already gone: the
+/// retained frames of closing (and dead minimizing) windows, which
+/// `window_lifecycle` fades out after the client has unmapped them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ghosts {
+    /// The screen as shown, and moving captures (screen casts, the
+    /// monitor-change fade) that follow it frame by frame.
+    Drawn,
+    /// A still picture of the screen (a screenshot, the screenshot UI's
+    /// frozen screen): a window that has closed is not in it, even while
+    /// its close effect is still fading on screen. Without this, the
+    /// portal's "Allow Apps to Take Screenshots?" dialog, closed by the
+    /// very click that starts the capture, came out half faded over the
+    /// picture (himachal, 2026-12-04).
+    Omitted,
+}
+
+impl Ghosts {
+    pub(crate) fn drawn(self) -> bool {
+        self == Self::Drawn
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scene_elements(
     renderer: &mut GlesRenderer,
@@ -9183,6 +9257,7 @@ fn scene_elements(
         i32,
     )>,
     split: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    ghosts: Ghosts,
 ) -> Scene {
     if !show_content {
         // Locked: only the shell's lock surface for this output, at its
@@ -9252,7 +9327,7 @@ fn scene_elements(
         for ghost in manager
             .window_lifecycle()
             .ghosts()
-            .filter(|g| g.before == Some(id))
+            .filter(|g| ghosts.drawn() && g.before == Some(id))
         {
             snapshots.extend(
                 manager
@@ -9412,7 +9487,7 @@ fn scene_elements(
     for ghost in manager
         .window_lifecycle()
         .ghosts()
-        .filter(|g| g.before.is_none_or(|id| !rendered_ids.contains(&id)))
+        .filter(|g| ghosts.drawn() && g.before.is_none_or(|id| !rendered_ids.contains(&id)))
     {
         snapshots.extend(
             manager
@@ -10495,6 +10570,11 @@ fn input_time(input: &ManagerInput) -> u64 {
         | ManagerInput::SwipeBegin { time, .. }
         | ManagerInput::SwipeUpdate { time, .. }
         | ManagerInput::SwipeEnd { time, .. }
+        | ManagerInput::PinchBegin { time, .. }
+        | ManagerInput::PinchUpdate { time, .. }
+        | ManagerInput::PinchEnd { time, .. }
+        | ManagerInput::HoldBegin { time, .. }
+        | ManagerInput::HoldEnd { time, .. }
         | ManagerInput::TouchDown { time, .. }
         | ManagerInput::TouchMotion { time, .. }
         | ManagerInput::TouchUp { time, .. }
