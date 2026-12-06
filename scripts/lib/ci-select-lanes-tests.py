@@ -863,6 +863,13 @@ class WorkflowSync(unittest.TestCase):
         installs = [str(s.get("run", "")) for s in self.jobs["journey"]["steps"] if "apt-get" in str(s.get("run", ""))]
         self.assertTrue(any(" gnome-settings-daemon " in run for run in installs))
 
+    def test_orca_speech_installs_pil_for_the_greeter_fixtures(self):
+        # tuna-greeter-proof draws its avatar fixture with PIL; hosted
+        # runners lack python3-pil unless the job installs it.
+        assert "from PIL import" in (ROOT / "scripts/tuna-greeter-proof").read_text()
+        installs = [str(s.get("run", "")) for s in self.jobs["orca-speech"]["steps"] if "apt-get" in str(s.get("run", ""))]
+        self.assertTrue(any(" python3-pil " in run for run in installs))
+
     def test_gtk_shell_slices_run_on_binaries_this_job_built(self):
         # The slices run when an unrelated earlier step failed and skipped
         # the full proof, whose build used to be the only one: they then
