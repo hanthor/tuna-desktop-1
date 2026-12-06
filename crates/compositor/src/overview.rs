@@ -1504,8 +1504,11 @@ impl OverviewMotion {
         let progress = self.progress.value();
         if progress < 1.0 {
             scene = transition(&scene, progress, output, work_top, windows);
+            // Only while the clones move over the desktop: settled, the
+            // previews keep layout order, which is also their keyboard
+            // order (the window picker focuses the first; G-CTRL-ALT-TAB).
+            stack_active_previews(&mut scene, windows);
         }
-        stack_active_previews(&mut scene, windows);
         scene
     }
 
@@ -2730,7 +2733,8 @@ mod tests {
                 "clone order at progress {progress}: bottom to top"
             );
         }
-        // Settled open, too: GNOME restacks clones on every restack.
+        // Stacking settled clones gives the same order (the scene leaves
+        // settled previews in layout order, their keyboard order).
         let settled = transition(&base, 1.0, output(), 32, &windows);
         let mut stacked = settled.clone();
         stack_active_previews(&mut stacked, &windows);
