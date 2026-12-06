@@ -34,7 +34,35 @@ pub struct Controller {
     watches: RefCell<Vec<Watch>>,
     /// A refresh is queued on the main loop (coalesces bursts).
     refresh_queued: Cell<bool>,
+    inventory_error: RefCell<InventoryError>,
 }
+
+/// The inventory's last failure, so each one is logged once. The inventory is
+/// re-read when outputs or a watched backlight change and on every slider poll;
+/// while the panel is powered off (`PowerSaveMode` 3, the connector's `enabled`
+/// is `disabled`) every read fails the same way, and himachal's journal took
+/// two identical lines every half second (under the old 500 ms timer) for the
+/// whole blank (10132 in one boot).
+#[derive(Debug, Default)]
+struct InventoryError(Option<String>);
+
+impl InventoryError {
+    /// The line to log for this read, if it is a new failure.
+    fn note(&mut self, result: Result<(), &str>) -> Option<String> {
+        match result {
+            Ok(()) => {
+                self.0 = None;
+                None
+            }
+            Err(e) if self.0.as_deref() == Some(e) => None,
+            Err(e) => {
+                self.0 = Some(e.to_owned());
+                Some(format!("tuna-shell-gtk: brightness inventory: {e}"))
+            }
+        }
+    }
+}
+
 /// An open `actual_brightness` and its priority-data source.
 struct Watch {
     path: PathBuf,
@@ -69,13 +97,19 @@ impl Controller {
             .output_inventory()
             .and_then(|outputs| brightness::inventory(&self.root, &outputs));
         let valid = devices.is_ok();
+        let line = self
+            .inventory_error
+            .borrow_mut()
+            .note(devices.as_ref().map(|_| ()).map_err(String::as_str));
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
         if let Ok(devices) = &devices {
             self.watch(devices.iter().map(|d| d.path.join("actual_brightness")));
         }
         let changed = match devices {
             Ok(devices) => self.model.borrow_mut().refresh(devices),
-            Err(e) => {
-                eprintln!("tuna-shell-gtk: brightness inventory: {e}");
+            Err(_) => {
                 // Preserve the user baseline across transient read failures.
                 false
             }
@@ -461,6 +495,7 @@ pub fn start(
         settings: RefCell::new(None),
         watches: RefCell::new(Vec::new()),
         refresh_queued: Cell::new(false),
+        inventory_error: RefCell::new(InventoryError::default()),
     });
     let weak = Rc::downgrade(&service);
     gio::bus_get(gio::BusType::System, gio::Cancellable::NONE, move |conn| {
@@ -558,4 +593,28 @@ pub fn start(
     // (`refresh_soon` from the control pump), when a watched backlight
     // changes, and before every request and property read.
     service
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InventoryError;
+
+    #[test]
+    fn a_repeated_inventory_failure_is_logged_once_per_change() {
+        let mut latch = InventoryError::default();
+        let inactive = "owned connector inactive";
+        assert_eq!(
+            latch.note(Err(inactive)).as_deref(),
+            Some("tuna-shell-gtk: brightness inventory: owned connector inactive")
+        );
+        // The 500 ms timer and the panel slider's poll, for a whole blank.
+        for _ in 0..1000 {
+            assert_eq!(latch.note(Err(inactive)), None);
+        }
+        let other = latch.note(Err("actual owned connector identity changed"));
+        assert!(other.is_some_and(|line| line.ends_with("identity changed")));
+        assert_eq!(latch.note(Ok(())), None);
+        // Blanked again after the panel came back: logged again.
+        assert!(latch.note(Err(inactive)).is_some());
+    }
 }
