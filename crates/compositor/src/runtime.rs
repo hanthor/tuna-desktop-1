@@ -4391,8 +4391,12 @@ impl Runtime {
         }
         let path =
             crate::screenshot::target_path(requested, &crate::screenshot::jiff_like::Stamp::now())?;
-        let (w, h, rgba) =
-            self.render_pixels(None, smithay::backend::allocator::Fourcc::Abgr8888, false)?;
+        let (w, h, rgba) = self.render_pixels(
+            None,
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            false,
+            Ghosts::Omitted,
+        )?;
         crate::screenshot::save_png(&path, w as u32, h as u32, &rgba).ok()?;
         eprintln!("tuna-compositor: screenshot saved to {}", path.display());
         Some(path)
@@ -4526,6 +4530,7 @@ impl Runtime {
                 // The UI shows the frozen screen without the pointer,
                 // as GNOME's stage screenshot leaves it out.
                 false,
+                Ghosts::Omitted,
             ) else {
                 continue;
             };
@@ -4733,6 +4738,7 @@ impl Runtime {
         connector: Option<&str>,
         fourcc: smithay::backend::allocator::Fourcc,
         with_pointer: bool,
+        ghosts: Ghosts,
     ) -> Option<(i32, i32, Vec<u8>)> {
         use smithay::backend::renderer::{ExportMem, Offscreen};
         #[cfg(not(feature = "drm"))]
@@ -4841,6 +4847,7 @@ impl Runtime {
             tile.as_ref()
                 .and_then(|(id, _)| self.manager.surface_of(*id))
                 .as_ref(),
+            ghosts,
         );
         if let Some((_, rect)) = tile {
             elements.tile = tile_elements(rect, view, accent);
@@ -5237,7 +5244,7 @@ impl Runtime {
                         #[cfg(feature = "drm")]
                         Backend::Drm(_) => Some(connector.as_str()),
                     };
-                    self.render_pixels(output, fourcc, embed)
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn)
                 }
                 CastTarget::Area(logical) => {
                     // Like meta-stream-source-area.c on_monitors_changed,
@@ -5260,7 +5267,7 @@ impl Runtime {
                     };
                     #[cfg(not(feature = "drm"))]
                     let _ = snapshot;
-                    self.render_pixels(output, fourcc, embed).and_then(|(w, h, pixels)| {
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn).and_then(|(w, h, pixels)| {
                         let cropped = crate::screencast::crop(&pixels, (w, h), area);
                         if cropped.is_none() {
                             eprintln!(
@@ -5775,7 +5782,7 @@ impl Runtime {
             .into_iter()
             .filter_map(|name| {
                 let (w, h, pixels) =
-                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false)?;
+                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false, Ghosts::Drawn)?;
                 Some((name, w, h, pixels))
             })
             .collect()
@@ -7587,6 +7594,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -8034,6 +8042,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -9222,6 +9231,29 @@ fn focus_ring_elements(
 /// (locked): nothing beneath the lock surface may show. `split` is the
 /// window being dragged over a snap edge: it and everything above it
 /// draw over the tile preview.
+/// Whether a scene draws the windows that are already gone: the
+/// retained frames of closing (and dead minimizing) windows, which
+/// `window_lifecycle` fades out after the client has unmapped them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ghosts {
+    /// The screen as shown, and moving captures (screen casts, the
+    /// monitor-change fade) that follow it frame by frame.
+    Drawn,
+    /// A still picture of the screen (a screenshot, the screenshot UI's
+    /// frozen screen): a window that has closed is not in it, even while
+    /// its close effect is still fading on screen. Without this, the
+    /// portal's "Allow Apps to Take Screenshots?" dialog, closed by the
+    /// very click that starts the capture, came out half faded over the
+    /// picture (himachal, 2026-12-04).
+    Omitted,
+}
+
+impl Ghosts {
+    pub(crate) fn drawn(self) -> bool {
+        self == Self::Drawn
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scene_elements(
     renderer: &mut GlesRenderer,
@@ -9237,6 +9269,7 @@ fn scene_elements(
         i32,
     )>,
     split: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    ghosts: Ghosts,
 ) -> Scene {
     if !show_content {
         // Locked: only the shell's lock surface for this output, at its
@@ -9306,7 +9339,7 @@ fn scene_elements(
         for ghost in manager
             .window_lifecycle()
             .ghosts()
-            .filter(|g| g.before == Some(id))
+            .filter(|g| ghosts.drawn() && g.before == Some(id))
         {
             snapshots.extend(
                 manager
@@ -9466,7 +9499,7 @@ fn scene_elements(
     for ghost in manager
         .window_lifecycle()
         .ghosts()
-        .filter(|g| g.before.is_none_or(|id| !rendered_ids.contains(&id)))
+        .filter(|g| ghosts.drawn() && g.before.is_none_or(|id| !rendered_ids.contains(&id)))
     {
         snapshots.extend(
             manager
