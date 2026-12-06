@@ -140,6 +140,7 @@ mod lockdown;
 mod logic;
 mod magnifier_sync;
 mod media_keys;
+mod monitor_labels;
 mod motion;
 mod mount_operation;
 mod mpris;
@@ -623,6 +624,7 @@ impl overview::OverviewActions for ShellActions {
 /// org.gnome.Shell's methods, routed to the OSD and the overview.
 struct GnomeShellDbus {
     osd: Rc<osd::OsdUi>,
+    monitor_labels: monitor_labels::MonitorLabels,
     overview: Rc<RefCell<overview::OverviewUi>>,
     shell: Rc<RefCell<Shell>>,
 }
@@ -630,6 +632,10 @@ struct GnomeShellDbus {
 impl shell_dbus::ShellActions for GnomeShellDbus {
     fn show_osd(&self, request: &osd::OsdRequest) {
         self.osd.show(request);
+    }
+
+    fn set_monitor_labels(&self, labels: &std::collections::BTreeMap<String, String>) {
+        self.monitor_labels.set(labels);
     }
 
     fn focus_search(&self) {
@@ -3366,6 +3372,7 @@ fn build(app: &adw::Application) {
     }
     let gnome_shell = shell_dbus::start(Rc::new(GnomeShellDbus {
         osd: osd_ui.clone(),
+        monitor_labels: monitor_labels::MonitorLabels::new(app.upcast_ref()),
         overview: overview_ui.clone(),
         shell: shell.clone(),
     }));
