@@ -14,6 +14,7 @@
 //! [`ProtocolVersion`]; the rules for changing it are in
 //! `docs/api-stability.md` in the repository.
 
+pub mod app_grid;
 pub mod framing;
 pub mod gl;
 #[cfg(feature = "gio")]
@@ -40,13 +41,14 @@ pub const MAX_TITLE_LEN: usize = 512;
 
 pub mod layer_namespaces;
 pub use layer_namespaces::{
-    APP_GRID_NAMESPACE, BANNER_NAMESPACE, CLOSE_DIALOG_NAMESPACE, DISPLAY_CHANGE_NAMESPACE,
-    DOCK_NAMESPACE, END_SESSION_NAMESPACE, FOLDER_DIALOG_NAMESPACE, GTK_BANNERS_NAMESPACE,
-    GTK_PANEL_NAMESPACE, IBUS_CANDIDATES_NAMESPACE, KBD_A11Y_NAMESPACE, MOUNT_OPERATION_NAMESPACE,
-    NETWORK_AGENT_NAMESPACE, OSD_NAMESPACE, OSK_NAMESPACE, OVERVIEW_NAMESPACE, PAD_OSD_NAMESPACE,
-    PANEL_NAMESPACE, POINTER_A11Y_NAMESPACE, POLKIT_NAMESPACE, PREVIEW_CHROME_NAMESPACE,
-    SCREENSHOT_NAMESPACE, SHORTCUT_CONSENT_NAMESPACE, SWITCHER_ICONS_NAMESPACE, SWITCHER_NAMESPACE,
-    SWITCHER_THUMBNAILS_NAMESPACE, WINDOW_MENU_NAMESPACE, WORKSPACE_POPUP_NAMESPACE,
+    APP_GRID_NAMESPACE, BANNER_NAMESPACE, CLOSE_DIALOG_NAMESPACE, CTRL_ALT_TAB_NAMESPACE,
+    DASH_NAMESPACE, DISPLAY_CHANGE_NAMESPACE, DOCK_NAMESPACE, END_SESSION_NAMESPACE,
+    FOLDER_DIALOG_NAMESPACE, GTK_BANNERS_NAMESPACE, GTK_PANEL_NAMESPACE, IBUS_CANDIDATES_NAMESPACE,
+    KBD_A11Y_NAMESPACE, MOUNT_OPERATION_NAMESPACE, NETWORK_AGENT_NAMESPACE, OSD_NAMESPACE,
+    OSK_NAMESPACE, OVERVIEW_NAMESPACE, PAD_OSD_NAMESPACE, PANEL_NAMESPACE, POINTER_A11Y_NAMESPACE,
+    POLKIT_NAMESPACE, PREVIEW_CHROME_NAMESPACE, SCREENSHOT_NAMESPACE, SHORTCUT_CONSENT_NAMESPACE,
+    SWITCHER_ICONS_NAMESPACE, SWITCHER_NAMESPACE, SWITCHER_THUMBNAILS_NAMESPACE,
+    WINDOW_MENU_NAMESPACE, WORKSPACE_POPUP_NAMESPACE,
 };
 
 /// Panel height in pixels (compositor ↔ shell contract).
@@ -276,9 +278,12 @@ impl ProtocolVersion {
     /// mutter `demands-attention` and `urgent` flags, for gnome-shell's
     /// "“%s” is ready" notification (`windowAttentionHandler.js`).
     /// Positional postcard peers must ship together.
+    /// `0.65` appends `xkb_model` (`org.gnome.desktop.input-sources
+    /// xkb-model`) to InputSettings (#346). Positional postcard peers must
+    /// ship together.
     pub const CURRENT: Self = Self {
         major: 0,
-        minor: 64,
+        minor: 65,
     };
 
     /// Build a version explicitly (handy for `Hello` probes in tests).
@@ -1619,6 +1624,11 @@ pub struct InputSettings {
     /// Since 0.56: touchpad `disable-while-typing-timeout`, milliseconds.
     #[serde(default = "default_disable_while_typing_timeout_ms")]
     pub disable_while_typing_timeout_ms: u32,
+    /// Since 0.65: `org.gnome.desktop.input-sources xkb-model`, the keyboard
+    /// model gnome-shell passes into the keymap; empty keeps xkbcommon's
+    /// default.
+    #[serde(default)]
+    pub xkb_model: String,
 }
 
 /// GNOME's `GDesktopPointerAccelProfile`, shared by the mouse, touchpad,
@@ -1992,6 +2002,7 @@ impl Default for InputSettings {
             xkb_layout: "us".into(),
             xkb_variant: String::new(),
             xkb_options: String::new(),
+            xkb_model: String::new(),
             repeat: true,
             repeat_delay_ms: 500,
             repeat_interval_ms: 30,
@@ -2483,6 +2494,7 @@ fn validate_titles(msg: &Message) -> Result<(), DecodeError> {
             check_title(&settings.xkb_layout)?;
             check_title(&settings.xkb_variant)?;
             check_title(&settings.xkb_options)?;
+            check_title(&settings.xkb_model)?;
             check_title(&settings.cursor_theme)?;
             check_title(&settings.locate_pointer_key)?;
         }
@@ -3018,11 +3030,11 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_0_64() {
-        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 64));
-        // A 0.63 shell still negotiates; a newer minor does not.
-        assert!(ProtocolVersion::new(0, 63).is_compatible_with(&CURRENT_VERSION));
-        assert!(!ProtocolVersion::new(0, 65).is_compatible_with(&CURRENT_VERSION));
+    fn current_version_is_0_65() {
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 65));
+        // A 0.64 shell still negotiates; a newer minor does not.
+        assert!(ProtocolVersion::new(0, 64).is_compatible_with(&CURRENT_VERSION));
+        assert!(!ProtocolVersion::new(0, 66).is_compatible_with(&CURRENT_VERSION));
     }
 
     fn remote_access_handle(targets: Vec<RemoteAccessTarget>) -> RemoteAccessHandle {
