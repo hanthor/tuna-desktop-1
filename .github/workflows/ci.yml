@@ -111,13 +111,14 @@ jobs:
     # held every run queued for hours. The self-hosted karnataka scale sets
     # are opt-in: a same-repository pull request with the `self-hosted`
     # label, or every push, schedule, dispatch and ready, non-bot pull
-    # request while the CI_RUNNERS repository variable is `self-hosted`.
+    # request while the CI_RUNNERS repository variable is `karnataka`
+    # (a value of `self-hosted`, the old opt-in, no longer selects the pool).
     # Fork pull requests never reach the pool, CI_RUNNERS=hosted keeps
     # everything hosted (label included), and a merge group's two jobs
     # (check, gtk-shell-smoke) always run hosted so the queue never waits
     # for a self-hosted slot. The draft flag and labels are the event's: a
     # label takes effect from the next push.
-    runs-on: &runner-24 ${{ vars.CI_RUNNERS != 'hosted' && github.event_name != 'merge_group' && ((github.event_name != 'pull_request' && vars.CI_RUNNERS == 'self-hosted') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(github.event.pull_request.labels.*.name, 'self-hosted') || (vars.CI_RUNNERS == 'self-hosted' && !github.event.pull_request.draft && !contains(fromJSON('["renovate[bot]","dependabot[bot]","hanthor-hive-agent[bot]","tuna-reef-hive[bot]"]'), github.event.pull_request.user.login))))) && 'tuna-ci-24.04' || 'ubuntu-24.04' }}
+    runs-on: &runner-24 ${{ vars.CI_RUNNERS != 'hosted' && github.event_name != 'merge_group' && ((github.event_name != 'pull_request' && vars.CI_RUNNERS == 'karnataka') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(github.event.pull_request.labels.*.name, 'self-hosted') || (vars.CI_RUNNERS == 'karnataka' && !github.event.pull_request.draft && !contains(fromJSON('["renovate[bot]","dependabot[bot]","hanthor-hive-agent[bot]","tuna-reef-hive[bot]"]'), github.event.pull_request.user.login))))) && 'tuna-ci-24.04' || 'ubuntu-24.04' }}
     permissions:
       contents: read
       actions: read
@@ -450,7 +451,7 @@ jobs:
 
   journey:
     # Same choice as check's runs-on, on the Ubuntu 26.04 runners.
-    runs-on: &runner-26 ${{ vars.CI_RUNNERS != 'hosted' && ((github.event_name != 'pull_request' && vars.CI_RUNNERS == 'self-hosted') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(github.event.pull_request.labels.*.name, 'self-hosted') || (vars.CI_RUNNERS == 'self-hosted' && !github.event.pull_request.draft && !contains(fromJSON('["renovate[bot]","dependabot[bot]","hanthor-hive-agent[bot]","tuna-reef-hive[bot]"]'), github.event.pull_request.user.login))))) && 'tuna-ci-26.04' || 'ubuntu-26.04' }}
+    runs-on: &runner-26 ${{ vars.CI_RUNNERS != 'hosted' && ((github.event_name != 'pull_request' && vars.CI_RUNNERS == 'karnataka') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (contains(github.event.pull_request.labels.*.name, 'self-hosted') || (vars.CI_RUNNERS == 'karnataka' && !github.event.pull_request.draft && !contains(fromJSON('["renovate[bot]","dependabot[bot]","hanthor-hive-agent[bot]","tuna-reef-hive[bot]"]'), github.event.pull_request.user.login))))) && 'tuna-ci-26.04' || 'ubuntu-26.04' }}
     # Runs beside check: runner minutes are free here, and a red check still
     # fails ci-gate. (fprint-phase-proof, desktop-proofs and gtk-shell stay
     # behind check: they check out its tested_sha output.)

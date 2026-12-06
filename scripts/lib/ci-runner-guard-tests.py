@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The self-hosted runners are opt-in (docs/ci-runners.md): a same-repository
 pull request reaches them with the `self-hosted` label, and the rest of the
-repository's own runs only while CI_RUNNERS is `self-hosted`. Fork pull
+repository's own runs only while CI_RUNNERS is `karnataka`. Fork pull
 requests never reach them, and drafts and bot pull requests only with the label.
 
 Evaluates every `runs-on` expression in ci.yml for each event shape and runs
@@ -109,12 +109,16 @@ class RunsOnExpression(unittest.TestCase):
                 ('', 'push', None, hosted),
                 ('', 'schedule', None, hosted),
                 ('', 'merge_group', None, hosted),
-                # self-hosted: the repository's own runs use the pool.
-                ('self-hosted', 'pull_request', REPO, own),
-                ('self-hosted', 'pull_request', FORK, hosted),
-                ('self-hosted', 'push', None, own),
-                ('self-hosted', 'schedule', None, own),
-                ('self-hosted', 'merge_group', None, group),
+                # karnataka: the repository's own runs use the pool.
+                ('karnataka', 'pull_request', REPO, own),
+                ('karnataka', 'pull_request', FORK, hosted),
+                ('karnataka', 'push', None, own),
+                ('karnataka', 'schedule', None, own),
+                ('karnataka', 'merge_group', None, group),
+                # The value that selected the pool before 2026-12-06 no
+                # longer does, so a leftover variable cannot hold runs.
+                ('self-hosted', 'pull_request', REPO, hosted),
+                ('self-hosted', 'push', None, hosted),
                 ('hosted', 'pull_request', REPO, hosted),
                 ('hosted', 'push', None, hosted),
                 ('hosted', 'merge_group', None, group_hosted),
@@ -133,7 +137,7 @@ class RunsOnExpression(unittest.TestCase):
             own = 'tuna-ci-24.04' if name == 'runner-24' else 'tuna-ci-26.04'
             cases = [
                 # (head repository, draft, labels, author) -> label with
-                # CI_RUNNERS unset, then with CI_RUNNERS=self-hosted
+                # CI_RUNNERS unset, then with CI_RUNNERS=karnataka
                 (REPO, False, (), 'hanthor', hosted, own),
                 (REPO, True, (), 'hanthor', hosted, hosted),
                 (REPO, True, ('self-hosted',), 'hanthor', own, own),
@@ -152,7 +156,7 @@ class RunsOnExpression(unittest.TestCase):
                 with self.subTest(alias=name, head=head, draft=draft, labels=labels, author=author):
                     self.assertEqual(evaluate(expression, '', 'pull_request', head, draft, labels, author), unset)
                     self.assertEqual(
-                        evaluate(expression, 'self-hosted', 'pull_request', head, draft, labels, author), opted_in)
+                        evaluate(expression, 'karnataka', 'pull_request', head, draft, labels, author), opted_in)
                     # The rollback switch still wins.
                     self.assertEqual(evaluate(expression, 'hosted', 'pull_request', head, draft, labels, author),
                                      hosted)

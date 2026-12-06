@@ -37,21 +37,23 @@ already ran hosted for drafts, bots and forks.
 
 The pool is opt-in two ways, and `CI_RUNNERS=hosted` overrides both:
 
-- the repository variable `CI_RUNNERS` set to `self-hosted` sends pushes,
+- the repository variable `CI_RUNNERS` set to `karnataka` sends pushes,
   schedules, dispatches and eligible pull requests to the pool, as before
-  2026-12-06 (`gh variable set CI_RUNNERS -b self-hosted -R tuna-os/tuna-desktop`);
+  2026-12-06 (`gh variable set CI_RUNNERS -b karnataka -R tuna-os/tuna-desktop`).
+  The old value `self-hosted` no longer selects the pool, so a variable left
+  over from before cannot hold runs;
 - the `self-hosted` label sends one same-repository pull request to the pool,
   whatever the variable (unless it is `hosted`).
 
 A pull request is eligible when its head repository is `tuna-os/tuna-desktop`
 and either it carries the `self-hosted` label, or `CI_RUNNERS` is
-`self-hosted`, it is ready for review (not a draft) and its author is not
+`karnataka`, it is ready for review (not a draft) and its author is not
 one of the bots `renovate[bot]`, `dependabot[bot]`,
 `hanthor-hive-agent[bot]` or `tuna-reef-hive[bot]`. Fork pull requests
 never reach the pool, label or not. A merge group's `*runner-24` jobs always
 use GitHub-hosted `ubuntu-24.04` ([below](#what-a-merge-group-runs)).
 
-| Pull request | `CI_RUNNERS` unset | `CI_RUNNERS=self-hosted` |
+| Pull request | `CI_RUNNERS` unset | `CI_RUNNERS=karnataka` |
 | --- | --- | --- |
 | Ready for review, human author | GitHub-hosted | self-hosted |
 | Draft | GitHub-hosted (and only `check` runs) | GitHub-hosted |
@@ -709,7 +711,7 @@ without editing files applies the same `--set` to both sets:
    empty (or cancel the remaining runs).
 4. Undo in reverse order: `.github/runners/deploy --sets-only`, then
    `gh variable delete CI_RUNNERS -R tuna-os/tuna-desktop` (hosted by
-   default, label opt-in) or `gh variable set CI_RUNNERS -b self-hosted …`
+   default, label opt-in) or `gh variable set CI_RUNNERS -b karnataka …`
    (the pool for every eligible run).
 
 Jobs already queued for a `tuna-ci-*` label when you flip the variable keep
