@@ -1540,6 +1540,10 @@ impl WindowManager {
                 {
                     self.transient_parent(*id)
                 }
+                // X11 modal role: a dialog the compositor attached to its
+                // managed X11 parent (the same relation modal_target uses).
+                #[cfg(feature = "xwayland")]
+                WindowSurface::X11(_) if w.x11_parent.is_some() => self.transient_parent(*id),
                 _ => None,
             })
             .collect();
@@ -3409,6 +3413,36 @@ impl WindowManager {
             self.check_alive(id);
         }
         true
+    }
+
+    /// Whether `id` is a modal dialog of another window, as focus treats
+    /// one ([`Self::modal_target`]): Mutter's attached dialogs.
+    fn is_modal_dialog(&self, id: u64) -> bool {
+        let Some(w) = self.windows.get(&id) else {
+            return false;
+        };
+        let modal = w.x11_parent.is_some()
+            || match w.surface.underlying_surface() {
+                WindowSurface::Wayland(toplevel) => read_modal(toplevel),
+                #[cfg(feature = "xwayland")]
+                WindowSurface::X11(_) => false,
+            };
+        modal && self.transient_parent(id).is_some()
+    }
+
+    /// The window a modal dialog `id` attaches to, through any modal
+    /// dialogs between (workspace.js gives an attached dialog to the
+    /// preview of its root parent); `None` when `id` is no modal dialog.
+    pub fn attached_dialog_root(&self, id: u64) -> Option<u64> {
+        let mut current = id;
+        // Bounded: a parent cycle a client builds cannot spin here.
+        for _ in 0..8 {
+            if !self.is_modal_dialog(current) {
+                return (current != id).then_some(current);
+            }
+            current = self.transient_parent(current)?;
+        }
+        None
     }
 
     /// The window focus lands on when `id` is asked for: its mapped
@@ -6160,6 +6194,13 @@ impl WindowManager {
             ManagerInput::TouchUp { slot, time } => self.touch_up(state, slot, time),
             ManagerInput::TouchFrame { .. } => self.touch_frame(state),
             ManagerInput::TouchCancel { .. } => self.cancel_touch(state),
+            // GNOME's lock screen is the shell's own and takes no pinch
+            // or hold, so no client hears them while locked.
+            ManagerInput::PinchBegin { .. }
+            | ManagerInput::PinchUpdate { .. }
+            | ManagerInput::PinchEnd { .. }
+            | ManagerInput::HoldBegin { .. }
+            | ManagerInput::HoldEnd { .. } => {}
             _ => {}
         }
     }
@@ -7812,7 +7853,7 @@ impl WindowManager {
         let ids: Vec<u64> = self.windows.keys().copied().collect();
         for id in ids {
             if self.window_layout(id) == Some(WindowLayout::Strip) {
-                self.apply_layout(state, id, WindowLayout::Strip);
+                self.apply_layout_with(state, id, WindowLayout::Strip, true);
             }
         }
         self.strip_hints = self.current_strip_hints();
@@ -8005,6 +8046,22 @@ impl WindowManager {
     /// (moving between managed layouts keeps the original restore),
     /// set the computed geometry, and advertise the new state.
     fn apply_layout(&mut self, state: &mut State, id: u64, layout: WindowLayout) -> bool {
+        self.apply_layout_with(state, id, layout, false)
+    }
+
+    /// [`apply_layout`](Self::apply_layout); `only_changes` sends a
+    /// configure only when the window's size or states differ from what
+    /// it was last told. Client requests are always answered (xdg-shell
+    /// expects a configure for each), but re-laying out the strip touches
+    /// every column on each column operation, and Mutter configures a
+    /// window only when its state changes (#1494).
+    fn apply_layout_with(
+        &mut self,
+        state: &mut State,
+        id: u64,
+        layout: WindowLayout,
+        only_changes: bool,
+    ) -> bool {
         self.settle(id);
         // No output, no work area to fit: the window keeps its geometry
         // and takes the layout, fitted once an output returns
@@ -8032,10 +8089,13 @@ impl WindowManager {
             window.restore = Some(window.geometry);
         }
         let old = window.geometry;
+        let only_changes = only_changes && window.layout == layout;
         window.layout = layout;
         window.geometry = area;
-        self.configure(id, self.model.focused() == Some(id));
-        eprintln!("tuna-compositor: window {id} {layout:?}");
+        self.configure_with(id, self.model.focused() == Some(id), only_changes);
+        if !only_changes || old.size != area.size {
+            eprintln!("tuna-compositor: window {id} {layout:?}");
+        }
         if layout != WindowLayout::Strip {
             self.note_size_change(id, old);
         }
@@ -8479,17 +8539,23 @@ impl WindowManager {
     }
 
     /// Track Super/Shift hold state for workspace keybindings. The
-    /// modifier events themselves still forward to clients. Every
-    /// transition is logged: a press the harness never sent (or a
-    /// release it never delivered) shows up here first.
+    /// modifier events themselves still forward to clients. Under
+    /// `TUNA_MODIFIER_TRACE` every transition is logged once: a press
+    /// the harness never sent (or a release it never delivered) shows
+    /// up here first. An event reaches this twice (`note_modifiers`
+    /// runs before `on_input`), so only a change of state is a line.
     fn track_workspace_modifiers(&mut self, keycode: u32, pressed: bool) {
-        if keycode == SUPER_LEFT_KEYCODE || keycode == SUPER_RIGHT_KEYCODE {
-            eprintln!("tuna-compositor: modifier super keycode={keycode} pressed={pressed}");
-            self.super_held = pressed;
+        let (name, held) = if keycode == SUPER_LEFT_KEYCODE || keycode == SUPER_RIGHT_KEYCODE {
+            ("super", &mut self.super_held)
         } else if keycode == SHIFT_LEFT_KEYCODE || keycode == SHIFT_RIGHT_KEYCODE {
-            eprintln!("tuna-compositor: modifier shift keycode={keycode} pressed={pressed}");
-            self.shift_held = pressed;
+            ("shift", &mut self.shift_held)
+        } else {
+            return;
+        };
+        if let Some(line) = modifier_trace_line(*MODIFIER_TRACE, name, keycode, *held, pressed) {
+            eprintln!("{line}");
         }
+        *held = pressed;
     }
 
     /// Focus the topmost window on `workspace`, or unfocus when empty.
@@ -8652,6 +8718,40 @@ pub enum ManagerInput {
         cancelled: bool,
         time: u32,
     },
+    /// Touchpad pinch gesture phases, any finger count. GNOME 51's shell
+    /// takes no pinch (its swipe trackers read only TOUCHPAD_SWIPE), so
+    /// Mutter hands every pinch to the client under the pointer through
+    /// pointer-gestures (meta-wayland-pointer.c:999-1001,
+    /// meta-wayland-pointer-gesture-pinch.c).
+    PinchBegin {
+        fingers: u32,
+        time: u32,
+    },
+    PinchUpdate {
+        /// Motion of the fingers' centre since the last update.
+        delta: Point<f64, Logical>,
+        /// Scale against the begin (1.0 = unchanged).
+        scale: f64,
+        /// Degrees clockwise since the last update.
+        rotation: f64,
+        time: u32,
+    },
+    PinchEnd {
+        cancelled: bool,
+        time: u32,
+    },
+    /// Touchpad hold gesture phases (fingers resting without motion).
+    /// The client under the pointer receives them, as from Mutter
+    /// (meta-wayland-pointer-gesture-hold.c); GTK stops kinetic
+    /// scrolling on a hold begin.
+    HoldBegin {
+        fingers: u32,
+        time: u32,
+    },
+    HoldEnd {
+        cancelled: bool,
+        time: u32,
+    },
     /// Touchscreen contacts (P-DS-04, #345), in logical coordinates:
     /// delivered as `wl_touch` to the surface under each point when it
     /// began, never as pointer events (Mutter emulates no pointer for
@@ -8684,6 +8784,26 @@ pub enum ManagerInput {
 /// normalizes back to evdev in [`translate_input`] so every table in
 /// this file stays in evdev keycodes on all backends.
 pub const XKB_X11_OFFSET: u32 = 8;
+
+/// Per-keypress modifier tracing is a proof aid, not a session log line:
+/// stderr reaches the journal at warning priority through
+/// gdm-wayland-session, where himachal's journal had every Super and
+/// Shift press and release twice. Proofs that count Super releases set `TUNA_MODIFIER_TRACE`.
+static MODIFIER_TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("TUNA_MODIFIER_TRACE").is_some());
+
+/// The trace line for a Super/Shift event, when tracing is on and the
+/// event changes the held state.
+fn modifier_trace_line(
+    enabled: bool,
+    name: &str,
+    keycode: u32,
+    held: bool,
+    pressed: bool,
+) -> Option<String> {
+    (enabled && held != pressed)
+        .then(|| format!("tuna-compositor: modifier {name} keycode={keycode} pressed={pressed}"))
+}
 
 /// Overview trigger keycodes (evdev, 002 R1).
 pub const SUPER_LEFT_KEYCODE: u32 = 125;
@@ -9227,6 +9347,11 @@ impl TriggerState {
             | ManagerInput::SwipeBegin { .. }
             | ManagerInput::SwipeUpdate { .. }
             | ManagerInput::SwipeEnd { .. }
+            | ManagerInput::PinchBegin { .. }
+            | ManagerInput::PinchUpdate { .. }
+            | ManagerInput::PinchEnd { .. }
+            | ManagerInput::HoldBegin { .. }
+            | ManagerInput::HoldEnd { .. }
             | ManagerInput::TouchMotion { .. }
             | ManagerInput::TouchUp { .. }
             | ManagerInput::TouchFrame { .. }
@@ -9603,6 +9728,11 @@ impl WindowManager {
                     pointer.frame(state);
                 }
             }
+            ManagerInput::PinchBegin { .. }
+            | ManagerInput::PinchUpdate { .. }
+            | ManagerInput::PinchEnd { .. }
+            | ManagerInput::HoldBegin { .. }
+            | ManagerInput::HoldEnd { .. } => self.pointer_gesture(state, input),
             ManagerInput::TouchDown { slot, pos, time } => self.touch_down(state, slot, pos, time),
             ManagerInput::TouchMotion { slot, pos, time } => {
                 self.touch_motion(state, slot, pos, time)
@@ -9611,6 +9741,71 @@ impl WindowManager {
             ManagerInput::TouchFrame { .. } => self.touch_frame(state),
             ManagerInput::TouchCancel { .. } => self.cancel_touch(state),
         }
+    }
+
+    /// A touchpad pinch or hold phase for the client under the pointer
+    /// (pointer-gestures), as Mutter forwards them
+    /// (meta-wayland-pointer.c:999-1005). Smithay sends the active
+    /// gesture's cancelled end when the pointer leaves the surface, as
+    /// Mutter's `meta_wayland_pointer_client_maybe_cancel_gesture` does.
+    fn pointer_gesture(&mut self, state: &mut State, input: ManagerInput) {
+        use smithay::input::pointer::{
+            GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent,
+        };
+        let Some(pointer) = self.pointer.clone() else {
+            return;
+        };
+        match input {
+            ManagerInput::PinchBegin { fingers, time } => pointer.gesture_pinch_begin(
+                state,
+                &GesturePinchBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                },
+            ),
+            ManagerInput::PinchUpdate {
+                delta,
+                scale,
+                rotation,
+                time,
+            } => pointer.gesture_pinch_update(
+                state,
+                &GesturePinchUpdateEvent {
+                    time,
+                    delta,
+                    scale,
+                    rotation,
+                },
+            ),
+            ManagerInput::PinchEnd { cancelled, time } => pointer.gesture_pinch_end(
+                state,
+                &GesturePinchEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    cancelled,
+                },
+            ),
+            ManagerInput::HoldBegin { fingers, time } => pointer.gesture_hold_begin(
+                state,
+                &GestureHoldBeginEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    fingers,
+                },
+            ),
+            ManagerInput::HoldEnd { cancelled, time } => pointer.gesture_hold_end(
+                state,
+                &GestureHoldEndEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    cancelled,
+                },
+            ),
+            _ => return,
+        }
+        pointer.frame(state);
     }
 
     /// A key while the focused window inhibits shortcuts
@@ -10592,6 +10787,25 @@ fn reaches_panel(panel: Rectangle<i32, Logical>, frame: Rectangle<i32, Logical>)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modifier_trace_is_opt_in_and_one_line_per_transition() {
+        // Off by default: no per-keypress line reaches the journal.
+        assert_eq!(modifier_trace_line(false, "super", 125, false, true), None);
+        // On: a press and a release are one line each; the second
+        // sighting of the same event (note_modifiers, then on_input) is
+        // not a transition.
+        assert_eq!(
+            modifier_trace_line(true, "super", 125, false, true).as_deref(),
+            Some("tuna-compositor: modifier super keycode=125 pressed=true")
+        );
+        assert_eq!(modifier_trace_line(true, "super", 125, true, true), None);
+        assert_eq!(
+            modifier_trace_line(true, "shift", 42, true, false).as_deref(),
+            Some("tuna-compositor: modifier shift keycode=42 pressed=false")
+        );
+        assert_eq!(modifier_trace_line(true, "shift", 42, false, false), None);
+    }
+
     use super::*;
 
     #[test]
