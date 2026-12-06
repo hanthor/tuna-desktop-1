@@ -42,6 +42,7 @@ pub mod extensions;
 
 pub use error::ShellHostError;
 pub mod favorites;
+pub mod fuzzy;
 pub mod icons;
 pub mod intake;
 pub mod introspect;
