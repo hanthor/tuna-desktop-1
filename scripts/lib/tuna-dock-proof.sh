@@ -78,8 +78,7 @@ dock_point() {
 # dock_click NAME [BUTTON]: click the dock's button named NAME.
 dock_click() {
     dock_at="$(dock_point "$1")" || return 1
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $dock_at
+    xdotool mousemove --window "$WID" "${dock_at% *}" "${dock_at#* }"
     sleep 0.3
     xdotool click "${2:-1}"
 }
@@ -248,8 +247,7 @@ dock_gates() {
     gsettings set org.tuna.shell.dock scroll-action switch-workspace
     dock_workspace="$(jq .active_workspace "$CSTATE")"
     dock_at="$(dock_point "Show Apps")" || fail G-DOCK-SCROLL "Show Apps has no bounds"
-    # shellcheck disable=SC2086
-    xdotool mousemove --window "$WID" $dock_at
+    xdotool mousemove --window "$WID" "${dock_at% *}" "${dock_at#* }"
     sleep 0.3
     xdotool click 5
     cstate ".active_workspace == $((dock_workspace + 1))" "scrolled a workspace down" ||
