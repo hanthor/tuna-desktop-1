@@ -12,6 +12,19 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 const OPERATION_LIMIT: Duration = Duration::from_secs(2);
+/// Longest wait between retries of a read that keeps failing, such as a
+/// session without the GNOME color schema installed (#1542).
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Retry wait after `failures` consecutive failed reads: [`READ_INTERVAL`]
+/// doubled per further failure, capped at [`MAX_RETRY_INTERVAL`], so an
+/// absent schema stops waking the session every few seconds.
+fn retry_interval(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    READ_INTERVAL
+        .saturating_mul(1 << doublings)
+        .min(MAX_RETRY_INTERVAL)
+}
 const KEYS: [(&str, &str); 6] = [
     (KEY_ENABLED, "b"),
     (KEY_TEMPERATURE, "u"),
@@ -50,6 +63,8 @@ struct State {
     stopped: bool,
     status: CacheStatus,
     last: Option<Instant>,
+    /// Consecutive failed reads since the last success.
+    failures: u32,
     completion: Option<(Instant, Result<NightLightConfig, ReadError>)>,
     preview: Option<PreviewRequest>,
 }
@@ -106,6 +121,7 @@ impl Reader {
                 stopped: false,
                 status: CacheStatus::Unavailable,
                 last: None,
+                failures: 0,
                 completion: None,
                 preview: None,
             }),
@@ -163,7 +179,7 @@ impl Reader {
                 // failed or never-completed read is retried on a timer (#1542).
                 && state.last.is_none_or(|last| {
                     state.status != CacheStatus::Fresh
-                        && now.saturating_duration_since(last) >= READ_INTERVAL
+                        && now.saturating_duration_since(last) >= retry_interval(state.failures)
                 });
             (state.completion.take(), request)
         };
@@ -186,7 +202,7 @@ impl Reader {
                 None => Some(
                     state
                         .last
-                        .and_then(|last| last.checked_add(READ_INTERVAL))
+                        .and_then(|last| last.checked_add(retry_interval(state.failures)))
                         .unwrap_or(now)
                         .max(now),
                 ),
@@ -359,8 +375,10 @@ impl Shared {
             }
             state.active = None;
             state.status = if result.is_ok() {
+                state.failures = 0;
                 CacheStatus::Fresh
             } else {
+                state.failures = state.failures.saturating_add(1);
                 CacheStatus::Unavailable
             };
             if let Some(request) = state.preview.as_ref() {
@@ -703,12 +721,37 @@ mod tests {
         assert_eq!(reader.status(), CacheStatus::Unavailable);
         assert_eq!(reader.next_deadline(poll_at), Some(poll_at + READ_INTERVAL));
         assert!(events.try_recv().is_err(), "no retry before the interval");
-        assert!(reader.poll(poll_at + READ_INTERVAL).is_none());
+        let retry_at = poll_at + READ_INTERVAL;
+        assert!(reader.poll(retry_at).is_none());
+        assert_eq!(events.recv_timeout(HARNESS_LIMIT).unwrap(), "entered");
+        // #1542: a second failure waits twice as long, so a missing schema
+        // backs off instead of waking the session every interval.
+        answers.send(Err(ReadError("no schema".into()))).unwrap();
+        let deadline = Instant::now() + HARNESS_LIMIT;
+        while reader.shared.state.lock().unwrap().active.is_some() {
+            let now = Instant::now();
+            assert!(now < deadline, "the second failed read never completed");
+            loop_.dispatch(Some(deadline - now), &mut 0).unwrap();
+        }
+        let last = reader.shared.state.lock().unwrap().last.unwrap();
+        assert!(reader.poll(last).is_none());
+        assert_eq!(reader.next_deadline(last), Some(last + 2 * READ_INTERVAL));
+        assert!(reader.poll(last + READ_INTERVAL).is_none());
+        assert!(events.try_recv().is_err(), "no retry before the backoff");
+        assert!(reader.poll(last + 2 * READ_INTERVAL).is_none());
         assert_eq!(events.recv_timeout(HARNESS_LIMIT).unwrap(), "entered");
         answers
             .send(Ok(RawSettings::schema_defaults().into_config()))
             .unwrap();
         retired(reader, &events);
+    }
+    #[test]
+    fn retry_interval_doubles_up_to_the_cap() {
+        assert_eq!(retry_interval(0), READ_INTERVAL);
+        assert_eq!(retry_interval(1), READ_INTERVAL);
+        assert_eq!(retry_interval(2), 2 * READ_INTERVAL);
+        assert_eq!(retry_interval(3), 4 * READ_INTERVAL);
+        assert_eq!(retry_interval(u32::MAX), MAX_RETRY_INTERVAL);
     }
     /// Observing a quarantined worker's exit only synchronizes the test with
     /// it; quarantine itself already happened.
