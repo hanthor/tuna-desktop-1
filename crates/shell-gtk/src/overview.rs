@@ -937,7 +937,11 @@ impl OverviewUi {
         // window changes leaks no pool: the compositor releases shm
         // buffers once uploaded (#1084), so GDK never forgets one it
         // still holds (S-GROWTH, #307).
-        let dash = layer_window(app, "tuna-shell-dash", "tuna-overview-dash");
+        let dash = layer_window(
+            app,
+            tuna_shell_control::DASH_NAMESPACE,
+            "tuna-overview-dash",
+        );
         dash.set_anchor(Edge::Bottom, true);
         dash.set_margin(Edge::Bottom, 12);
         dash.set_keyboard_mode(KeyboardMode::None);
@@ -962,8 +966,9 @@ impl OverviewUi {
             grid.set_anchor(edge, true);
         }
         // GNOME's apps scroll view: 232..673 on 1280x800, below the
-        // workspace thumbnails and above the dash.
-        grid.set_margin(Edge::Top, 200);
+        // workspace thumbnails and above the dash. The top follows the
+        // monitor's height with the compositor's strip (`app_grid_margin`).
+        grid.set_margin(Edge::Top, app_grid_margin(primary_monitor_size().1));
         grid.set_margin(Edge::Bottom, 127);
         grid.set_keyboard_mode(KeyboardMode::None);
         grid.set_title(Some("App Grid"));
@@ -1975,11 +1980,9 @@ impl OverviewUi {
         me.menus.close();
         // GNOME's paged icon grid: its mode (columns x rows) from the
         // area's shape, 113px tiles 12px apart, 24px below the top.
-        let (mon_w, mon_h) = gtk::gdk::Display::default()
-            .and_then(|d| d.monitors().item(0))
-            .and_downcast::<gtk::gdk::Monitor>()
-            .map(|m| (m.geometry().width(), m.geometry().height()))
-            .unwrap_or((1280, 800));
+        let (mon_w, mon_h) = primary_monitor_size();
+        // The monitor may have changed since the grid was placed.
+        me.grid.set_margin(Edge::Top, app_grid_margin(mon_h));
         // The grid sits between the search entry and the dash.
         let (columns, rows) = crate::logic::grid_mode(mon_w, mon_h - 250);
         let per_page = columns * rows;
@@ -2328,6 +2331,74 @@ impl OverviewUi {
             me.entry.grab_focus();
         } else {
             me.actions.open_overview();
+        }
+    }
+
+    /// Whether the overview is open: its Ctrl+Alt+Tab groups are mapped.
+    pub fn is_open(ui: &Rc<RefCell<Self>>) -> bool {
+        ui.borrow().open
+    }
+
+    /// The search entry's left edge on a monitor `monitor_width` wide
+    /// (the search surface is centred), which orders the Search group
+    /// among the others in the Ctrl+Alt+Tab popup.
+    pub fn search_entry_x(ui: &Rc<RefCell<Self>>, monitor_width: i32) -> f64 {
+        let me = ui.borrow();
+        let width = me.entry.width().max(me.entry.width_request());
+        f64::from((monitor_width - width).max(0)) / 2.0
+    }
+
+    /// GNOME's Ctrl+Alt+Tab focus callbacks for the overview's groups:
+    /// the Dash and Search take the focus as St's `navigate_focus` gives
+    /// it (the first item, the entry); Apps checks Show Apps and Windows
+    /// unchecks it, then the first icon or window preview takes the focus
+    /// (overviewControls.js).
+    pub fn focus_group(ui: &Rc<RefCell<Self>>, group: crate::ctrl_alt_tab::Group) {
+        use crate::ctrl_alt_tab::Group;
+        if !ui.borrow().open {
+            return;
+        }
+        match group {
+            Group::Dash => {
+                Self::enter_dash(ui);
+            }
+            Group::Search => {
+                let me = ui.borrow();
+                me.reset_keynav();
+                me.entry.grab_focus();
+            }
+            Group::Apps | Group::OverviewWindows => {
+                let apps = group == Group::Apps;
+                let toggle = ui.borrow().show_apps.as_ref().map(|(t, _)| t.clone());
+                if let Some(toggle) = toggle {
+                    if toggle.is_active() != apps {
+                        toggle.set_active(apps);
+                    }
+                }
+                ui.borrow().reset_keynav();
+                ui.borrow().entry.grab_focus();
+                // Once the grid is rebuilt, or the window picker's
+                // previews are placed again after the grid: try for a
+                // five seconds (a loaded session rebuilds the grid or places
+                // the previews slowly), the entry keeping the focus meanwhile.
+                let weak = Rc::downgrade(ui);
+                let tries = Cell::new(0u32);
+                glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                    let Some(ui) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let still_wanted = {
+                        let me = ui.borrow();
+                        me.open && me.apps_shown.get() == apps && me.keynav.get() == Keynav::Search
+                    };
+                    tries.set(tries.get() + 1);
+                    if !still_wanted || Self::enter_keynav(&ui, false) || tries.get() >= 100 {
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                });
+            }
+            Group::Windows | Group::TopBar => {}
         }
     }
 
@@ -3310,8 +3381,10 @@ fn paged_grid(
     }
     motion.connect_leave(move |_| pager.end());
     overlay.add_controller(motion);
-    // PageUp / PageDown, as GNOME's grid binds them.
+    // PageUp / PageDown, as GNOME's grid binds them. In the capture
+    // phase: a page's FlowBox binds these keys to its own cursor.
     let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let carousel = carousel.clone();
         keys.connect_key_pressed(move |_, key, _, _| match key {
@@ -3805,6 +3878,23 @@ fn on_drop(
     widget.add_controller(target);
 }
 
+/// The first monitor's logical size (1280x800 before one is known).
+fn primary_monitor_size() -> (i32, i32) {
+    gtk::gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_downcast::<gtk::gdk::Monitor>()
+        .map(|m| (m.geometry().width(), m.geometry().height()))
+        .unwrap_or((1280, 800))
+}
+
+/// The app grid layer's top margin below the bar on a monitor
+/// `monitor_height` tall: under the compositor's workspace strip, which
+/// grows with the work area (GNOME 51's `SMALL_WORKSPACE_RATIO`).
+fn app_grid_margin(monitor_height: i32) -> i32 {
+    let work_height = monitor_height - tuna_shell_control::PANEL_HEIGHT as i32;
+    tuna_shell_control::app_grid::grid_top(work_height)
+}
+
 /// The content-wide dash (#503): its surface is as wide as its tiles, up
 /// to the monitor's width, rather than spanning the monitor.
 fn dash_fit_width(natural: i32, monitor_width: i32) -> i32 {
@@ -3840,7 +3930,19 @@ fn fuzzy_app_search() -> bool {
 
 #[cfg(test)]
 mod dash_fit_tests {
-    use super::{dash_fit_width, dash_icon_origin};
+    use super::{app_grid_margin, dash_fit_width, dash_icon_origin};
+
+    #[test]
+    fn the_app_grid_starts_below_the_workspace_strip() {
+        // GNOME 51's 232 on 1280x800 (32 px bar + 200).
+        assert_eq!(app_grid_margin(800), 200);
+        // himachal, 1920x1200 at scale 1: the compositor's strip ends at
+        // 277, so the grid starts at 292, not 232 under it.
+        assert_eq!(app_grid_margin(1200), 260);
+        // Short screens: the strip shrinks and the grid moves up.
+        assert_eq!(app_grid_margin(720), 188);
+        assert_eq!(app_grid_margin(768), 195);
+    }
 
     #[test]
     fn the_dash_is_as_wide_as_its_tiles_up_to_the_monitor() {
