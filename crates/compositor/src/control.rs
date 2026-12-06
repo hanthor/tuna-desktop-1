@@ -750,9 +750,9 @@ impl<'a> Session<'a> {
     }
 
     /// Send whether an overview window drag is running. Peers older than
-    /// 0.66 cannot decode it and receive nothing.
+    /// 0.67 cannot decode it and receive nothing.
     pub fn send_overview_window_drag(&mut self, dragging: bool) -> Result<(), ControlError> {
-        if self.peer_minor < 66 {
+        if self.peer_minor < 67 {
             return Ok(());
         }
         self.conn
@@ -1083,7 +1083,9 @@ impl<'a> Session<'a> {
                 // ends. One owed result per service; the password service
                 // shares the legacy unlock slot, so the two exclude each other.
                 let pending = match service {
-                    tuna_shell_control::AuthService::Password => &mut self.unlock_pending,
+                    // Smartcard shares the password conversation's Slot.
+                    tuna_shell_control::AuthService::Password
+                    | tuna_shell_control::AuthService::Smartcard => &mut self.unlock_pending,
                     tuna_shell_control::AuthService::Fingerprint => &mut self.fingerprint_pending,
                 };
                 if pending.is_some() || self.peer_minor < 44 {
@@ -2073,7 +2075,7 @@ pub struct ControlHub {
     /// runtime, and the value every live session holds.
     panel_near: bool,
     panel_near_sent: Option<bool>,
-    /// A window preview is being dragged in the overview (0.66).
+    /// A window preview is being dragged in the overview (0.67).
     window_drag: bool,
     window_drag_sent: bool,
     /// Each flagged window's attention flags `(demands_attention,
@@ -2499,6 +2501,11 @@ impl ControlHub {
         hovered: Option<u64>,
     ) {
         self.previews = (previews, hovered);
+    }
+
+    /// The previews and hovered preview last handed to the shell's chrome.
+    pub fn overview_previews(&self) -> (&[tuna_shell_control::PreviewInfo], Option<u64>) {
+        (&self.previews.0, self.previews.1)
     }
 
     /// Whether `origin`'s authentication result is still owed to a live,

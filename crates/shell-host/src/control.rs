@@ -180,7 +180,7 @@ pub enum Handled {
     /// Whether a window reaches the GTK top bar (0.63): the opt-in shell
     /// blur turns the bar opaque while it holds.
     WindowNearPanel(bool),
-    /// An overview window drag started or ended (0.66): the dash fades.
+    /// An overview window drag started or ended (0.67): the dash fades.
     OverviewWindowDrag(bool),
     /// A window's attention flags changed (0.64): mutter's
     /// `demands-attention` and `urgent`, for gnome-shell's "“%s” is

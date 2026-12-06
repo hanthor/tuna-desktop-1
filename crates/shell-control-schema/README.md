@@ -107,8 +107,13 @@ before decoding.
   `org.gnome.desktop.input-sources xkb-model`; empty keeps xkbcommon's
   default, and a model the installed rules lack falls back to it in the
   compositor.
-- Overview window drag (0.66): `Message::OverviewWindowDrag { dragging }`
-  (peers >=66 only) says whether a window preview is being dragged in the
+- Smart-card unlock (0.66): `AuthService::Smartcard` (appended) starts
+  the lock screen's PIN conversation on the `tuna-lock-smartcard` PAM
+  service (`pam_sss`). It uses the password conversation's relay and Slot,
+  so it excludes the password service while it runs; the compositor
+  enforces `org.gnome.login-screen enable-smartcard-authentication`.
+- Overview window drag (0.67): `Message::OverviewWindowDrag { dragging }`
+  (peers >=67 only) says whether a window preview is being dragged in the
   overview; sent on change and in a handshake only while a drag runs. The
   shell fades the dash to opacity 128 and back (gnome-shell `dash.js`
   `_onWindowDragBegin`, 125 ms ease-out-quad).
