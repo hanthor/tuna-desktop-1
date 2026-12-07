@@ -130,12 +130,6 @@ impl RemoteSession {
             .send(ToLoop::RemoteClipboard(request))
             .map_err(|_| fdo::Error::Failed("compositor gone".into()))
     }
-    fn unsupported(&self, header: &zbus::message::Header<'_>) -> fdo::Result<()> {
-        self.admitted(header, true)?;
-        Err(fdo::Error::NotSupported(
-            "this input capability is not advertised".into(),
-        ))
-    }
     fn absolute(&self, stream_path: &str, x: f64, y: f64) -> fdo::Result<Input> {
         finite_pair(x, y)?;
         let captures = self
