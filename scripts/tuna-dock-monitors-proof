@@ -36,6 +36,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +54,12 @@ def run(out):
     out.mkdir(parents=True, exist_ok=True)
     private = out / "private"
     private.mkdir(mode=0o700, exist_ok=True)
+    # The runtime dir holds the session's sockets, and a unix socket path
+    # is capped at 108 bytes: the compositor's control socket is named
+    # tuna-<session>.control inside it, and under the CI workspace this
+    # out dir is too deep for that, so the runtime dir lives in /tmp (as
+    # vm-boot-tests' runtime does).
+    runtime = Path(tempfile.mkdtemp(prefix="tuna-dock-monitors-"))
     config = out / "config"
     config.mkdir(exist_ok=True)
     schemas = out / "schemas"
@@ -61,7 +68,7 @@ def run(out):
     subprocess.run(["glib-compile-schemas", "--strict", str(schemas)], check=True)
     state_path = out / "state.json"
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
-    env.update(XDG_RUNTIME_DIR=str(private), GSK_RENDERER="cairo", GSETTINGS_BACKEND="keyfile",
+    env.update(XDG_RUNTIME_DIR=str(runtime), GSK_RENDERER="cairo", GSETTINGS_BACKEND="keyfile",
                GSETTINGS_SCHEMA_DIR=str(schemas), ADW_DISABLE_PORTAL="1", LIBSEAT_BACKEND="seatd",
                TUNA_COMPOSITOR_STATE=str(state_path), TUNA_DASH_TRACE="1",
                XDG_CONFIG_HOME=str(config), XDG_STATE_HOME=str(private / "state"),
@@ -293,6 +300,7 @@ def run(out):
             vkms.destroy()
         except subprocess.CalledProcessError as error:
             print(f"tuna-dock-monitors-proof: vkms teardown: {error}", file=sys.stderr)
+        shutil.rmtree(runtime, ignore_errors=True)
         (out / "assertions.txt").write_text("".join(
             f"{name} {'pass' if value[0] else 'fail'} {value[1]}\n" for name, value in assertions.items()))
     for name, value in assertions.items():
