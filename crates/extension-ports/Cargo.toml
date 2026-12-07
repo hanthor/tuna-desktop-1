@@ -16,6 +16,10 @@ path = "src/bin/tuna-ext-budslink.rs"
 name = "tuna-ext-syncthing"
 path = "src/bin/tuna-ext-syncthing.rs"
 
+[[bin]]
+name = "tuna-ext-tailscale"
+path = "src/bin/tailscale.rs"
+
 [dependencies]
 tuna-extension = { path = "../extension", version = "0.1.0" }
 serde_json.workspace = true

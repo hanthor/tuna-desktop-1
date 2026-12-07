@@ -7,11 +7,14 @@
 //!   local daemons (Tailscale's LocalAPI, Syncthing's REST API), with
 //!   timeouts and a response size cap.
 //! - [`command`]: run a program with a timeout and a bounded output.
+//!
+//! Ports: [`tailscale`].
 
 pub mod budslink;
 pub mod command;
 pub mod http;
 pub mod syncthing;
+pub mod tailscale;
 
 use std::path::PathBuf;
 
