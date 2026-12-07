@@ -12,7 +12,9 @@
 
 pub mod budslink;
 pub mod command;
+pub mod command_menu;
 pub mod http;
+pub mod power_status;
 pub mod syncthing;
 pub mod tailscale;
 
