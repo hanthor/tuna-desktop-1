@@ -386,6 +386,7 @@ pub fn attach(w: &Rc<Widgets>) {
 }
 
 fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
+    w.wifi_menu.set_panel(w.panel_network.clone());
     let nm = Remote::new(conn, NM_NAME, NM_PATH, NM_NAME);
     let refresh: Rc<dyn Fn()> = {
         let (nm, w) = (nm.clone(), w.clone());
@@ -453,7 +454,7 @@ fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
                             w.wwan_menu.attach(&conn);
                             // GNOME's primary network indicator: shown
                             // while the main connection is up.
-                            w.panel_network.set_visible(wired && connected);
+                            w.wifi_menu.set_wired_up(wired && connected);
                         }
                     });
                 }
@@ -473,6 +474,7 @@ fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
                 w.wifi.present(false);
                 w.wired_menu.detach();
                 w.wwan_menu.detach();
+                w.wifi_menu.set_wired_up(false);
                 w.panel_network.set_visible(false);
             }
         });
