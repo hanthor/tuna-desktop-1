@@ -80,7 +80,7 @@ dock is on, as Dash to Dock's does.
 ### How it works
 
 - The compositor reports, for each output with a dash surface, which
-  windows overlap it (`Message::DockOverlap`, control protocol 0.67): any
+  windows overlap it (`Message::DockOverlap`, control protocol 0.70): any
   normal window or dialog on the active workspace, one of the focused
   window's app, a maximized or fullscreen one, and whether a fullscreen
   window covers the output (`WindowManager::dock_overlap`).
@@ -145,7 +145,7 @@ windows, Tuna's turns opaque), so Tuna keeps its own schema,
 | `static-blur`, `power-saver` | Not yet: the blur is drawn live each frame, as Mutter's is |
 
 The shell sends the windows to blur behind with `SetBlurWindows`
-(control protocol 0.68); the compositor gives each matching toplevel a
+(control protocol 0.71); the compositor gives each matching toplevel a
 blur region covering its window frame (`WindowManager::blurred_windows`,
 `BackgroundEffects::set_blurred_windows`), drawn like any client's.
 High contrast turns it off with the rest of the blur.
@@ -154,7 +154,7 @@ High contrast turns it off with the rest of the blur.
 behind application windows"; frames `blur-apps-*.png`): G-BLUR-APPS-OFF,
 G-BLUR-APPS, G-BLUR-APPS-LIST, G-BLUR-STYLE (brightness 0.5 darkens the
 backdrop; sigma 30 blurs with radius 60). The shell sends the look with
-`SetBlurStyle` (control protocol 0.69).
+`SetBlurStyle` (control protocol 0.72).
 
 Follow-up work is tracked in [parity-ledger.md](parity-ledger.md) row
 P-EX-02.

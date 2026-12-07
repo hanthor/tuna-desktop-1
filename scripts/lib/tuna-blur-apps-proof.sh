@@ -72,8 +72,8 @@ PY
 blur_apps_expect() {
     sleep 1
     blur_apps_seen="$(blur_apps_steps "$2")" || fail "$1" "could not sample the $2 frame"
-    # shellcheck disable=SC2086
-    set -- "$1" "$2" "$3" $blur_apps_seen
+    read -r blur_apps_inside blur_apps_beside <<<"$blur_apps_seen"
+    set -- "$1" "$2" "$3" "$blur_apps_inside" "$blur_apps_beside"
     case "$3" in
         blurred) "$PY" -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 16 and float(sys.argv[2]) > 128 else 1)' "$4" "$5" ||
             fail "$1" "$2: mean step $4 inside the window (want < 16, blurred), $5 beside it (want > 128)" ;;

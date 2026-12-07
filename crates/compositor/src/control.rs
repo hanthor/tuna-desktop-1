@@ -766,15 +766,25 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Send whether an overview window drag is running. Peers older than
+    /// 0.67 cannot decode it and receive nothing.
+    pub fn send_overview_window_drag(&mut self, dragging: bool) -> Result<(), ControlError> {
+        if self.peer_minor < 67 {
+            return Ok(());
+        }
+        self.conn
+            .write_frame(&Message::OverviewWindowDrag { dragging })
+    }
+
     /// Send which windows reach the shell's dock on `output` (Dash to
-    /// Dock's intellihide). Peers older than 0.67 cannot decode it and
+    /// Dock's intellihide). Peers older than 0.70 cannot decode it and
     /// receive nothing.
     pub fn send_dock_overlap(
         &mut self,
         output: &str,
         overlap: DockOverlap,
     ) -> Result<(), ControlError> {
-        if self.peer_minor < 67 {
+        if self.peer_minor < 70 {
             return Ok(());
         }
         self.conn.write_frame(&Message::DockOverlap {
@@ -1137,7 +1147,9 @@ impl<'a> Session<'a> {
                 // ends. One owed result per service; the password service
                 // shares the legacy unlock slot, so the two exclude each other.
                 let pending = match service {
-                    tuna_shell_control::AuthService::Password => &mut self.unlock_pending,
+                    // Smartcard shares the password conversation's Slot.
+                    tuna_shell_control::AuthService::Password
+                    | tuna_shell_control::AuthService::Smartcard => &mut self.unlock_pending,
                     tuna_shell_control::AuthService::Fingerprint => &mut self.fingerprint_pending,
                 };
                 if pending.is_some() || self.peer_minor < 44 {
@@ -1579,6 +1591,7 @@ impl<'a> Session<'a> {
             | Message::HideInputPanel
             | Message::WindowNearPanel { .. }
             | Message::WindowAttention { .. }
+            | Message::OverviewWindowDrag { .. }
             | Message::DockOverlap { .. }
             | Message::PointerTimeout { .. }
             | Message::ShortcutConsent { .. }
@@ -1653,6 +1666,7 @@ fn message_kind(msg: &Message) -> &'static str {
         Message::HideInputPanel => "HideInputPanel",
         Message::WindowNearPanel { .. } => "WindowNearPanel",
         Message::WindowAttention { .. } => "WindowAttention",
+        Message::OverviewWindowDrag { .. } => "OverviewWindowDrag",
         Message::DockOverlap { .. } => "DockOverlap",
         Message::ShowOsd { .. } => "ShowOsd",
         Message::ShowPadOsd(_) => "ShowPadOsd",
@@ -2133,6 +2147,9 @@ pub struct ControlHub {
     /// runtime, and the value every live session holds.
     panel_near: bool,
     panel_near_sent: Option<bool>,
+    /// A window preview is being dragged in the overview (0.67).
+    window_drag: bool,
+    window_drag_sent: bool,
     /// Each flagged window's attention flags `(demands_attention,
     /// urgent)`, as last set by the runtime, and what every live session
     /// holds.
@@ -2253,6 +2270,8 @@ impl ControlHub {
             // message.
             panel_near: false,
             panel_near_sent: Some(false),
+            window_drag: false,
+            window_drag_sent: false,
             attention: Default::default(),
             attention_sent: Default::default(),
             // No window over a dock is what a shell assumes.
@@ -2438,6 +2457,7 @@ impl ControlHub {
             || self.osk_sent != Some(self.osk)
             || self.touch_mode_sent != Some(self.touch_mode)
             || self.panel_near_sent != Some(self.panel_near)
+            || self.window_drag_sent != self.window_drag
             || self.attention != self.attention_sent
             || self.docks != self.docks_sent
             || self.lock_shown_sent != Some(self.lock_shown)
@@ -2521,6 +2541,12 @@ impl ControlHub {
         self.panel_near = near;
     }
 
+    /// Refresh whether an overview window drag is running; the next
+    /// [`poll`](Self::poll) broadcasts a change.
+    pub fn set_overview_window_drag(&mut self, dragging: bool) {
+        self.window_drag = dragging;
+    }
+
     /// Refresh which windows reach each dock surface, keyed by output;
     /// the next [`poll`](Self::poll) broadcasts each change, a dock gone
     /// from an output as nothing over it.
@@ -2562,6 +2588,11 @@ impl ControlHub {
         hovered: Option<u64>,
     ) {
         self.previews = (previews, hovered);
+    }
+
+    /// The previews and hovered preview last handed to the shell's chrome.
+    pub fn overview_previews(&self) -> (&[tuna_shell_control::PreviewInfo], Option<u64>) {
+        (&self.previews.0, self.previews.1)
     }
 
     /// Whether `origin`'s authentication result is still owed to a live,
@@ -3100,6 +3131,17 @@ impl ControlHub {
                 self.panel_near_sent = Some(self.panel_near);
             }
         }
+        if self.window_drag_sent != self.window_drag {
+            let mut all_sent = true;
+            for session in &mut self.sessions {
+                if session.send_overview_window_drag(self.window_drag).is_err() {
+                    all_sent = false;
+                }
+            }
+            if all_sent {
+                self.window_drag_sent = self.window_drag;
+            }
+        }
         if self.docks != self.docks_sent {
             let changed: Vec<(String, DockOverlap)> = self
                 .docks
@@ -3289,6 +3331,9 @@ impl ControlHub {
                 }
                 if self.panel_near {
                     let _ = session.send_window_near_panel(true);
+                }
+                if self.window_drag {
+                    let _ = session.send_overview_window_drag(true);
                 }
                 for (id, flags) in &self.attention {
                     let _ = session.send_window_attention(*id, *flags);
