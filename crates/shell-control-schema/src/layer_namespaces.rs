@@ -16,9 +16,6 @@ pub const PANEL_NAMESPACE: &str = "tuna-shell-panel";
 /// The shell advertises this when creating the banner/notification layer.
 pub const BANNER_NAMESPACE: &str = "tuna-shell-banner";
 
-/// GTK dash surface: the overview's dash, which stays on screen as a
-/// dock outside the overview while Dash to Dock's dock is on.
-pub const GTK_DASH_NAMESPACE: &str = "tuna-shell-dash";
 /// GTK dock edge strip: a 1 px surface along the screen edge of a hidden
 /// Dash to Dock dock, which reveals it under the pointer.
 pub const DOCK_EDGE_NAMESPACE: &str = "tuna-shell-dock-edge";
@@ -30,6 +27,9 @@ pub const SWITCHER_NAMESPACE: &str = "tuna-shell-switcher";
 pub const GTK_PANEL_NAMESPACE: &str = "tuna-panel";
 /// Existing GTK notification-stack namespace, distinct from a legacy banner.
 pub const GTK_BANNERS_NAMESPACE: &str = "tuna-shell-banners";
+/// GTK Ctrl+Alt+Tab focus-group popup (gnome-shell's CtrlAltTabPopup).
+/// It holds the keyboard while open, in the overview too.
+pub const CTRL_ALT_TAB_NAMESPACE: &str = "tuna-ctrl-alt-tab";
 /// GTK switcher thumbnail surface.
 pub const SWITCHER_THUMBNAILS_NAMESPACE: &str = "tuna-shell-switcher-thumbnails";
 /// GTK window switcher's app icons. The compositor draws this surface
@@ -66,6 +66,12 @@ pub const PREVIEW_CHROME_NAMESPACE: &str = "tuna-shell-preview-chrome";
 /// for the keyboard exclusively, the compositor moves the keyboard from
 /// the search surface to it (GNOME's keyboard navigation into the grid).
 pub const APP_GRID_NAMESPACE: &str = "tuna-shell-appgrid";
+/// GTK overview dash surface. Like the app grid, it takes the keyboard
+/// from the search surface while it asks for it exclusively (keyboard
+/// navigation into GNOME's dash, its Ctrl+Alt+Tab group included). It
+/// stays on screen as a dock outside the overview while Dash to Dock's
+/// dock is on.
+pub const DASH_NAMESPACE: &str = "tuna-shell-dash";
 /// GTK keyboard-accessibility confirmation surface (Sticky/Slow Keys).
 pub const KBD_A11Y_NAMESPACE: &str = "tuna-kbd-a11y";
 /// GTK pointer-accessibility pie timer surface (hover and secondary click).
