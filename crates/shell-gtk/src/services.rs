@@ -1684,7 +1684,9 @@ fn battery_icon(percent: u32, state: u32) -> String {
     if state == 3 {
         return "battery-empty-symbolic".into();
     }
-    if state == 4 {
+    // Adwaita has no battery-level-100-charging: a full battery that UPower
+    // still calls charging gets the charged icon, as GNOME shows.
+    if state == 4 || (percent >= 100 && matches!(state, 1 | 5)) {
         return "battery-level-100-charged-symbolic".into();
     }
     let level = percent.min(100) / 10 * 10;
@@ -1731,6 +1733,10 @@ mod battery_tests {
         assert_eq!(battery_icon(37, 1), "battery-level-30-charging-symbolic");
         assert_eq!(battery_icon(0, 3), "battery-empty-symbolic");
         assert_eq!(battery_icon(100, 4), "battery-level-100-charged-symbolic");
+        // Adwaita ships no battery-level-100-charging-symbolic.
+        assert_eq!(battery_icon(100, 1), "battery-level-100-charged-symbolic");
+        assert_eq!(battery_icon(100, 5), "battery-level-100-charged-symbolic");
+        assert_eq!(battery_icon(99, 1), "battery-level-90-charging-symbolic");
         assert_eq!(
             battery_summary(37, 2, 5400),
             "37% · Discharging · 1∶30 remaining"
