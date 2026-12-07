@@ -936,6 +936,9 @@ pub struct Dock {
     last_size: Cell<(i32, i32)>,
     /// The overview's relayout, run when a key changes.
     on_prefs: RefCell<Option<Rc<dyn Fn()>>>,
+    /// `preferred-monitor-by-connector` as last read: not part of
+    /// `Prefs` (a string), so `reload` compares it on its own.
+    preferred: RefCell<String>,
     /// Watches for the trash filling or emptying and volumes coming and
     /// going, while the dock shows places.
     place_watch: RefCell<Option<(gio::VolumeMonitor, Option<gio::FileMonitor>)>>,
@@ -986,6 +989,7 @@ impl Dock {
             shown: Cell::new(None),
             last_size: Cell::new((0, 0)),
             on_prefs: RefCell::new(None),
+            preferred: RefCell::new(String::new()),
             place_watch: RefCell::new(None),
             on_places: RefCell::new(None),
             minimized: RefCell::default(),
@@ -995,6 +999,7 @@ impl Dock {
         });
         dock.prefs
             .set(Prefs::read(dock.settings.as_ref(), dock.shell.as_ref()));
+        *dock.preferred.borrow_mut() = dock.preferred_connector();
         let weak: Weak<Self> = Rc::downgrade(&dock);
         for (settings, key) in [
             (dock.settings.as_ref(), None),
@@ -1083,7 +1088,9 @@ impl Dock {
 
     fn reload(&self) {
         let prefs = Prefs::read(self.settings.as_ref(), self.shell.as_ref());
-        if prefs == self.prefs.replace(prefs) {
+        let preferred = self.preferred_connector();
+        let moved = self.preferred.replace(preferred.clone()) != preferred;
+        if prefs == self.prefs.replace(prefs) && !moved {
             return;
         }
         eprintln!(
