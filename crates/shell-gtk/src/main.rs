@@ -118,6 +118,7 @@ mod dash_motion;
 mod display_change;
 mod dock;
 mod events;
+mod extension_restore;
 mod extensions;
 mod fd_watch;
 mod folder_dialog;
@@ -147,6 +148,7 @@ mod magnifier_sync;
 mod media_keys;
 mod monitor_labels;
 mod motion;
+mod mount_handler;
 mod mount_operation;
 mod mpris;
 mod network_agent;
@@ -190,6 +192,7 @@ mod test_settings;
 mod thunderbolt;
 mod transient;
 mod tray;
+mod tray_switch;
 mod user_switch;
 mod wall_clock;
 mod weather;
@@ -308,6 +311,8 @@ enum OskUpdate {
     State(Option<tuna_shell_control::TextFieldFocus>, bool, bool),
     /// The input-panel OFF request (0.62).
     HidePanel,
+    /// The shift level from the field's surrounding text (0.68).
+    AutoShift(Option<bool>),
 }
 
 /// One compositor request for the tablet OSDs (wire 0.45).
@@ -416,6 +421,7 @@ fn drain(
                 touch_auto,
             } => out.osk.push(OskUpdate::State(focus, show, touch_auto)),
             Handled::HideInputPanel => out.osk.push(OskUpdate::HidePanel),
+            Handled::OskAutoShift(shift) => out.osk.push(OskUpdate::AutoShift(shift)),
             Handled::OskGesture(phase) => out.osk_gestures.push(phase),
             Handled::PointerTimeout {
                 kind,
@@ -2520,6 +2526,8 @@ fn build(app: &adw::Application) {
             }),
         )
     };
+    // Apps' mount prompts (gvfs) come to the shell's dialogs.
+    mount_handler::start(app.upcast_ref());
     // gsd-media-keys asks which device an ambiguous jack plug is.
     audio_selection::start(app.upcast_ref(), {
         let shell = shell.clone();
@@ -2837,7 +2845,13 @@ fn build(app: &adw::Application) {
     // (`addToStatusArea(id, icon, 1)` in the extension), ahead of GNOME's
     // screen-sharing indicator and the dwell-click chooser.
     end.append(&extension_host.panel());
-    end.append(&tray_box);
+    // The tray shows only when turned on (org.tuna.shell.tray) or the
+    // user's own GNOME list enables AppIndicator; GNOME 51 has none. The
+    // watcher behind it runs either way.
+    let tray_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tray_slot.append(&tray_box);
+    tray_switch::bind(&tray_slot);
+    end.append(&tray_slot);
     extension_host.start();
     // The host lives for the session: its callbacks hold it weakly, so
     // without this its settings watch and connections went with this
@@ -3505,6 +3519,9 @@ fn build(app: &adw::Application) {
     };
     lock_ui.set_osk(osk.clone());
 
+    // Keys an extension Tuna replaces (Tiling Shell, PaperWM) cleared
+    // and never put back: restore them once, before they are grabbed.
+    extension_restore::run_at_session_start();
     // GNOME's Ctrl+Alt+Tab popup (ctrlAltTab.js): its chosen group takes
     // the keyboard.
     let ctrl_alt_tab = ctrl_alt_tab::CtrlAltTab::new(app.upcast_ref());
@@ -3754,6 +3771,28 @@ fn build(app: &adw::Application) {
                                 .find(|w| w.active)
                                 .map(|w| w.id);
                             if let Some(id) = focused {
+                                let _ = control.window_action(id, what);
+                            }
+                        }
+                    }
+                    Action::Swallow => {}
+                    Action::Window(what) => {
+                        let mut shell = shell.borrow_mut();
+                        if let Some(control) = shell.control.as_mut() {
+                            let focused = control
+                                .model()
+                                .windows()
+                                .iter()
+                                .find(|w| w.active)
+                                .map(|w| w.id);
+                            // show-desktop acts with no window focused.
+                            let target = match what {
+                                tuna_shell_control::WindowAction::ToggleShowDesktop => {
+                                    Some(focused.unwrap_or(0))
+                                }
+                                _ => focused,
+                            };
+                            if let Some(id) = target {
                                 let _ = control.window_action(id, what);
                             }
                         }
@@ -4515,6 +4554,7 @@ fn build(app: &adw::Application) {
                             osk.update(focus, show, touch_auto);
                         }
                         OskUpdate::HidePanel => osk.hide_panel(),
+                        OskUpdate::AutoShift(shift) => osk.auto_shift(shift),
                     }
                 }
                 for phase in osk_gestures {
