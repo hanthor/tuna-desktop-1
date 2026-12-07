@@ -14,9 +14,13 @@
 #
 # The recipe is the plain tacklebox live build. Tacklebox's embedded live
 # baseline adds the passwordless live user and the GDM autologin
-# tuna-baseline drives; there is no live_customize and no offline
-# payload, because the tunaOS installer polish belongs to install media
-# and the baseline is the stock GNOME session of the image itself.
+# tuna-baseline drives. There is no offline payload, because the
+# baseline is the stock GNOME session of the image itself, not install
+# media. The one live_customize script
+# (scripts/tuna-baseline-live-customize.sh) carries no product polish
+# either: it only stamps GNOME Initial Setup done, without which the
+# setup wizard covers the live session and there is no desktop to
+# capture.
 #
 # The script runs in two phases. Verification runs as the invoking user:
 # cosign-installer puts cosign in that user's ~/.cosign, which sudo's
@@ -179,6 +183,7 @@ cat > "$RECIPE" <<EOF
       "image": "${PINNED_REF}",
       "title": "Marlin GNOME (live)",
       "desktop": "gnome",
+      "live_customize": ["${REPO_ROOT}/scripts/tuna-baseline-live-customize.sh"],
       "modes": ["live"]
     }
   ]

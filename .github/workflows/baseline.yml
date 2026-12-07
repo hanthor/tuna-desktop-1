@@ -19,6 +19,7 @@ on:
     paths:
       - scripts/tuna-baseline
       - scripts/tuna-baseline-build-iso
+      - scripts/tuna-baseline-live-customize.sh
       - scripts/lib/vm_gnome_reference.py
       - .github/workflows/baseline.yml
 
