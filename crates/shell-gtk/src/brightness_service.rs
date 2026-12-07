@@ -27,6 +27,9 @@ pub struct Controller {
     busy: Cell<bool>,
     available: Cell<bool>,
     idle_requested: Cell<Option<f64>>,
+    /// The latest dimming / auto-brightness policy that arrived while a
+    /// write was in flight; applied when it completes (gsd-power never retries).
+    policy_requested: Cell<Option<(Policy, bool)>>,
     settings: RefCell<Option<gio::Settings>>,
     inventory_error: RefCell<InventoryError>,
 }
@@ -200,6 +203,18 @@ impl Controller {
         if self.busy.get() {
             return;
         }
+        if let Some((policy, reset)) = self.policy_requested.take() {
+            self.policy(
+                policy,
+                reset,
+                Box::new(|result| {
+                    if let Err(error) = result {
+                        eprintln!("tuna-shell-gtk: deferred brightness policy: {error}");
+                    }
+                }),
+            );
+            return;
+        }
         let Some(idle) = self.idle_requested.take() else {
             return;
         };
@@ -233,6 +248,13 @@ impl Controller {
         self.refresh();
         if !policy.auto.is_finite() {
             done(Err("non-finite automatic brightness target".into()));
+            return;
+        }
+        if self.busy.get() {
+            // Dropping SetDimming(false) here left `dimming` set and every
+            // brightness target clamped to the idle level. Keep the latest.
+            self.policy_requested.set(Some((policy, reset)));
+            done(Ok(0.0));
             return;
         }
         if !self.available.get() {
@@ -400,6 +422,7 @@ pub fn start(
         busy: Cell::new(false),
         available: Cell::new(false),
         idle_requested: Cell::new(None),
+        policy_requested: Cell::new(None),
         settings: RefCell::new(None),
         inventory_error: RefCell::new(InventoryError::default()),
     });
