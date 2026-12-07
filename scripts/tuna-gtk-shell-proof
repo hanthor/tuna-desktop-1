@@ -3611,19 +3611,26 @@ sleep 1
 TRAY_MARKER="$ARTIFACTS/tray-marker"
 rm -f "$TRAY_MARKER"
 # G-TRAY-OFF: with the tray switched off (GNOME 51's default) a registered
-# item is not drawn; switching it on shows it (G-TRAY below).
-gsettings set org.tuna.shell.tray enabled false
+# item is not drawn; switching it on shows it (G-TRAY below). The
+# comparison slice skips this gate: its old binaries predate the tray
+# switch and always draw the tray, as with the tray gates below. The
+# slice still runs G-TRAY, which the old binaries pass.
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    gsettings set org.tuna.shell.tray enabled false
+fi
 "$PY" "$ROOT/scripts/lib/tuna-tray-item-stub.py" "$TRAY_MARKER" >"$ARTIFACTS/tray.log" 2>&1 &
 TRAY_PID=$!
 for _ in $(seq 1 30); do grep -q registered "$ARTIFACTS/tray.log" 2>/dev/null && break; sleep 0.5; done
 sleep 2
-"$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray-off.json" 20 >/dev/null 2>&1
-if showing "$ARTIFACTS/a11y-tray-off.json" "Tuna Desktop Tray Probe"; then
-    kill "$TRAY_PID" 2>/dev/null || true
-    gsettings set org.tuna.shell.tray enabled true
-    fail G-TRAY-OFF "a registered item showed with the tray switched off"
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray-off.json" 20 >/dev/null 2>&1
+    if showing "$ARTIFACTS/a11y-tray-off.json" "Tuna Desktop Tray Probe"; then
+        kill "$TRAY_PID" 2>/dev/null || true
+        gsettings set org.tuna.shell.tray enabled true
+        fail G-TRAY-OFF "a registered item showed with the tray switched off"
+    fi
+    pass G-TRAY-OFF "with org.tuna.shell.tray off (GNOME 51's default) a registered item is not drawn"
 fi
-pass G-TRAY-OFF "with org.tuna.shell.tray off (GNOME 51's default) a registered item is not drawn"
 gsettings set org.tuna.shell.tray enabled true
 for _ in $(seq 1 20); do
     "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray.json" 20 >/dev/null 2>&1
