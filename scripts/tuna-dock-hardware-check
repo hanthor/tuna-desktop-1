@@ -21,8 +21,6 @@
 #                      leaves it hidden, a long push reveals it
 # Exits 3 when the installed build predates the dock's monitor keys, 4
 # without a second monitor, 1 when a step fails. Writes DIR/verdicts.txt.
-# Arguments to ssh are meant to expand here, on this side.
-# shellcheck disable=SC2029
 set -eu
 HOST=james@100.79.182.70
 OUT=""
@@ -30,7 +28,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --host) HOST="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "tuna-dock-hardware-check: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -107,7 +105,7 @@ shot() {
         tail -1 | grep -oE "file://[^']+" | sed 's#file://##; s#%20# #g')"
     [ -n "$u" ] || { echo "tuna-dock-hardware-check: no screenshot for $1" >&2; return 1; }
     scp -q "$HOST:${u// /\\ }" "$OUT/$1.png"
-    ssh "$HOST" "rm -f '${u}'"
+    printf '%s' "$u" | ssh "$HOST" 'IFS= read -r f; rm -f "$f"'
 }
 LAYOUT="$(remote preflight)"
 [ "$LAYOUT" != old ] || { ssh "$HOST" 'rm -f /tmp/tuna-dock-hw.py'; echo "tuna-dock-hardware-check: the installed Tuna Desktop predates the dock's monitor keys" >&2; exit 3; }
@@ -161,8 +159,8 @@ remote set "$D|preferred-monitor-by-connector|'$EXTERNAL'"
 sleep 2; shot HW-DOCK-PREFERRED; step HW-DOCK-PREFERRED "$EXTERNAL"
 remote set "$D|preferred-monitor-by-connector|'primary'" "$D|multi-monitor|true"
 sleep 3; shot HW-DOCK-MULTI
-# shellcheck disable=SC2046
-step HW-DOCK-MULTI $(python3 -c 'import json,sys; print(" ".join(m["connector"] for m in json.load(open(sys.argv[1]))))' "$OUT/layout.json")
+read -ra connectors <<< "$(python3 -c 'import json,sys; print(" ".join(m["connector"] for m in json.load(open(sys.argv[1]))))' "$OUT/layout.json")"
+step HW-DOCK-MULTI "${connectors[@]}"
 # Pressure: flat acceleration, the pointer to the primary's bottom edge
 # from the layout's top-left corner, then pushes past it.
 remote set "$D|multi-monitor|false" "$D|autohide|true" "$D|require-pressure-to-show|true" \
@@ -176,11 +174,13 @@ ms = json.load(open(sys.argv[1])); x0 = min(m["x"] for m in ms); y0 = min(m["y"]
 p = next(m for m in ms if m["primary"])
 print(p["x"] - x0 + p["w"] // 2, p["y"] - y0 + p["h"] - 60)' "$OUT/layout.json")
 EOF
-ssh "$HOST" "sudo python3 /tmp/tuna-dock-hw.py mouse -20000,-20000 $TX,0 0,$TY sleep:1.5 0,120 sleep:1.5"
+ssh "$HOST" sudo python3 /tmp/tuna-dock-hw.py mouse -20000,-20000 "$TX,0" "0,$TY" sleep:1.5 0,120 sleep:1.5
 shot HW-DOCK-PRESSURE-EDGE; step HW-DOCK-PRESSURE-EDGE
 ssh "$HOST" "sudo python3 /tmp/tuna-dock-hw.py mouse sleep:1.2 0,8 0,8 sleep:0.8"
 shot HW-DOCK-PRESSURE-WEAK; step HW-DOCK-PRESSURE-WEAK
-ssh "$HOST" "sudo python3 /tmp/tuna-dock-hw.py mouse sleep:1.2 $(printf '0,8 %.0s' $(seq 1 30)) sleep:0.8"
+pushes=()
+for _ in $(seq 1 30); do pushes+=("0,8"); done
+ssh "$HOST" sudo python3 /tmp/tuna-dock-hw.py mouse sleep:1.2 "${pushes[@]}" sleep:0.8
 shot HW-DOCK-PRESSURE; step HW-DOCK-PRESSURE "$PRIMARY"
 echo "tuna-dock-hardware-check: screenshots and verdicts in $OUT"
 exit "$FAILED"
