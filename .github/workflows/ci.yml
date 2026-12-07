@@ -188,7 +188,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - run: scripts/tuna-a11y-baseline check
       # The rename to Tuna Desktop (#505): the script's self-test, and
       # a guard that no branch brings the old name back.
@@ -665,7 +665,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Install real colour capture consumers
         run: sudo apt-get install -y libegl-dev libgles-dev gdb xvfb xdotool pipewire wireplumber gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good python3-pil gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
       - run: shellcheck -x scripts/ci-install-vkms scripts/tuna-drm-smoke scripts/lib/colord-startup.sh scripts/tuna-frame-pacer-build
@@ -913,7 +913,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - run: python3 -m py_compile scripts/tuna-hotplug-stress scripts/lib/tuna_process_metrics.py scripts/lib/tuna_display_state_watch.py
       - run: python3 scripts/tests/test_display_state_watch.py
       - run: scripts/ci-install-vkms
@@ -993,7 +993,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Install controlled GTK build and private proof dependencies
         run: sudo apt-get install -y --no-install-recommends quilt gettext sassc libvulkan-dev glslc libtiff-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-gi gir1.2-gtk-4.0 dbus-x11 xauth
       - uses: $/.github/actions/ci-tool
@@ -1124,7 +1124,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       # On GitHub's 16 GB runners `shellcheck -x scripts/tuna-gtk-shell-proof`
       # (14,800 lines, with what it sources) starved the runner until it shut
       # down or lost communication, three runs in a row. There, that script
@@ -1753,7 +1753,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Session, bar, app windows, overview, lock and unlock
         timeout-minutes: 20
         env:
