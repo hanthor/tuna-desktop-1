@@ -166,6 +166,7 @@ state records its state observation next to its stills and clips.
 | P-OV-08 | App drag-and-drop through the overview | `unproven` | No adequate capture | the G-DND-* gates drive real GTK drags in the nested proof and read compositor state; no capture state films a drag held over the hot corner, Activities, a preview or a thumbnail yet |
 | P-WM-13 | Demands-attention flag and "is ready" notice | `unproven` | No adequate capture | the refused activation, flag and notice are proof-gated in the nested session; no capture state films the notice yet |
 | P-ST-13 | Camera-in-use indicator in the top bar | `unproven` | No adequate capture | the camera-stream detection is cargo-tested; no capture state has a running camera stream yet |
+| P-IN-08 | Scrolling: touchpad, wheel and high-resolution wheel events | `nonvisual` | No adequate capture | what a client is sent per scroll has no pixels of its own; G-SCROLL-PARITY proves the events in the nested session |
 
 ## Walkthrough states
 
