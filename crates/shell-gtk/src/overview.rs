@@ -730,6 +730,8 @@ pub struct OverviewUi {
     show_apps: Option<(gtk::ToggleButton, gtk::glib::SignalHandlerId)>,
     /// The items' hover labels.
     dash_labels: Rc<crate::dash_motion::Labels>,
+    /// The dash's dim while a window preview is dragged (wire 0.67).
+    dash_drag_fade: Rc<crate::dash_motion::DragFade>,
     dash_icons: Vec<(Vec<u64>, gtk::Image)>,
     dash_layout: Option<(gtk::gdk::Surface, gtk::glib::SignalHandlerId)>,
     icon_publication_pending: Rc<std::cell::Cell<bool>>,
@@ -937,7 +939,11 @@ impl OverviewUi {
         // window changes leaks no pool: the compositor releases shm
         // buffers once uploaded (#1084), so GDK never forgets one it
         // still holds (S-GROWTH, #307).
-        let dash = layer_window(app, "tuna-shell-dash", "tuna-overview-dash");
+        let dash = layer_window(
+            app,
+            tuna_shell_control::DASH_NAMESPACE,
+            "tuna-overview-dash",
+        );
         dash.set_anchor(Edge::Bottom, true);
         dash.set_margin(Edge::Bottom, 12);
         dash.set_keyboard_mode(KeyboardMode::None);
@@ -1002,6 +1008,7 @@ impl OverviewUi {
             dash_separator,
             show_apps: None,
             dash_labels: Rc::default(),
+            dash_drag_fade: Rc::default(),
             dash_icons: Vec::new(),
             dash_layout: None,
             icon_publication_pending: Rc::new(std::cell::Cell::new(false)),
@@ -1122,9 +1129,10 @@ impl OverviewUi {
                 let first = {
                     let me = ui.borrow();
                     let apps = me.apps.get();
-                    let first = crate::logic::rank_apps(apps.apps(), &entry.text(), 1)
-                        .first()
-                        .map(|e| (*e).clone());
+                    let first =
+                        crate::logic::rank_apps(apps.apps(), &entry.text(), 1, fuzzy_app_search())
+                            .first()
+                            .map(|e| (*e).clone());
                     first
                 };
                 if let Some(app) = first {
@@ -1460,7 +1468,7 @@ impl OverviewUi {
             self.results.remove(&child);
         }
         let apps = self.apps.get();
-        let hits = crate::logic::rank_apps(apps.apps(), query, MAX_RESULTS);
+        let hits = crate::logic::rank_apps(apps.apps(), query, MAX_RESULTS, fuzzy_app_search());
         for (i, hit) in hits.iter().enumerate() {
             let button = app_button(hit, 96, true);
             // GNOME's 145px result tile; the first is Enter's target.
@@ -2329,6 +2337,74 @@ impl OverviewUi {
         }
     }
 
+    /// Whether the overview is open: its Ctrl+Alt+Tab groups are mapped.
+    pub fn is_open(ui: &Rc<RefCell<Self>>) -> bool {
+        ui.borrow().open
+    }
+
+    /// The search entry's left edge on a monitor `monitor_width` wide
+    /// (the search surface is centred), which orders the Search group
+    /// among the others in the Ctrl+Alt+Tab popup.
+    pub fn search_entry_x(ui: &Rc<RefCell<Self>>, monitor_width: i32) -> f64 {
+        let me = ui.borrow();
+        let width = me.entry.width().max(me.entry.width_request());
+        f64::from((monitor_width - width).max(0)) / 2.0
+    }
+
+    /// GNOME's Ctrl+Alt+Tab focus callbacks for the overview's groups:
+    /// the Dash and Search take the focus as St's `navigate_focus` gives
+    /// it (the first item, the entry); Apps checks Show Apps and Windows
+    /// unchecks it, then the first icon or window preview takes the focus
+    /// (overviewControls.js).
+    pub fn focus_group(ui: &Rc<RefCell<Self>>, group: crate::ctrl_alt_tab::Group) {
+        use crate::ctrl_alt_tab::Group;
+        if !ui.borrow().open {
+            return;
+        }
+        match group {
+            Group::Dash => {
+                Self::enter_dash(ui);
+            }
+            Group::Search => {
+                let me = ui.borrow();
+                me.reset_keynav();
+                me.entry.grab_focus();
+            }
+            Group::Apps | Group::OverviewWindows => {
+                let apps = group == Group::Apps;
+                let toggle = ui.borrow().show_apps.as_ref().map(|(t, _)| t.clone());
+                if let Some(toggle) = toggle {
+                    if toggle.is_active() != apps {
+                        toggle.set_active(apps);
+                    }
+                }
+                ui.borrow().reset_keynav();
+                ui.borrow().entry.grab_focus();
+                // Once the grid is rebuilt, or the window picker's
+                // previews are placed again after the grid: try for a
+                // five seconds (a loaded session rebuilds the grid or places
+                // the previews slowly), the entry keeping the focus meanwhile.
+                let weak = Rc::downgrade(ui);
+                let tries = Cell::new(0u32);
+                glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+                    let Some(ui) = weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let still_wanted = {
+                        let me = ui.borrow();
+                        me.open && me.apps_shown.get() == apps && me.keynav.get() == Keynav::Search
+                    };
+                    tries.set(tries.get() + 1);
+                    if !still_wanted || Self::enter_keynav(&ui, false) || tries.get() >= 100 {
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                });
+            }
+            Group::Windows | Group::TopBar => {}
+        }
+    }
+
     /// GNOME's overview swipe across the app grid at controls `state` (0
     /// desktop, 1 window picker, 2 app grid; overviewControls.js:757-797):
     /// while the fingers hold it above the window picker the grid shows
@@ -2400,6 +2476,16 @@ impl OverviewUi {
     }
 
     /// Follow the compositor's overview state.
+    /// A window preview drag started or ended in the overview (wire
+    /// 0.67): the dash fades to half and back, as GNOME's does.
+    pub fn set_window_drag(ui: &Rc<RefCell<Self>>, dragging: bool) {
+        let (fade, dash) = {
+            let me = ui.borrow();
+            (me.dash_drag_fade.clone(), me.dash.clone())
+        };
+        fade.set(&dash, dragging);
+    }
+
     pub fn set_open(ui: &Rc<RefCell<Self>>, open: bool) {
         {
             let me = ui.borrow();
@@ -3308,8 +3394,10 @@ fn paged_grid(
     }
     motion.connect_leave(move |_| pager.end());
     overlay.add_controller(motion);
-    // PageUp / PageDown, as GNOME's grid binds them.
+    // PageUp / PageDown, as GNOME's grid binds them. In the capture
+    // phase: a page's FlowBox binds these keys to its own cursor.
     let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let carousel = carousel.clone();
         keys.connect_key_pressed(move |_, key, _, _| match key {
@@ -3840,6 +3928,17 @@ fn dash_icon_origin(
         monitor_x + (monitor_width - dash.0) / 2 + icon.0.round() as i32,
         monitor_y + monitor_height - dash.1 - 12 + icon.1.round() as i32,
     )
+}
+
+/// `org.tuna.shell.search fuzzy-app-search`: Fuzzy Application Search's
+/// ranking (docs/extension-ports.md). Off by default, as GNOME has none;
+/// an image such as Ohio turns it on for its Dakota heritage. Read live,
+/// so a change applies to the next query.
+fn fuzzy_app_search() -> bool {
+    thread_local! {
+        static SETTINGS: Option<gio::Settings> = crate::settings("org.tuna.shell.search");
+    }
+    SETTINGS.with(|s| s.as_ref().is_some_and(|s| s.boolean("fuzzy-app-search")))
 }
 
 #[cfg(test)]

@@ -9,6 +9,23 @@ utterance before sending the next character, then checks the complete ordered
 `s p e e c h` sequence. This tests character echo rather than typing speed:
 Orca cancels pending speech on each keypress, so a fixed input delay can drop
 letters when the speech sink is busy.
+## Accessibility before the first account (#1442)
+
+GNOME Initial Setup runs before any user account exists. GNOME Shell's
+`initial-setup` mode keeps a panel with the accessibility indicator. Thus a
+person who needs the screen reader can start it before they make their
+account. In Tuna Desktop, `tuna-compositor --initial-setup` supervises
+`tuna-greeter` as that panel ([greeter.md](greeter.md#gnome-initial-setup-1430-1442)).
+The panel shows the login screen's menu of the same ten toggles, with the
+same effects.
+
+Super+Alt+S starts and stops the compositor's Orca there and at the login
+screen. The panel has no Accessibility Settings row, because that mode does
+not allow settings. The Screen Keyboard toggle sets its key, but the session
+keyboard does not show in that session yet. `scripts/tuna-initial-setup-proof`
+gates the menu, the key and Orca's speech (G-INITIAL-SETUP-A11Y,
+G-INITIAL-SETUP-ORCA, P-LK-03).
+
 ## Screen reader keys while locked (#936)
 
 The owned screen reader remains the user's trusted AT while locked. Its
@@ -153,7 +170,7 @@ Scope and remaining differences from GNOME 51:
 
 The `tuna-osk` crate (`crates/osk`) ports gnome-shell 51.0's `js/ui/keyboard.js`; the shell's `crates/shell-gtk/src/osk.rs` is its `KeyboardManager`, and the lock screen and the login screen (`tuna-greeter`) embed its prompt keyboard. Layouts are GNOME's own `data/osk-layouts` JSON (bundled as a GResource, `crates/osk/osk-layouts/`), resolved as `_updateLayout` does: the current input source's group, then the group without its variant, then `us`, with the `digits`, `number`, `phone`, `email` and `url` models and `-extended` layouts by content purpose (`layout.rs`). Key behaviour (`model.rs`) follows `_addRowKeys`: levels and their latch, long-press extended keys, modifiers, the emoji pager and the language menu; open and close keep GNOME's 300 ms rest time and the 50 ms focus-out delay.
 
-The keyboard shows when `screen-keyboard-enabled` is set or the compositor reports touch-mode auto-show (mutter's `update_touch_mode` with a touchscreen last used), and the focused field asks for the input panel: mutter treats enabling an already focused text-input-v3 version 1 as that request, which GTK sends on a click into its field, and a version 2 client asks with `show_input_panel`. The compositor tracks text-input-v3 itself (`crates/compositor/src/osk.rs`), independent of IBus; Smithay now always sends text-input enter/leave (`third-party/smithay/TEXT-INPUT-FOCUS-API-PATCH.diff`). The session keyboard is a layer surface with no keyboard interactivity, so the field keeps focus. Typing uses the `OskInput::Commit`/`Keyval` control schema, and the delete key sends `OskInput::Delete` (wire 0.66). Without input-method focus, or with modifiers latched, keysyms use the active layout with Shift or AltGr for their level, including X11 clients. It hides on the hide key, focus loss, `on_screen_input_provided`, a version 2 client's `hide_input_panel` (input-panel OFF, `HideInputPanel` on wire 0.62; closed at once as `_onKeyboardStateChanged` does) and when the setting goes off. As gnome-shell's `Keyboard.setCursorLocation` does, the compositor slides the focused field's floating window up by the keyboard's height when the field's text-input cursor rectangle would sit under the mapped keyboard (150 ms, EASE_OUT_QUAD, ending in a real move) and back when the keyboard goes or the field clears it; a window the user moves is let go where it is.
+The keyboard shows when `screen-keyboard-enabled` is set or the compositor reports touch-mode auto-show (mutter's `update_touch_mode` with a touchscreen last used), and the focused field asks for the input panel: mutter treats enabling an already focused text-input-v3 version 1 as that request, which GTK sends on a click into its field, and a version 2 client asks with `show_input_panel`. The compositor tracks text-input-v3 itself (`crates/compositor/src/osk.rs`), independent of IBus; Smithay now always sends text-input enter/leave (`third-party/smithay/TEXT-INPUT-FOCUS-API-PATCH.diff`). The session keyboard is a layer surface with no keyboard interactivity, so the field keeps focus. Typing uses the `OskInput::Commit`/`Keyval` control schema, and the delete key sends `OskInput::Delete` (wire 0.68). Without input-method focus, or with modifiers latched, keysyms use the active layout with Shift or AltGr for their level, including X11 clients. It hides on the hide key, focus loss, `on_screen_input_provided`, a version 2 client's `hide_input_panel` (input-panel OFF, `HideInputPanel` on wire 0.62; closed at once as `_onKeyboardStateChanged` does) and when the setting goes off. As gnome-shell's `Keyboard.setCursorLocation` does, the compositor slides the focused field's floating window up by the keyboard's height when the field's text-input cursor rectangle would sit under the mapped keyboard (150 ms, EASE_OUT_QUAD, ending in a real move) and back when the keyboard goes or the field clears it; a window the user moves is let go where it is.
 
 Modifier-free native text follows GNOME 51's [`KeyboardController.commit`](https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/51.0/js/ui/keyboard.js#L1946) and [`handleVirtualKey`](https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/51.0/js/misc/inputMethod.js#L448). `runtime/osk.rs` transfers the owned string to `osk_ime.rs` over `tuna_osk_input_v1`, visible only to the existing supervised IBus client. Its events share the input-method-v2 connection and carry that instance's done epoch. `tuna-ibus-bridge.rs` queries `GetEngine` on the actual focused context: confirmed `xkb:` sources commit directly; other engines receive each Unicode keysym with physical keycode zero. A persistent IM keyboard grab is not evidence of an IBus source. Explicitly declined or unavailable presses fall back to one raw key pair, in protocol order and without re-entering the grab. An already-consumed press is never replayed if its release fails. Sessions without IBus retain direct native commit; a configured but unavailable context uses raw keys, not a fabricated engine commit.
 
@@ -214,7 +231,7 @@ Two features read the text of the focused field. Both follow gnome-shell 51.0 `j
 
 **Auto-capitalisation.** GNOME's `_updateLevelFromHints` gives the decision for a field with the `auto_capitalization` or `titlecase` hint. The keyboard shows the shift level when the field is empty or the cursor is at its start. It also shows it when the last character before the cursor is a full stop, after trailing whitespace. A `titlecase` field shifts after a space instead. GNOME checks only for `.`, so `!`, `?` and `。` do not shift.
 
-Whitespace is the set of JavaScript's `\s`. The compositor sends the decision after each change to the text, the cursor or the content type (`OskAutoShift`, wire 0.66). Thus a cursor move or text from the physical keyboard changes the level at once.
+Whitespace is the set of JavaScript's `\s`. The compositor sends the decision after each change to the text, the cursor or the content type (`OskAutoShift`, wire 0.68). Thus a cursor move or text from the physical keyboard changes the level at once.
 
 Password, PIN, email, URL and terminal fields get no decision. Fields with the `hidden_text` or `sensitive_data` hint also get no decision. A latched shift level stays. While the delete key is held, a level change waits for the release of the key, because a redraw removes the held key.
 

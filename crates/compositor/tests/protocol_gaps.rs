@@ -2753,11 +2753,11 @@ fn toplevel_drag_protocol_errors_match_mutter() {
 }
 
 /// GNOME's on-screen keyboard surrounding-text features (#1201, wire
-/// 0.66): the Shift decision reaches a 0.66 shell once per field change
-/// and never a 0.65 one; no decision is sent only to clear one. The
+/// 0.68): the Shift decision reaches a 0.68 shell once per field change
+/// and never a 0.67 one; no decision is sent only to clear one. The
 /// held-delete command is refused from a shell that cannot have sent it.
 #[test]
-fn osk_auto_shift_and_delete_respect_the_0_66_minor() {
+fn osk_auto_shift_and_delete_respect_the_0_68_minor() {
     use std::io::Write;
     use tuna_shell_control::{CommandKind, CommandStatus, ErrorKind, OskInput};
     let dir = tempfile::tempdir().unwrap();
@@ -2770,8 +2770,8 @@ fn osk_auto_shift_and_delete_respect_the_0_66_minor() {
     let mut hub =
         ControlHub::bind(path.clone(), std::rc::Rc::new(TokenStore::new()), SEAT_NAME).unwrap();
     let mut model = StateModel::new();
-    let mut shell = shell_peer(&mut hub, &mut model, &path, 66);
-    let mut old_shell = shell_peer(&mut hub, &mut model, &path, 65);
+    let mut shell = shell_peer(&mut hub, &mut model, &path, 68);
+    let mut old_shell = shell_peer(&mut hub, &mut model, &path, 67);
     let shift = |shift| Message::OskAutoShift { shift };
 
     hub.set_osk_auto_shift(1, Some(true));
@@ -2794,18 +2794,18 @@ fn osk_auto_shift_and_delete_respect_the_0_66_minor() {
     hub.set_osk_auto_shift(5, None);
     hub.poll(&mut model);
     assert!(shell_quiet(&mut shell));
-    assert!(shell_quiet(&mut old_shell), "a 0.65 shell cannot decode it");
+    assert!(shell_quiet(&mut old_shell), "a 0.67 shell cannot decode it");
 
     // A newcomer gets the current decision with its snapshot.
     hub.set_osk_auto_shift(6, Some(true));
     hub.poll(&mut model);
     assert_eq!(shell_read(&mut shell), shift(Some(true)));
-    let mut late = shell_peer(&mut hub, &mut model, &path, 66);
+    let mut late = shell_peer(&mut hub, &mut model, &path, 68);
     assert_eq!(shell_read(&mut late), shift(Some(true)));
     assert!(shell_quiet(&mut late));
 
-    // `toggleDelete` from a 0.65 shell is an unknown command; from a
-    // 0.66 shell it is applied.
+    // `toggleDelete` from a 0.67 shell is an unknown command; from a
+    // 0.68 shell it is applied.
     let delete = |id| Message::Command {
         id,
         kind: CommandKind::OskInput {

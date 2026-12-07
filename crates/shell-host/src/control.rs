@@ -178,12 +178,14 @@ pub enum Handled {
     /// belongs to.
     HideInputPanel,
     /// The on-screen keyboard's shift level from the focused field's
-    /// surrounding text (0.66, `_updateLevelFromHints`); follows the
+    /// surrounding text (0.68, `_updateLevelFromHints`); follows the
     /// `OnScreenKeyboard` update it belongs to.
     OskAutoShift(Option<bool>),
     /// Whether a window reaches the GTK top bar (0.63): the opt-in shell
     /// blur turns the bar opaque while it holds.
     WindowNearPanel(bool),
+    /// An overview window drag started or ended (0.67): the dash fades.
+    OverviewWindowDrag(bool),
     /// A window's attention flags changed (0.64): mutter's
     /// `demands-attention` and `urgent`, for gnome-shell's "“%s” is
     /// ready" notification.
@@ -1386,6 +1388,7 @@ impl ControlClient {
             Message::HideInputPanel => Ok(Handled::HideInputPanel),
             Message::OskAutoShift { shift } => Ok(Handled::OskAutoShift(shift)),
             Message::WindowNearPanel { near } => Ok(Handled::WindowNearPanel(near)),
+            Message::OverviewWindowDrag { dragging } => Ok(Handled::OverviewWindowDrag(dragging)),
             Message::WindowAttention {
                 window,
                 demands_attention,
@@ -1698,6 +1701,7 @@ fn message_label(msg: &Message) -> &'static str {
         Message::OskAutoShift { .. } => "OskAutoShift",
         Message::WindowNearPanel { .. } => "WindowNearPanel",
         Message::WindowAttention { .. } => "WindowAttention",
+        Message::OverviewWindowDrag { .. } => "OverviewWindowDrag",
         Message::PointerTimeout { .. } => "PointerTimeout",
         Message::ShowOsd { .. } => "ShowOsd",
         Message::ShowPadOsd(..) => "ShowPadOsd",
@@ -2292,6 +2296,23 @@ mod tests {
         );
         assert_eq!(client.poll().expect("hide"), Handled::HideInputPanel);
         assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
+    }
+
+    #[test]
+    fn overview_window_drag_reaches_the_shell_without_moving_the_revision() {
+        let (mut client, mut peer) = handshook();
+        server_write(&mut peer, &snapshot_rev7());
+        client.poll().expect("snapshot");
+        server_write(&mut peer, &Message::OverviewWindowDrag { dragging: true });
+        server_write(&mut peer, &Message::OverviewWindowDrag { dragging: false });
+        assert_eq!(
+            client.poll().expect("drag"),
+            Handled::OverviewWindowDrag(true)
+        );
+        assert_eq!(
+            client.poll().expect("end"),
+            Handled::OverviewWindowDrag(false)
+        );
     }
 
     #[test]
