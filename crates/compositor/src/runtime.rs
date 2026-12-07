@@ -357,6 +357,15 @@ pub struct NestedSession {
     /// GNOME Shell's `gdm` session mode has none. Outputs, input and
     /// accessibility are the same as in a user session.
     pub greeter: bool,
+    /// GNOME Initial Setup's session (#1430, #1442): the login screen's
+    /// restrictions (set with `greeter`), and the supervised client is
+    /// `tuna-greeter` in its initial-setup mode ([`GREETER_MODE_ENV`]):
+    /// only the panel of GNOME's `initial-setup` session mode, with the
+    /// accessibility menu, the keyboard indicator and quick settings.
+    /// gnome-session starts gnome-initial-setup itself; the
+    /// account-creating `gnome-initial-setup` user gets no shell, launcher
+    /// or overview.
+    pub initial_setup: bool,
 }
 
 /// Which display backend a session runs on.
@@ -421,6 +430,7 @@ impl NestedSession {
             startup_overview: false,
             screen_reader: false,
             greeter: false,
+            initial_setup: false,
         }
     }
 
@@ -608,6 +618,42 @@ pub fn resolve_greeter_bin_in(
     path_var: Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
     resolve_bin_in(&[GREETER_BINARY], configured, env_bin, exe_dir, path_var)
+}
+
+/// The variable that tells `tuna-greeter` which session it serves.
+pub const GREETER_MODE_ENV: &str = "TUNA_GREETER_MODE";
+/// [`GREETER_MODE_ENV`]'s value in GNOME Initial Setup's session.
+pub const GREETER_MODE_INITIAL_SETUP: &str = "initial-setup";
+
+/// The [`GREETER_MODE_ENV`] value the supervised greeter gets: the
+/// initial-setup panel (gnome-initial-setup 51.1 `data/initial-setup.json`)
+/// in `--initial-setup`, the login screen (no value) otherwise.
+pub fn greeter_mode(initial_setup: bool) -> Option<&'static str> {
+    initial_setup.then_some(GREETER_MODE_INITIAL_SETUP)
+}
+
+/// Whether the session ends when the supervised client's restart budget
+/// runs out: a login screen without its greeter cannot log anyone in, so
+/// GDM must restart it. In GNOME Initial Setup's session the client is
+/// only the panel: gnome-initial-setup keeps running without it.
+pub fn client_exhaustion_ends_session(greeter: bool, initial_setup: bool) -> bool {
+    greeter && !initial_setup
+}
+
+/// Whether the compositor's "shell absent" overlay covers the session
+/// while its supervised client is down. Not in GNOME Initial Setup's
+/// session: the overlay would hide gnome-initial-setup, the session's
+/// only application, behind a missing panel.
+pub fn client_absence_covers_session(initial_setup: bool) -> bool {
+    !initial_setup
+}
+
+/// Whether the overview may be open: a session without one (the login
+/// screen, GNOME Initial Setup) keeps it closed whatever its supervised
+/// client asks (`ToggleOverview`), as GNOME's `hasOverview: false` modes
+/// have no overview to show.
+pub fn overview_allowed(greeter: bool, requested: bool) -> bool {
+    requested && session_has_overview(greeter)
 }
 
 /// Whether idle, suspend and logind's `Lock` lock the session. The login
@@ -809,6 +855,34 @@ mod shell_bin_tests {
     }
 
     #[test]
+    fn initial_setup_supervises_the_greeter_as_a_panel_it_can_lose() {
+        // #1442: GNOME's initial-setup mode keeps a panel; the greeter
+        // draws it when told so, and the login screen gets no mode.
+        assert_eq!(greeter_mode(true), Some("initial-setup"));
+        assert_eq!(greeter_mode(false), None);
+        assert_eq!(GREETER_MODE_ENV, "TUNA_GREETER_MODE");
+        // Losing the login screen's greeter ends the session for GDM;
+        // losing the setup panel leaves gnome-initial-setup running and
+        // uncovered.
+        assert!(client_exhaustion_ends_session(true, false));
+        assert!(!client_exhaustion_ends_session(true, true));
+        assert!(!client_exhaustion_ends_session(false, false));
+        assert!(client_absence_covers_session(false));
+        assert!(!client_absence_covers_session(true));
+    }
+
+    #[test]
+    fn a_session_without_an_overview_refuses_to_open_one() {
+        // A user session opens what its shell asks for.
+        assert!(overview_allowed(false, true));
+        assert!(!overview_allowed(false, false));
+        // The login screen and GNOME Initial Setup (both `greeter`) keep
+        // it closed even when their supervised client asks (#1442).
+        assert!(!overview_allowed(true, true));
+        assert!(!overview_allowed(true, false));
+    }
+
+    #[test]
     fn ready_is_sent_once_when_the_greeter_first_maps() {
         assert!(!greeter_ready_due(true, false, false), "nothing mapped yet");
         assert!(greeter_ready_due(true, true, false));
@@ -915,6 +989,8 @@ pub struct Runtime {
     shell: ShellDriver,
     /// [`NestedSession::greeter`]: the login screen, not a user session.
     greeter: bool,
+    /// [`NestedSession::initial_setup`]: the greeter is only a panel.
+    initial_setup: bool,
     /// Greeter mode: `READY=1` went to systemd once the greeter mapped.
     greeter_ready_sent: bool,
     orca: crate::orca::Reader,
@@ -978,6 +1054,12 @@ pub struct Runtime {
     /// source in `launch`).
     #[cfg(feature = "drm")]
     strip_release_held: Option<ManagerInput>,
+    /// The lid state the display configuration was last chosen for.
+    #[cfg(feature = "drm")]
+    lid_applied: bool,
+    /// A lid check is queued for the end of the input dispatch.
+    #[cfg(feature = "drm")]
+    lid_check_queued: bool,
     /// Explicit-sync acquire points holding commits (#364).
     #[cfg(feature = "drm")]
     acquire_waits: crate::explicit_sync::AcquireWaits,
@@ -1109,6 +1191,11 @@ pub struct Runtime {
     /// A press on an overview preview: the window and where it was
     /// grabbed, and whether it has become a drag (GNOME DnD).
     overview_drag: Option<(u64, Point<f64, Logical>, bool)>,
+    /// Windows the overview's preview close button asked to close, each
+    /// with the windows there were then (windowPreview.js
+    /// `_closeRequested`): a modal dialog of one that maps later is its
+    /// close confirmation, and the overview leaves for it.
+    overview_close_requests: Vec<(u64, std::collections::HashSet<u64>)>,
     /// The Alt+Tab switcher's window thumbnails (frames from the shell).
     switcher_thumbnails: Vec<tuna_shell_control::SwitcherThumbnail>,
     /// What each output's last drawn frame cost, by output name (#503).
@@ -1174,6 +1261,9 @@ pub struct Runtime {
     auth: auth::Conversations,
     /// org.gnome.Mutter.IdleMonitor.
     idle_monitor: crate::idle_monitor::IdleMonitor,
+    /// The login screen's `org.gnome.ScreenSaver` and idle shield
+    /// (`--greeter` only).
+    login_screen_saver: Option<crate::login_screen_saver::LoginScreenSaver>,
     /// org.gnome.SessionManager's inhibitors and session activity.
     session_manager: crate::session_manager::Share,
     /// Screen magnifier (#349): Settings file cache plus each
@@ -1279,9 +1369,9 @@ impl Runtime {
     ) -> Result<(Self, EventLoop<'static, Self>), RuntimeError> {
         // First: gsd-power, gsd-usb-protection and the portals ask for it
         // while the outputs come up (login_screen_saver.rs).
-        if session.greeter {
-            crate::login_screen_saver::start();
-        }
+        let login_screen_saver = session
+            .greeter
+            .then(crate::login_screen_saver::LoginScreenSaver::start);
         let display: Display<State> =
             Display::new().map_err(|e| RuntimeError::Loop(e.to_string()))?;
         let dh = display.handle();
@@ -1428,6 +1518,17 @@ impl Runtime {
                             rt.on_tablet_input(event);
                         }
                         rt.pad_osd_tick();
+                        // The lid's display configuration, once the
+                        // dispatch's switch events have all arrived.
+                        if !rt.lid_check_queued
+                            && matches!(&rt.backend, Backend::Drm(drm) if drm.lid_closed() != rt.lid_applied)
+                        {
+                            rt.lid_check_queued = true;
+                            rt.loop_handle.insert_idle(|rt| {
+                                rt.lid_check_queued = false;
+                                rt.on_lid_maybe_changed();
+                            });
+                        }
                         // Touch mode follows hotplug and the tablet-mode
                         // switch; Mutter's managed panel follows it.
                         rt.sync_orientation_seat();
@@ -1517,6 +1618,11 @@ impl Runtime {
             session.socket_name.clone(),
             control_path,
         );
+        // GNOME Initial Setup's session supervises the greeter as its
+        // panel only (#1442).
+        if let Some(mode) = greeter_mode(session.initial_setup) {
+            shell.set_env(GREETER_MODE_ENV, mode);
+        }
         let overlay = Overlay::new(shell_policy.max_attempts);
 
         let backend = match backend {
@@ -1822,6 +1928,7 @@ impl Runtime {
             control,
             shell,
             greeter: session.greeter,
+            initial_setup: session.initial_setup,
             greeter_ready_sent: false,
             ime: crate::login_services::Service::IbusBridge
                 .runs(session.greeter)
@@ -1866,6 +1973,10 @@ impl Runtime {
             #[cfg(feature = "drm")]
             strip_release_held: None,
             #[cfg(feature = "drm")]
+            lid_applied: false,
+            #[cfg(feature = "drm")]
+            lid_check_queued: false,
+            #[cfg(feature = "drm")]
             acquire_waits: Default::default(),
             #[cfg(feature = "xwayland")]
             pending_x11_client: None,
@@ -1887,6 +1998,7 @@ impl Runtime {
             overview_search: false,
             overview_app_grid: false,
             overview_drag: None,
+            overview_close_requests: Vec::new(),
             switcher_thumbnails: Vec::new(),
             frame_costs: std::collections::BTreeMap::new(),
             winit_tracker: None,
@@ -1953,6 +2065,7 @@ impl Runtime {
             sleep_delay: crate::sleep::Delay::default(),
             auth: auth::Conversations::default(),
             idle_monitor: crate::idle_monitor::start(),
+            login_screen_saver,
             // gnome-session owns the name at the login screen.
             session_manager: if crate::login_services::Service::SessionManager.runs(session.greeter)
             {
@@ -1981,9 +2094,14 @@ impl Runtime {
         // them, so no second wake source or thread is needed.
         night_light_share.set_wake(&runtime.wake);
         night_light_share.start_reader(&runtime.wake);
+        // GeoClue feeds `night-light-last-coordinates` like gsd 51 (#1204).
+        crate::night_light_geoclue::start();
         color_share.set_wake(&runtime.wake);
         runtime.orca.set_wake(&runtime.wake);
         runtime.idle_monitor.set_wake(&runtime.wake);
+        if let Some(saver) = &runtime.login_screen_saver {
+            saver.set_wake(&runtime.wake);
+        }
         runtime.session_manager.set_wake(&runtime.wake);
         if let Some(ime) = &runtime.ime {
             ime.set_wake(&runtime.wake);
@@ -2137,7 +2255,18 @@ impl Runtime {
     }
 
     fn blank_alpha(&self) -> f32 {
+        // The login screen's black is its shield's (no shell, no policy).
+        if let Some(saver) = &self.login_screen_saver {
+            return saver.alpha(Instant::now());
+        }
         self.blank.alpha(self.lock.idle_ms(self.lock_now_ms()))
+    }
+
+    /// Input the login screen's shield sees (`_onUserBecameActive`).
+    fn login_screen_activity(&self) {
+        if let Some(saver) = &self.login_screen_saver {
+            saver.user_active();
+        }
     }
 
     /// GNOME's ripples out of the hot corner of the monitor under `pos`
@@ -2175,6 +2304,10 @@ impl Runtime {
             self.engage_lock();
         }
         if wake {
+            // GNOME's shield wakes the screen on resume (`_prepareForSleep`).
+            if let Some(saver) = &self.login_screen_saver {
+                saver.wake_up_screen();
+            }
             // Lock is compositor-owned even if the supervised shell died.
             self.engage_lock();
             #[cfg(feature = "drm")]
@@ -2646,6 +2779,7 @@ impl Runtime {
                 self.lock.note_input(input_time(&input));
                 self.idle_since = Instant::now();
                 self.idle_monitor.activity();
+                self.login_screen_activity();
                 self.state.protocols.idle_notifier.activity(Instant::now());
                 self.active_at = Instant::now();
                 return;
@@ -2669,6 +2803,7 @@ impl Runtime {
         self.lock.note_input(input_time(&input));
         self.idle_since = Instant::now();
         self.idle_monitor.activity();
+        self.login_screen_activity();
         self.state.protocols.idle_notifier.activity(Instant::now());
         self.active_at = Instant::now();
         if self.is_locked() {
@@ -2752,7 +2887,10 @@ impl Runtime {
             }
             return;
         }
-        if waking_blank {
+        // The login screen's lightbox takes pointer and touch input, but
+        // a key still reaches the focused login dialog: in gnome-shell
+        // the dialog's modal grab keeps the key focus under the shield.
+        if waking_blank && !(self.greeter && matches!(input, ManagerInput::Key { .. })) {
             self.manager.discard_key_input(&mut self.state, &input);
             // Activity cancels the idle shield; the wake event belongs to
             // that shield, not the previously focused application.
@@ -3183,6 +3321,13 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        let preview_close = {
+            let (shown, hovered) = self.control.overview_previews();
+            hovered
+                .and_then(|id| shown.iter().find(|p| p.window == id))
+                .map(|p| p.close_button())
+                .map(|(x, y, w, h)| [x, y, w, h])
+        };
         let focused = model.focused();
         #[cfg(feature = "xwayland")]
         let x11_ready = self.state.xwm.is_some();
@@ -3310,6 +3455,11 @@ impl Runtime {
                 })
             }).collect::<Vec<_>>(),
             "previews": previews,
+            // What the shell's preview chrome was last told: the hovered
+            // preview, whose caption and close button it shows, and that
+            // close button's rect (#1530).
+            "preview_hovered": self.control.overview_previews().1,
+            "preview_close": preview_close,
             "thumbnails": thumbnails,
             "workspace_placeholder": scene.as_ref().and_then(|s| s.placeholder).map(|(at, r)| serde_json::json!({
                 "workspace": at, "rect": [r.loc.x, r.loc.y, r.size.w, r.size.h],
@@ -3925,7 +4075,9 @@ impl Runtime {
                     }
                     self.control.set_overview(false);
                 }
-                DndAction::CloseOverview => self.control.set_overview(false),
+                DndAction::CloseOverview | DndAction::ToggleClose => {
+                    self.control.set_overview(false)
+                }
             }
         }
     }
@@ -4046,9 +4198,17 @@ impl Runtime {
             },
             // A two-finger touchpad scroll step (pixels), or with
             // `stop` libinput's terminating zero for the vertical axis.
+            // `"source": "wheel"` makes it a mouse wheel in value120
+            // (120 per notch), as libinput reports one.
             Some("scroll") => ManagerInput::Axis {
                 horizontal: value["dx"].as_f64().unwrap_or(0.0),
                 vertical: value["dy"].as_f64().unwrap_or(0.0),
+                source: match value["source"].as_str() {
+                    Some("wheel") => crate::windows::ScrollSource::Wheel,
+                    Some("continuous") => crate::windows::ScrollSource::Continuous,
+                    _ => crate::windows::ScrollSource::Finger,
+                },
+                inverted: value["inverted"].as_bool().unwrap_or(false),
                 stop: crate::windows::AxisStop {
                     horizontal: false,
                     vertical: value["stop"].as_bool().unwrap_or(false),
@@ -4347,8 +4507,12 @@ impl Runtime {
         }
         let path =
             crate::screenshot::target_path(requested, &crate::screenshot::jiff_like::Stamp::now())?;
-        let (w, h, rgba) =
-            self.render_pixels(None, smithay::backend::allocator::Fourcc::Abgr8888, false)?;
+        let (w, h, rgba) = self.render_pixels(
+            None,
+            smithay::backend::allocator::Fourcc::Abgr8888,
+            false,
+            Ghosts::Omitted,
+        )?;
         crate::screenshot::save_png(&path, w as u32, h as u32, &rgba).ok()?;
         eprintln!("tuna-compositor: screenshot saved to {}", path.display());
         Some(path)
@@ -4482,6 +4646,7 @@ impl Runtime {
                 // The UI shows the frozen screen without the pointer,
                 // as GNOME's stage screenshot leaves it out.
                 false,
+                Ghosts::Omitted,
             ) else {
                 continue;
             };
@@ -4689,6 +4854,7 @@ impl Runtime {
         connector: Option<&str>,
         fourcc: smithay::backend::allocator::Fourcc,
         with_pointer: bool,
+        ghosts: Ghosts,
     ) -> Option<(i32, i32, Vec<u8>)> {
         use smithay::backend::renderer::{ExportMem, Offscreen};
         #[cfg(not(feature = "drm"))]
@@ -4732,7 +4898,8 @@ impl Runtime {
                 self.manager.grab_cursor(),
                 self.state.pointer_focused(),
             )
-            .busy(busy);
+            .busy(busy)
+            .gesture(self.input_aids.gesture_active());
             (what, self.manager.pointer_pos())
         });
         let (renderer, size, view, output_name) = match &mut self.backend {
@@ -4796,6 +4963,7 @@ impl Runtime {
             tile.as_ref()
                 .and_then(|(id, _)| self.manager.surface_of(*id))
                 .as_ref(),
+            ghosts,
         );
         if let Some((_, rect)) = tile {
             elements.tile = tile_elements(rect, view, accent);
@@ -5192,7 +5360,7 @@ impl Runtime {
                         #[cfg(feature = "drm")]
                         Backend::Drm(_) => Some(connector.as_str()),
                     };
-                    self.render_pixels(output, fourcc, embed)
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn)
                 }
                 CastTarget::Area(logical) => {
                     // Like meta-stream-source-area.c on_monitors_changed,
@@ -5215,7 +5383,7 @@ impl Runtime {
                     };
                     #[cfg(not(feature = "drm"))]
                     let _ = snapshot;
-                    self.render_pixels(output, fourcc, embed).and_then(|(w, h, pixels)| {
+                    self.render_pixels(output, fourcc, embed, Ghosts::Drawn).and_then(|(w, h, pixels)| {
                         let cropped = crate::screencast::crop(&pixels, (w, h), area);
                         if cropped.is_none() {
                             eprintln!(
@@ -5374,9 +5542,15 @@ impl Runtime {
                 pos: (x, y).into(),
                 time,
             },
-            RemoteInput::Axis { dx, dy } => ManagerInput::Axis {
+            RemoteInput::Axis { dx, dy, wheel } => ManagerInput::Axis {
                 horizontal: dx,
                 vertical: dy,
+                source: if wheel {
+                    crate::windows::ScrollSource::Wheel
+                } else {
+                    crate::windows::ScrollSource::Finger
+                },
+                inverted: false,
                 stop: crate::windows::AxisStop::NONE,
                 time,
             },
@@ -5709,6 +5883,9 @@ impl Runtime {
         // Orientation lock (#345): tracking stops (the sensor thread
         // releases its claim, as mutter does); the rotation stays.
         self.set_orientation_lock(settings.orientation_lock);
+        if let Some(saver) = &self.login_screen_saver {
+            saver.set_motion(settings.motion);
+        }
         self.input_settings = settings;
     }
 
@@ -5730,7 +5907,7 @@ impl Runtime {
             .into_iter()
             .filter_map(|name| {
                 let (w, h, pixels) =
-                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false)?;
+                    self.render_pixels(name.as_deref(), Fourcc::Xrgb8888, false, Ghosts::Drawn)?;
                 Some((name, w, h, pixels))
             })
             .collect()
@@ -5751,7 +5928,13 @@ impl Runtime {
             let mut scene = self.overview_base();
             match self.overview_dragged() {
                 Some((id, _)) => scene.previews.retain(|p| p.id != id),
-                None => crate::overview::grow_hovered(&mut scene, self.manager.pointer_pos()),
+                // The preview the drawn scene hovers keeps its hover
+                // while the pointer is on its close button.
+                None => crate::overview::grow_hovered_holding(
+                    &mut scene,
+                    self.manager.pointer_pos(),
+                    self.overview_motion.hovered(),
+                ),
             }
             let list: Vec<tuna_shell_control::PreviewInfo> = scene
                 .previews
@@ -5770,6 +5953,48 @@ impl Runtime {
             (Vec::new(), None)
         };
         self.control.set_overview_previews(previews, hovered);
+        // The dash fades while a preview is dragged (GNOME's window-drag).
+        self.control.set_overview_window_drag(
+            self.control.overview_open() && self.overview_dragged().is_some(),
+        );
+    }
+
+    /// windowPreview.js `addDialog`: a dialog that attaches to a window
+    /// after its preview's close button asked it to close is taken for a
+    /// close confirmation ("save changes?"), so the overview activates that
+    /// window (`_activate`, `Main.activateWindow`: its workspace, focus
+    /// on its modal dialog) and leaves. The requests go with the overview.
+    fn follow_overview_close_requests(&mut self) {
+        if !self.control.overview_open() {
+            self.overview_close_requests.clear();
+            return;
+        }
+        if self.overview_close_requests.is_empty() {
+            return;
+        }
+        let model = self.manager.model();
+        let ids: Vec<u64> = model.windows().map(|w| w.id).collect();
+        self.overview_close_requests
+            .retain(|(id, _)| ids.contains(id));
+        let confirming = ids.iter().find_map(|&dialog| {
+            let parent = self.manager.attached_dialog_root(dialog)?;
+            self.overview_close_requests
+                .iter()
+                .any(|(id, before)| *id == parent && !before.contains(&dialog))
+                .then_some(parent)
+        });
+        let Some(parent) = confirming else {
+            return;
+        };
+        self.overview_close_requests.clear();
+        let workspace = self.manager.model().window(parent).map(|w| w.workspace);
+        if let Some(workspace) = workspace {
+            if workspace != self.manager.model().active_workspace() {
+                self.manager.switch_to_workspace(&mut self.state, workspace);
+            }
+            self.manager.focus(&mut self.state, Some(parent));
+        }
+        self.control.set_overview(false);
     }
 
     /// Whether a window reaches the GTK top bar (`WindowNearPanel`), for
@@ -5933,8 +6158,21 @@ impl Runtime {
             return moving;
         }
         let now = Instant::now();
+        // The refresh-rate cap of a device that flips at once (#1542).
+        #[cfg(feature = "drm")]
+        let paced = match &self.backend {
+            Backend::Drm(drm) => drm.paced_until(),
+            _ => None,
+        };
+        #[cfg(not(feature = "drm"))]
+        let paced: Option<Instant> = None;
         if self.in_motion(now, self.animation_clock.now()) {
-            return moving;
+            return NextWake {
+                after: paced.map_or(FRAME_BUDGET, |due| {
+                    FRAME_BUDGET.min(due.saturating_duration_since(now))
+                }),
+                ..moving
+            };
         }
         // Timed producers are served no more often than the display
         // rate: a gate that is due but cannot act yet (the IME bridge
@@ -5962,6 +6200,14 @@ impl Runtime {
                     due(FRAME_BUDGET);
                 }
             }
+        }
+        // The login screen's shield: its fades, curtain and beat.
+        if let Some(at) = self
+            .login_screen_saver
+            .as_ref()
+            .and_then(|saver| saver.next_deadline(now))
+        {
+            due(at.saturating_duration_since(now));
         }
         for deadline in [
             self.idle_monitor.next_deadline(),
@@ -5998,6 +6244,8 @@ impl Runtime {
             self.auth.next_deadline(),
             // A pending launch's startup sequence timing out (#1193).
             self.state.startup.next_deadline(),
+            // An owed frame held to the display rate (#1542).
+            paced,
         ]
         .into_iter()
         .flatten()
@@ -6324,6 +6572,10 @@ impl Runtime {
                 .queue_message(tuna_shell_control::Message::ShortcutConsent { request });
         }
         for id in outcome.closed {
+            if self.control.overview_open() {
+                let before = self.manager.model().windows().map(|w| w.id).collect();
+                self.overview_close_requests.push((id, before));
+            }
             self.manager.close_window(id);
         }
         if let Some(active) = outcome.overview_search {
@@ -6514,6 +6766,9 @@ impl Runtime {
         }
         crate::grid_trace::stage(&self.state, "control_outcome");
         self.idle_monitor.tick();
+        if let Some(saver) = &self.login_screen_saver {
+            saver.tick(Instant::now());
+        }
         // Idle timeout from input timestamps: lock the untouched session.
         // An idle inhibitor on a surface the user sees (video,
         // presentation) counts as activity, and so does its end: the loop
@@ -6565,6 +6820,11 @@ impl Runtime {
         // their title bars while the session is locked.
         #[cfg(feature = "xwayland")]
         self.x11_frames_tick(ready_x11_display);
+        // A session without an overview refuses its client's
+        // ToggleOverview: the flag never stays up (#1442).
+        if self.control.overview_open() && !overview_allowed(self.greeter, true) {
+            self.control.set_overview(false);
+        }
         // Overview focus follows the hub flag (shell commands and
         // runtime triggers converge here); the next reconcile parks
         // or restores keyboard focus.
@@ -6603,7 +6863,9 @@ impl Runtime {
                         self.overlay.hide();
                     }
                 }
-                ShellStatus::Exhausted if self.greeter => {
+                ShellStatus::Exhausted
+                    if client_exhaustion_ends_session(self.greeter, self.initial_setup) =>
+                {
                     // No graphical login without the greeter: end the
                     // session so GDM restarts the login screen (GDM's
                     // own greeter-failure recovery) instead of leaving
@@ -6615,6 +6877,14 @@ impl Runtime {
                     }
                     self.stats.greeter_exhausted = true;
                     self.exit = true;
+                }
+                ShellStatus::Waiting { .. } | ShellStatus::Fault(_) | ShellStatus::Exhausted
+                    if !client_absence_covers_session(self.initial_setup) =>
+                {
+                    // gnome-initial-setup stays usable without its panel.
+                    if self.overlay.visible {
+                        self.overlay.hide();
+                    }
                 }
                 ShellStatus::Waiting { .. } | ShellStatus::Fault(_) | ShellStatus::Exhausted => {
                     self.refresh_overlay()
@@ -6747,6 +7017,7 @@ impl Runtime {
         self.privacy_screen_tick();
         self.publish_display_state();
         crate::grid_trace::stage(&self.state, "publish_display_state");
+        self.follow_overview_close_requests();
         self.publish_overview_previews();
         crate::grid_trace::stage(&self.state, "publish_overview_previews");
         self.publish_panel_proximity();
@@ -6890,6 +7161,7 @@ impl Runtime {
             self.lock.note_input(u64::from(time));
             self.idle_since = Instant::now();
             self.idle_monitor.activity();
+            self.login_screen_activity();
             self.state.protocols.idle_notifier.activity(Instant::now());
             self.active_at = Instant::now();
         }
@@ -7431,6 +7703,7 @@ impl Runtime {
                 self.state.pointer_focused(),
             )
             .busy(busy)
+            .gesture(self.input_aids.gesture_active())
         } else {
             crate::cursor::Pointer::Hidden
         };
@@ -7497,6 +7770,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -7889,6 +8163,15 @@ impl Runtime {
                         owed |= out.pending && out.enabled;
                         continue;
                     }
+                    // A device that flipped at once waits for the display
+                    // rate (#1542); `producer_wake` wakes the loop then.
+                    let render_now = Instant::now();
+                    if out.paced_until.is_some_and(|due| due > render_now) {
+                        owed = true;
+                        continue;
+                    }
+                    out.paced_until = None;
+                    out.render_started = Some(render_now);
                     let size = out.size;
                     let hdr = out.color_mode == crate::display_config::ColorMode::Bt2100;
                     self.zoom_targets.set_hdr(&out.name, hdr);
@@ -7944,6 +8227,7 @@ impl Runtime {
                         tile.as_ref()
                             .and_then(|(id, _)| self.manager.surface_of(*id))
                             .as_ref(),
+                        Ghosts::Drawn,
                     );
                     if let Some((_, rect)) = tile {
                         elements.tile = tile_elements(rect, view, accent);
@@ -9132,6 +9416,29 @@ fn focus_ring_elements(
 /// (locked): nothing beneath the lock surface may show. `split` is the
 /// window being dragged over a snap edge: it and everything above it
 /// draw over the tile preview.
+/// Whether a scene draws the windows that are already gone: the
+/// retained frames of closing (and dead minimizing) windows, which
+/// `window_lifecycle` fades out after the client has unmapped them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ghosts {
+    /// The screen as shown, and moving captures (screen casts, the
+    /// monitor-change fade) that follow it frame by frame.
+    Drawn,
+    /// A still picture of the screen (a screenshot, the screenshot UI's
+    /// frozen screen): a window that has closed is not in it, even while
+    /// its close effect is still fading on screen. Without this, the
+    /// portal's "Allow Apps to Take Screenshots?" dialog, closed by the
+    /// very click that starts the capture, came out half faded over the
+    /// picture (himachal, 2026-12-04).
+    Omitted,
+}
+
+impl Ghosts {
+    pub(crate) fn drawn(self) -> bool {
+        self == Self::Drawn
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scene_elements(
     renderer: &mut GlesRenderer,
@@ -9147,6 +9454,7 @@ fn scene_elements(
         i32,
     )>,
     split: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    ghosts: Ghosts,
 ) -> Scene {
     if !show_content {
         // Locked: only the shell's lock surface for this output, at its
@@ -9216,7 +9524,7 @@ fn scene_elements(
         for ghost in manager
             .window_lifecycle()
             .ghosts()
-            .filter(|g| g.before == Some(id))
+            .filter(|g| ghosts.drawn() && g.before == Some(id))
         {
             snapshots.extend(
                 manager
@@ -9376,7 +9684,7 @@ fn scene_elements(
     for ghost in manager
         .window_lifecycle()
         .ghosts()
-        .filter(|g| g.before.is_none_or(|id| !rendered_ids.contains(&id)))
+        .filter(|g| ghosts.drawn() && g.before.is_none_or(|id| !rendered_ids.contains(&id)))
     {
         snapshots.extend(
             manager
@@ -10459,6 +10767,11 @@ fn input_time(input: &ManagerInput) -> u64 {
         | ManagerInput::SwipeBegin { time, .. }
         | ManagerInput::SwipeUpdate { time, .. }
         | ManagerInput::SwipeEnd { time, .. }
+        | ManagerInput::PinchBegin { time, .. }
+        | ManagerInput::PinchUpdate { time, .. }
+        | ManagerInput::PinchEnd { time, .. }
+        | ManagerInput::HoldBegin { time, .. }
+        | ManagerInput::HoldEnd { time, .. }
         | ManagerInput::TouchDown { time, .. }
         | ManagerInput::TouchMotion { time, .. }
         | ManagerInput::TouchUp { time, .. }
