@@ -147,6 +147,7 @@ mod magnifier_sync;
 mod media_keys;
 mod monitor_labels;
 mod motion;
+mod mount_handler;
 mod mount_operation;
 mod mpris;
 mod network_agent;
@@ -190,6 +191,7 @@ mod test_settings;
 mod thunderbolt;
 mod transient;
 mod tray;
+mod tray_switch;
 mod user_switch;
 mod wall_clock;
 mod weather;
@@ -2520,6 +2522,8 @@ fn build(app: &adw::Application) {
             }),
         )
     };
+    // Apps' mount prompts (gvfs) come to the shell's dialogs.
+    mount_handler::start(app.upcast_ref());
     // gsd-media-keys asks which device an ambiguous jack plug is.
     audio_selection::start(app.upcast_ref(), {
         let shell = shell.clone();
@@ -2837,7 +2841,13 @@ fn build(app: &adw::Application) {
     // (`addToStatusArea(id, icon, 1)` in the extension), ahead of GNOME's
     // screen-sharing indicator and the dwell-click chooser.
     end.append(&extension_host.panel());
-    end.append(&tray_box);
+    // The tray shows only when turned on (org.tuna.shell.tray) or the
+    // user's own GNOME list enables AppIndicator; GNOME 51 has none. The
+    // watcher behind it runs either way.
+    let tray_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tray_slot.append(&tray_box);
+    tray_switch::bind(&tray_slot);
+    end.append(&tray_slot);
     extension_host.start();
     // The host lives for the session: its callbacks hold it weakly, so
     // without this its settings watch and connections went with this
