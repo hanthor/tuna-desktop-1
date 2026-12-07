@@ -1119,17 +1119,20 @@ jobs:
         with:
           tool: gtk4-layer-shell
           version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
-      # One shellcheck process per script, each with its peak memory: on
-      # GitHub's 16 GB ubuntu-24.04 runners one process over all six shut
-      # the runner down mid-check.
+      # On GitHub's 16 GB runners `shellcheck -x scripts/tuna-gtk-shell-proof`
+      # (14,800 lines, with what it sources) starved the runner until it shut
+      # down or lost communication, three runs in a row. There, that script
+      # gets the check desktop-proofs already gives it on every run
+      # (`-S warning`, without following sources, which passes in under a
+      # minute); the karnataka pool (opt-in) keeps the full `-x` check.
       - name: Shellcheck the gtk-shell proof scripts
         run: |
-          for script in scripts/tuna-gtk-shell-proof scripts/tuna-walkthrough scripts/tuna-gtk-accessibility-proof scripts/tuna-slow-portal-proof scripts/tuna-ibus-owner-proof scripts/lib/tuna-fade-match; do
-            echo "::group::shellcheck -x $script"
-            free -m
-            /usr/bin/time -f "$script: %M KiB peak, %e s" shellcheck -x "$script"
-            echo "::endgroup::"
-          done
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            shellcheck -S warning scripts/tuna-gtk-shell-proof
+          else
+            shellcheck -x scripts/tuna-gtk-shell-proof
+          fi
+          shellcheck -x scripts/tuna-walkthrough scripts/tuna-gtk-accessibility-proof scripts/tuna-slow-portal-proof scripts/tuna-ibus-owner-proof scripts/lib/tuna-fade-match
       # docs/walkthrough.md must match its manifest (docs/walkthrough.tsv).
       - run: scripts/tuna-walkthrough check
       - name: Prove password origin and epoch ownership in the actual nested runtime
