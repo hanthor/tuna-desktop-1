@@ -226,8 +226,11 @@ def run(out):
             gset("require-pressure-to-show", "true")
             gset("pressure-threshold", "100.0")
             wait_for("the dock hidden behind its edge strip", lambda: not layers(DASH) and layers(EDGE), 20)
-            edge = layers(EDGE)[0]
             out_a = outputs()[A]
+            # A's own strip: an earlier gate may have left other docks up.
+            edge = next((e for e in layers(EDGE) if out_a[0] <= e[0] < out_a[0] + out_a[2]), None)
+            if edge is None:
+                raise RuntimeError(f"no edge strip on {A}: {layers(EDGE)}")
             # The pointer onto the strip, on A's bottom edge.
             target = (edge[0] + edge[2] // 2, out_a[1] + out_a[3] - 1)
 
