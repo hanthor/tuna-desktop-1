@@ -936,6 +936,7 @@ pub struct Dock {
     last_size: Cell<(i32, i32)>,
     /// The overview's relayout, run when a key changes.
     on_prefs: RefCell<Option<Rc<dyn Fn()>>>,
+    prefs_watchers: RefCell<Vec<Rc<dyn Fn()>>>,
     /// `preferred-monitor-by-connector` as last read: not part of
     /// `Prefs` (a string), so `reload` compares it on its own.
     preferred: RefCell<String>,
@@ -989,6 +990,7 @@ impl Dock {
             shown: Cell::new(None),
             last_size: Cell::new((0, 0)),
             on_prefs: RefCell::new(None),
+            prefs_watchers: RefCell::default(),
             preferred: RefCell::new(String::new()),
             place_watch: RefCell::new(None),
             on_places: RefCell::new(None),
@@ -1039,6 +1041,12 @@ impl Dock {
     /// changes.
     pub fn on_prefs(&self, f: Rc<dyn Fn()>) {
         *self.on_prefs.borrow_mut() = Some(f);
+    }
+
+    /// Also run `f` after the preferences change, once the dock has
+    /// laid itself out again.
+    pub fn watch_prefs(&self, f: Rc<dyn Fn()>) {
+        self.prefs_watchers.borrow_mut().push(f);
     }
 
     /// Run `f` (the overview's dash refresh) when the trash fills or
@@ -1111,6 +1119,10 @@ impl Dock {
         match relayout {
             Some(relayout) => relayout(),
             None => self.update(),
+        }
+        let watchers = self.prefs_watchers.borrow().clone();
+        for watcher in watchers {
+            watcher();
         }
     }
 

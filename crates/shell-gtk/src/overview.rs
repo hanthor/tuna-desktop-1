@@ -2423,6 +2423,11 @@ impl OverviewUi {
     }
 
     /// The pressure threshold the docks ask of the compositor.
+    /// Run `f` whenever the dock's preferences change.
+    pub fn watch_dock_prefs(&self, f: Rc<dyn Fn()>) {
+        self.dock.watch_prefs(f);
+    }
+
     pub fn dock_pressure_threshold(&self) -> u32 {
         crate::dock::pressure_threshold(self.dock.prefs())
     }
@@ -2455,7 +2460,18 @@ impl OverviewUi {
         let missing: Vec<&String> = targets.iter().filter(|c| monitor(c).is_none()).collect();
         let resolved = missing.is_empty();
         if !resolved {
-            eprintln!("tuna-shell-gtk: dock waits for GTK monitors {missing:?}");
+            let monitors = display.monitors();
+            let known: Vec<(Option<String>, (i32, i32, i32, i32))> = (0..monitors.n_items())
+                .filter_map(|i| monitors.item(i).and_downcast::<gtk::gdk::Monitor>())
+                .map(|m| {
+                    let g = m.geometry();
+                    (
+                        m.connector().map(|c| c.to_string()),
+                        (g.x(), g.y(), g.width(), g.height()),
+                    )
+                })
+                .collect();
+            eprintln!("tuna-shell-gtk: dock waits for GTK monitors {missing:?}; GTK has {known:?}");
         }
         *self.dock_outputs.borrow_mut() = if resolved {
             outputs.clone()

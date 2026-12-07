@@ -4478,6 +4478,14 @@ fn build(app: &adw::Application) {
                 });
             }
         };
+        // The compositor's pressure barrier takes the dock's threshold
+        // from a sync; a settings change brings no compositor frame.
+        {
+            let resync_after = resync_after.clone();
+            overview_ui
+                .borrow()
+                .watch_dock_prefs(Rc::new(move || resync_after(Duration::ZERO)));
+        }
         let sync: Rc<dyn Fn(Drained)> = {
             let (chrome, notify, switcher_ui) =
                 (chrome.clone(), notify.clone(), switcher_ui.clone());
