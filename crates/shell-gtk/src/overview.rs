@@ -2461,13 +2461,17 @@ impl OverviewUi {
         let resolved = missing.is_empty();
         if !resolved {
             let monitors = display.monitors();
-            let known: Vec<(Option<String>, (i32, i32, i32, i32))> = (0..monitors.n_items())
+            let known: Vec<String> = (0..monitors.n_items())
                 .filter_map(|i| monitors.item(i).and_downcast::<gtk::gdk::Monitor>())
                 .map(|m| {
                     let g = m.geometry();
-                    (
-                        m.connector().map(|c| c.to_string()),
-                        (g.x(), g.y(), g.width(), g.height()),
+                    format!(
+                        "{:?} at {},{} {}x{}",
+                        m.connector(),
+                        g.x(),
+                        g.y(),
+                        g.width(),
+                        g.height()
                     )
                 })
                 .collect();
