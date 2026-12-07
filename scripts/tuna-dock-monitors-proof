@@ -144,6 +144,19 @@ def run(out):
             assertions[name] = [True, body()]
         except Exception as error:  # noqa: BLE001 - every failure is a gate failure
             assertions[name] = [False, f"{type(error).__name__}: {error}"]
+            # The artifacts are not always reachable: what the job log
+            # needs to tell why, in a few lines.
+            st = state()
+            found = {ns: [(layer.get("output"), layer.get("rect")) for layer in st.get("layers", [])
+                          if layer.get("namespace") == ns] for ns in (DASH, EDGE)}
+            print(f"tuna-dock-monitors-proof: {name} state: outputs {outputs()}, primary "
+                  f"{[o['name'] for o in st.get('outputs', []) if o.get('primary')]}, docks {found[DASH]}, "
+                  f"edges {found[EDGE]}, pointer {st.get('pointer_position')}", flush=True)
+            if log_path.exists():
+                lines = [line for line in log_path.read_text(errors="replace").splitlines()
+                         if "dock" in line.lower() or "output" in line.lower()]
+                for line in lines[-12:]:
+                    print(f"tuna-dock-monitors-proof: {name} log: {line[:240]}", flush=True)
             if state_path.exists():
                 shutil.copy(state_path, out / f"state-{name}-failed.json")
 
@@ -222,6 +235,15 @@ def run(out):
         gate("D-DOCK-MULTI", multi_gate)
 
         def pressure_gate():
+            # From the primary-only layout, whatever an earlier gate left.
+            gset("multi-monitor", "false")
+            if C in outputs():
+                vkms.plug(2, False)
+                wait_for(f"{C} unplugged", lambda: C not in outputs(), 30)
+            if B not in outputs():
+                vkms.plug(1, True)
+                wait_for(f"{B} plugged", lambda: B in outputs(), 30)
+            wait_for(f"one dock on {A}", lambda: docks_on(A))
             gset("autohide", "true")
             gset("require-pressure-to-show", "true")
             gset("pressure-threshold", "100.0")

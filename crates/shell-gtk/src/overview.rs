@@ -2452,7 +2452,11 @@ impl OverviewUi {
         // The compositor can report a plugged output before GTK has its
         // monitor. Until every target has one, keep the outputs unrecorded
         // so the next refresh places the docks again.
-        let resolved = targets.iter().all(|c| monitor(c).is_some());
+        let missing: Vec<&String> = targets.iter().filter(|c| monitor(c).is_none()).collect();
+        let resolved = missing.is_empty();
+        if !resolved {
+            eprintln!("tuna-shell-gtk: dock waits for GTK monitors {missing:?}");
+        }
         *self.dock_outputs.borrow_mut() = if resolved {
             outputs.clone()
         } else {
@@ -2476,6 +2480,7 @@ impl OverviewUi {
                 continue;
             };
             if !mirrors.iter().any(|m| m.connector == *connector) {
+                eprintln!("tuna-shell-gtk: dock mirror on {connector}");
                 mirrors.push(self.new_mirror(connector, &monitor));
             }
         }
