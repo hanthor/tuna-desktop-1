@@ -38,9 +38,9 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use tuna_shell_control::{
-    decode_frame, encode_frame, ActivationToken, CommandKind, CommandStatus, DecodeError,
+    decode_frame, encode_frame, framing, ActivationToken, CommandKind, CommandStatus, DecodeError,
     ErrorKind, Message, OutputInfo, ProtocolVersion, StateOp, SwitcherAction, WorkspaceInfo,
-    CURRENT_VERSION, MAX_FRAME_BYTES,
+    CURRENT_VERSION,
 };
 
 use crate::lockdown::{LockdownPolicy, RestrictedAction};
@@ -113,21 +113,11 @@ impl ControlConn {
     /// length cap is enforced from the prefix before any body is awaited.
     pub fn read_frame(&mut self) -> Result<Message, ControlError> {
         loop {
-            if self.rbuf.len() >= 4 {
-                let len =
-                    u32::from_le_bytes([self.rbuf[0], self.rbuf[1], self.rbuf[2], self.rbuf[3]])
-                        as usize;
-                if len > MAX_FRAME_BYTES {
-                    return Err(ControlError::Decode(DecodeError::Oversize {
-                        len,
-                        max: MAX_FRAME_BYTES,
-                    }));
-                }
-                if self.rbuf.len() >= 4 + len {
-                    let frame = self.rbuf[..4 + len].to_vec();
-                    self.rbuf.drain(..4 + len);
-                    return decode_frame(&frame).map_err(ControlError::Decode);
-                }
+            if let Some(total) = framing::complete_frame_len(&self.rbuf)
+                .map_err(|e| ControlError::Decode(e.into()))?
+            {
+                let frame: Vec<u8> = self.rbuf.drain(..total).collect();
+                return decode_frame(&frame).map_err(ControlError::Decode);
             }
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -196,12 +186,7 @@ impl ControlConn {
     /// at once) already arrived. The socket is then not readable, so the
     /// loop must come back without waiting for it.
     pub fn has_buffered_frame(&self) -> bool {
-        if self.rbuf.len() < 4 {
-            return false;
-        }
-        let len =
-            u32::from_le_bytes([self.rbuf[0], self.rbuf[1], self.rbuf[2], self.rbuf[3]]) as usize;
-        len > MAX_FRAME_BYTES || self.rbuf.len() >= 4 + len
+        !matches!(framing::complete_frame_len(&self.rbuf), Ok(None))
     }
 }
 
@@ -764,6 +749,16 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Send whether an overview window drag is running. Peers older than
+    /// 0.67 cannot decode it and receive nothing.
+    pub fn send_overview_window_drag(&mut self, dragging: bool) -> Result<(), ControlError> {
+        if self.peer_minor < 67 {
+            return Ok(());
+        }
+        self.conn
+            .write_frame(&Message::OverviewWindowDrag { dragging })
+    }
+
     /// Send whether the lock screen is shown (the curtain has landed on
     /// a locked session). Peers older than 0.51 cannot decode it and
     /// receive nothing.
@@ -1088,7 +1083,9 @@ impl<'a> Session<'a> {
                 // ends. One owed result per service; the password service
                 // shares the legacy unlock slot, so the two exclude each other.
                 let pending = match service {
-                    tuna_shell_control::AuthService::Password => &mut self.unlock_pending,
+                    // Smartcard shares the password conversation's Slot.
+                    tuna_shell_control::AuthService::Password
+                    | tuna_shell_control::AuthService::Smartcard => &mut self.unlock_pending,
                     tuna_shell_control::AuthService::Fingerprint => &mut self.fingerprint_pending,
                 };
                 if pending.is_some() || self.peer_minor < 44 {
@@ -1530,6 +1527,7 @@ impl<'a> Session<'a> {
             | Message::HideInputPanel
             | Message::WindowNearPanel { .. }
             | Message::WindowAttention { .. }
+            | Message::OverviewWindowDrag { .. }
             | Message::PointerTimeout { .. }
             | Message::ShortcutConsent { .. }
             | Message::ConfirmDisplayChange { .. }
@@ -1603,6 +1601,7 @@ fn message_kind(msg: &Message) -> &'static str {
         Message::HideInputPanel => "HideInputPanel",
         Message::WindowNearPanel { .. } => "WindowNearPanel",
         Message::WindowAttention { .. } => "WindowAttention",
+        Message::OverviewWindowDrag { .. } => "OverviewWindowDrag",
         Message::ShowOsd { .. } => "ShowOsd",
         Message::ShowPadOsd(_) => "ShowPadOsd",
         Message::PadOsdLabels { .. } => "PadOsdLabels",
@@ -2076,6 +2075,9 @@ pub struct ControlHub {
     /// runtime, and the value every live session holds.
     panel_near: bool,
     panel_near_sent: Option<bool>,
+    /// A window preview is being dragged in the overview (0.67).
+    window_drag: bool,
+    window_drag_sent: bool,
     /// Each flagged window's attention flags `(demands_attention,
     /// urgent)`, as last set by the runtime, and what every live session
     /// holds.
@@ -2192,6 +2194,8 @@ impl ControlHub {
             // message.
             panel_near: false,
             panel_near_sent: Some(false),
+            window_drag: false,
+            window_drag_sent: false,
             attention: Default::default(),
             attention_sent: Default::default(),
             lock_shown: false,
@@ -2374,6 +2378,7 @@ impl ControlHub {
             || self.osk_sent != Some(self.osk)
             || self.touch_mode_sent != Some(self.touch_mode)
             || self.panel_near_sent != Some(self.panel_near)
+            || self.window_drag_sent != self.window_drag
             || self.attention != self.attention_sent
             || self.lock_shown_sent != Some(self.lock_shown)
             || self.remote_access != self.remote_access_sent
@@ -2456,6 +2461,12 @@ impl ControlHub {
         self.panel_near = near;
     }
 
+    /// Refresh whether an overview window drag is running; the next
+    /// [`poll`](Self::poll) broadcasts a change.
+    pub fn set_overview_window_drag(&mut self, dragging: bool) {
+        self.window_drag = dragging;
+    }
+
     /// Refresh the flagged windows' attention flags; the next
     /// [`poll`](Self::poll) broadcasts each change, an unflagged or
     /// departed window as both off.
@@ -2490,6 +2501,11 @@ impl ControlHub {
         hovered: Option<u64>,
     ) {
         self.previews = (previews, hovered);
+    }
+
+    /// The previews and hovered preview last handed to the shell's chrome.
+    pub fn overview_previews(&self) -> (&[tuna_shell_control::PreviewInfo], Option<u64>) {
+        (&self.previews.0, self.previews.1)
     }
 
     /// Whether `origin`'s authentication result is still owed to a live,
@@ -3022,6 +3038,17 @@ impl ControlHub {
                 self.panel_near_sent = Some(self.panel_near);
             }
         }
+        if self.window_drag_sent != self.window_drag {
+            let mut all_sent = true;
+            for session in &mut self.sessions {
+                if session.send_overview_window_drag(self.window_drag).is_err() {
+                    all_sent = false;
+                }
+            }
+            if all_sent {
+                self.window_drag_sent = self.window_drag;
+            }
+        }
         if self.attention != self.attention_sent {
             let changed: Vec<(u64, (bool, bool))> = self
                 .attention
@@ -3186,6 +3213,9 @@ impl ControlHub {
                 if self.panel_near {
                     let _ = session.send_window_near_panel(true);
                 }
+                if self.window_drag {
+                    let _ = session.send_overview_window_drag(true);
+                }
                 for (id, flags) in &self.attention {
                     let _ = session.send_window_attention(*id, *flags);
                 }
@@ -3225,6 +3255,7 @@ mod readiness_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+    use tuna_shell_control::MAX_FRAME_BYTES;
 
     #[test]
     fn buffered_complete_frames_require_continuation_but_partial_frames_wait_for_io() {
