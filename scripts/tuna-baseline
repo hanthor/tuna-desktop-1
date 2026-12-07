@@ -231,8 +231,16 @@ def main():
         qmp = Qmp(qmp_path)
         boot_s = wait_for_desktop(qmp, scratch, out)
         log(f"desktop settled after {boot_s:.0f}s")
-        # Close what the live session auto-starts (the Marlin welcome
-        # window ignores Escape) so the baseline frame is the bare desktop.
+        # A stock GNOME session with no windows starts in the overview.
+        # The retired tunaOS install ISO hid it behind its installer with
+        # a live-session extension; the tacklebox-built ISO has no such
+        # layer, so dismiss the overview here, or every stage below is
+        # shifted by one Super toggle (the search would type at the bare
+        # desktop). Escape on the bare desktop is a no-op.
+        qmp.keys("esc")
+        time.sleep(1)
+        # Close anything else the first login put up (the GNOME welcome
+        # dialog ignores Escape) so the baseline frame is the bare desktop.
         qmp.keys("alt", "f4")
         time.sleep(3)
         nothing = lambda: None  # noqa: E731
