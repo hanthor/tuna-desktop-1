@@ -12,6 +12,10 @@ description = "Tuna extensions that replace Dakota's GNOME Shell extensions (doc
 name = "tuna-ext-valent"
 path = "src/bin/valent.rs"
 
+[[bin]]
+name = "tuna-ext-tailscale"
+path = "src/bin/tailscale.rs"
+
 [dependencies]
 tuna-extension = { path = "../extension", version = "0.1.0" }
 serde_json.workspace = true
