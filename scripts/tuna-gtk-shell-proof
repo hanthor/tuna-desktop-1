@@ -625,6 +625,8 @@
 #               fit with center-new-windows off (P-WM-08)
 #   G-AUTO-MAXIMIZE a first map over 80% of the work area opens
 #               maximized; with auto-maximize off it floats (#1190, P-WM-12)
+#   G-TRAY-OFF  with org.tuna.shell.tray off (GNOME 51 has no tray) a
+#               registered item is not drawn (docs/extension-ports.md)
 #   G-TRAY      an AppIndicator item shows in the panel with its
 #               tooltip, its menu row reaches the item, and the row
 #               leaves the panel when the item exits (P-TR-01)
@@ -1482,15 +1484,19 @@ XML
     GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
     export GSETTINGS_SCHEMA_DIR
 fi
-# Tuna's own shell settings (extensions, blur, ...) for a source tree run;
-# an installed package ships them.
-if ! gsettings list-schemas 2>/dev/null | grep -qx org.tuna.shell.extensions; then
+# Tuna's own shell settings (extensions, blur, the tray, ...) for a source
+# tree run; an installed package ships them. The tray is off by default
+# (GNOME 51 has none): the proof turns it on, and G-TRAY-OFF checks the
+# default.
+if ! gsettings list-schemas 2>/dev/null | grep -qx org.tuna.shell.tray || \
+   ! gsettings list-schemas 2>/dev/null | grep -qx org.tuna.shell.extensions; then
     mkdir -p "$ARTIFACTS/schemas"
     cp "$ROOT/share/glib-2.0/schemas/org.tuna.shell.gschema.xml" "$ARTIFACTS/schemas/"
     glib-compile-schemas "$ARTIFACTS/schemas"
     GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
     export GSETTINGS_SCHEMA_DIR
 fi
+gsettings set org.tuna.shell.tray enabled true
 # Installed older Shell schemas can lack newer monitor bindings even though
 # org.gnome.shell exists. Preserve their bindings in a private fixture overlay.
 "$PY" "$ROOT/scripts/lib/tuna-keybinding-schema.py" "$ARTIFACTS/schemas"
@@ -3604,9 +3610,28 @@ sleep 1
 # menu fires, and its row leaves the panel when it exits.
 TRAY_MARKER="$ARTIFACTS/tray-marker"
 rm -f "$TRAY_MARKER"
+# G-TRAY-OFF: with the tray switched off (GNOME 51's default) a registered
+# item is not drawn; switching it on shows it (G-TRAY below). The
+# comparison slice skips this gate: its old binaries predate the tray
+# switch and always draw the tray, as with the tray gates below. The
+# slice still runs G-TRAY, which the old binaries pass.
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    gsettings set org.tuna.shell.tray enabled false
+fi
 "$PY" "$ROOT/scripts/lib/tuna-tray-item-stub.py" "$TRAY_MARKER" >"$ARTIFACTS/tray.log" 2>&1 &
 TRAY_PID=$!
 for _ in $(seq 1 30); do grep -q registered "$ARTIFACTS/tray.log" 2>/dev/null && break; sleep 0.5; done
+sleep 2
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray-off.json" 20 >/dev/null 2>&1
+    if showing "$ARTIFACTS/a11y-tray-off.json" "Tuna Desktop Tray Probe"; then
+        kill "$TRAY_PID" 2>/dev/null || true
+        gsettings set org.tuna.shell.tray enabled true
+        fail G-TRAY-OFF "a registered item showed with the tray switched off"
+    fi
+    pass G-TRAY-OFF "with org.tuna.shell.tray off (GNOME 51's default) a registered item is not drawn"
+fi
+gsettings set org.tuna.shell.tray enabled true
 for _ in $(seq 1 20); do
     "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray.json" 20 >/dev/null 2>&1
     showing "$ARTIFACTS/a11y-tray.json" "Tuna Desktop Tray Probe" && break
