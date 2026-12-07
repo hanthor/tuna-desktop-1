@@ -107,11 +107,21 @@ before decoding.
   `org.gnome.desktop.input-sources xkb-model`; empty keeps xkbcommon's
   default, and a model the installed rules lack falls back to it in the
   compositor.
-- Dock overlap (0.67): `Message::DockOverlap { output, any, focused_app,
-  maximized, fullscreen }` (peers >=67 only) says which windows on the
+- Smart-card unlock (0.66): `AuthService::Smartcard` (appended) starts
+  the lock screen's PIN conversation on the `tuna-lock-smartcard` PAM
+  service (`pam_sss`). It uses the password conversation's relay and Slot,
+  so it excludes the password service while it runs; the compositor
+  enforces `org.gnome.login-screen enable-smartcard-authentication`.
+- Overview window drag (0.67): `Message::OverviewWindowDrag { dragging }`
+  (peers >=67 only) says whether a window preview is being dragged in the
+  overview; sent on change and in a handshake only while a drag runs. The
+  shell fades the dash to opacity 128 and back (gnome-shell `dash.js`
+  `_onWindowDragBegin`, 125 ms ease-out-quad).
+- Dock overlap (0.70): `Message::DockOverlap { output, any, focused_app,
+  maximized, fullscreen }` (peers >=70 only) says which windows on the
   active workspace intersect the shell's dock surface on `output`, for
   Dash to Dock's intellihide modes, on change and in each handshake.
-- Blur behind whole windows (0.68): `CommandKind::SetBlurWindows { apps,
+- Blur behind whole windows (0.71): `CommandKind::SetBlurWindows { apps,
   all, except }` names the windows the compositor blurs behind though
   their clients ask for no region (Blur my Shell's applications), matched
   on the app id or its last dot-separated part.
