@@ -3332,6 +3332,20 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        // The active workspace's window clones as drawn this frame, also
+        // mid-transition, bottom to top (#1512: a held swipe keeps them
+        // in window stacking order).
+        let transition_previews: Vec<serde_json::Value> = transition_scene
+            .iter()
+            .flat_map(|l| l.previews.iter())
+            .filter(|p| p.active)
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "rect": [p.rect.loc.x, p.rect.loc.y, p.rect.size.w, p.rect.size.h],
+                })
+            })
+            .collect();
         let preview_close = {
             let (shown, hovered) = self.control.overview_previews();
             hovered
@@ -3466,6 +3480,7 @@ impl Runtime {
                 })
             }).collect::<Vec<_>>(),
             "previews": previews,
+            "transition_previews": transition_previews,
             // What the shell's preview chrome was last told: the hovered
             // preview, whose caption and close button it shows, and that
             // close button's rect (#1530).
