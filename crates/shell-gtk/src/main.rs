@@ -4914,6 +4914,15 @@ fn build(app: &adw::Application) {
                 resync_after(Duration::ZERO);
             });
         }
+        // GTK can learn of a plugged monitor after the compositor's frame
+        // that reported it, and an idle compositor sends no other: the
+        // docks place again when GTK's monitor list changes.
+        if let Some(display) = gtk::gdk::Display::default() {
+            let resync_after = resync_after.clone();
+            display.monitors().connect_items_changed(move |_, _, _, _| {
+                resync_after(Duration::ZERO);
+            });
+        }
         sync(Drained::default());
         // Every frame the socket holds, then what the connection is now.
         let pump = {
