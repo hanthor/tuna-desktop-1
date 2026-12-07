@@ -47,7 +47,7 @@ jobs:
       - name: Free disk for the image pull, the ISO build and the capture
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
-          sudo mkdir -p /mnt/tuna-baseline
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/tuna-baseline
           df -h / /mnt
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf ffmpeg
       - uses: sigstore/cosign-installer@v4.1.4
@@ -78,8 +78,10 @@ jobs:
           if ! grep -q "^${USER}:" /etc/subgid 2>/dev/null; then
             echo "${USER}:100000:65536" | sudo tee -a /etc/subgid
           fi
+      # No sudo here: the script verifies as this user (cosign lives in
+      # the user's ~/.cosign) and re-execs itself under sudo to build.
       - name: Build the live ISO from the signed ghcr image
-        run: sudo scripts/tuna-baseline-build-iso --out /mnt/tuna-baseline
+        run: scripts/tuna-baseline-build-iso --out /mnt/tuna-baseline
       - name: Capture the reference journeys
         run: |
           scripts/tuna-baseline --out baseline-artifacts \

@@ -18,18 +18,20 @@
 # payload, because the tunaOS installer polish belongs to install media
 # and the baseline is the stock GNOME session of the image itself.
 #
+# The script runs in two phases. Verification runs as the invoking user:
+# cosign-installer puts cosign in that user's ~/.cosign, which sudo's
+# secure_path hides, and the marlin-vm lane verifies as the user too.
+# The build runs as root, because tacklebox needs root for loop devices,
+# mkfs and mounts; started as a normal user, the script verifies first
+# and then re-execs itself under sudo for the build.
+#
 # Usage:
-#   sudo scripts/tuna-baseline-build-iso --out DIR [--image REF]
+#   scripts/tuna-baseline-build-iso --out DIR [--image REF]
 #
 # Outputs in DIR:
 #   marlin-gnome.iso         the live ISO tuna-baseline boots
 #   source-image-digest.txt  the platform digest the ISO was built from
 #   native-base/             index.json + the retained cosign evidence
-#
-# Must run as root: tacklebox needs root for loop devices, mkfs and
-# mounts, and it drops to $SUDO_USER for its rootless podman steps (the
-# live squash is mounted through the invoking user's store, so the image
-# is pre-pulled there as well as into root's).
 set -euo pipefail
 
 # The tacklebox pin tunaOS builds its own ISOs with (image-versions.yaml
@@ -46,25 +48,70 @@ export TBOX_CUSTOMIZE_COMMIT_TIMEOUT TBOX_CUSTOMIZE_NETWORK
 
 IMAGE="ghcr.io/tuna-os/marlin:gnome"
 OUT=""
+DIGEST=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT="${2:?--out needs a directory}"; shift 2 ;;
     --image) IMAGE="${2:?--image needs a ref}"; shift 2 ;;
+    --digest) DIGEST="${2:?--digest needs a digest}"; shift 2 ;;
     *) echo "usage: $0 --out DIR [--image REF]" >&2; exit 2 ;;
   esac
 done
 [[ -n "$OUT" ]] || { echo "usage: $0 --out DIR [--image REF]" >&2; exit 2; }
 
-if [[ $EUID -ne 0 ]]; then
-  echo "ERROR: run with sudo: tacklebox needs root for loop devices, mkfs and mounts" >&2
-  exit 1
-fi
-for tool in skopeo cosign podman git go python3; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }
-done
-
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$OUT/native-base" "$OUT/tbox"
+
+# ── Phase 1: resolve and verify, as the invoking user ────────────────
+if [[ -z "$DIGEST" ]]; then
+  for tool in skopeo cosign python3; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }
+  done
+  # Same admission rule as the marlin-vm lane in ci.yml: the index must
+  # uniquely admit one linux/amd64 manifest.
+  echo "==> Resolving ${IMAGE}"
+  skopeo inspect --raw "docker://${IMAGE}" > "$OUT/native-base/index.json"
+  DIGEST="$(python3 - "$OUT/native-base/index.json" <<'PY'
+import json, re, sys
+index = json.load(open(sys.argv[1]))
+entries = [row for row in index["manifests"]
+           if row.get("platform", {}).get("os") == "linux"
+           and row.get("platform", {}).get("architecture") == "amd64"]
+if len(entries) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", entries[0]["digest"]):
+    raise SystemExit("image index does not uniquely admit linux/amd64")
+print(entries[0]["digest"])
+PY
+)"
+  printf '%s\n' "$DIGEST" > "$OUT/source-image-digest.txt"
+  echo "==> Verifying ${IMAGE} at ${DIGEST}"
+  python3 "$REPO_ROOT/scripts/lib/vm_gnome_reference.py" verify-platform \
+    --platform-digest "$DIGEST" --out "$OUT/native-base"
+  if [[ $EUID -ne 0 ]]; then
+    exec sudo "$0" --out "$OUT" --image "$IMAGE" --digest "$DIGEST"
+  fi
+fi
+
+# ── Phase 2: the build, as root ───────────────────────────────────────
+if [[ $EUID -ne 0 ]]; then
+  echo "ERROR: the build phase needs root (tacklebox uses loop devices, mkfs and mounts)" >&2
+  exit 1
+fi
+for tool in podman git go; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }
+done
+# The root phase trusts only the digest phase 1 recorded and verified.
+[[ "$(cat "$OUT/source-image-digest.txt")" == "$DIGEST" ]] || {
+  echo "ERROR: --digest does not match $OUT/source-image-digest.txt" >&2; exit 1; }
+[[ -s "$OUT/native-base/platform-cosign.json" && -s "$OUT/native-base/platform-verification.json" ]] || {
+  echo "ERROR: cosign evidence missing in $OUT/native-base; run phase 1 first" >&2; exit 1; }
+
+# Repository ref without tag or digest, for the pinned ref below.
+REPO_REF="${IMAGE%%@*}"
+_last="${REPO_REF##*:}"
+if [[ "$REPO_REF" == *:* && "$_last" != */* ]]; then
+  REPO_REF="${REPO_REF%:*}"
+fi
+PINNED_REF="${REPO_REF}@${DIGEST}"
 
 # Build out of ROOT's container storage, not the invoking user's: podman
 # picks its store from HOME, and files from a rootless store land in the
@@ -85,37 +132,6 @@ if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
 else
   unset XDG_RUNTIME_DIR
 fi
-
-# ── Resolve the image to its linux/amd64 platform digest ─────────────
-# Same admission rule as the marlin-vm lane in ci.yml: the index must
-# uniquely admit one linux/amd64 manifest.
-echo "==> Resolving ${IMAGE}"
-skopeo inspect --raw "docker://${IMAGE}" > "$OUT/native-base/index.json"
-DIGEST="$(python3 - "$OUT/native-base/index.json" <<'PY'
-import json, re, sys
-index = json.load(open(sys.argv[1]))
-entries = [row for row in index["manifests"]
-           if row.get("platform", {}).get("os") == "linux"
-           and row.get("platform", {}).get("architecture") == "amd64"]
-if len(entries) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", entries[0]["digest"]):
-    raise SystemExit("image index does not uniquely admit linux/amd64")
-print(entries[0]["digest"])
-PY
-)"
-printf '%s\n' "$DIGEST" > "$OUT/source-image-digest.txt"
-
-# Repository ref without tag or digest, for the pinned ref below.
-REPO_REF="${IMAGE%%@*}"
-_last="${REPO_REF##*:}"
-if [[ "$REPO_REF" == *:* && "$_last" != */* ]]; then
-  REPO_REF="${REPO_REF%:*}"
-fi
-PINNED_REF="${REPO_REF}@${DIGEST}"
-
-# ── Verify the signature on the exact digest ─────────────────────────
-echo "==> Verifying ${PINNED_REF}"
-python3 "$REPO_ROOT/scripts/lib/vm_gnome_reference.py" verify-platform \
-  --platform-digest "$DIGEST" --out "$OUT/native-base"
 
 # ── Pull into both stores tacklebox reads ────────────────────────────
 echo "==> Pulling ${PINNED_REF}"
@@ -176,9 +192,9 @@ timeout --foreground --kill-after=120 3600 \
   "$TB_BIN" build "$RECIPE" --iso "$ISO" --output-base "$OUT/tbox" --yes
 "$TB_BIN" verify "$ISO"
 
-# Hand the products back to the invoking user: the capture step runs
-# without sudo and must read the ISO and the digest.
+# Hand the ISO back to the invoking user: the capture step runs without
+# sudo and must read it.
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-  chown "$SUDO_USER:$(id -g "$SUDO_USER")" "$ISO" "$OUT/source-image-digest.txt" || true
+  chown "$SUDO_USER:$(id -g "$SUDO_USER")" "$ISO" || true
 fi
 echo "==> Built ${ISO} from ${PINNED_REF}"
