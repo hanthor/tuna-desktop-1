@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# tuna-baseline-build-iso — build the GNOME 51 baseline live ISO from the
+# signed Marlin GNOME image on ghcr, with tacklebox.
+#
+# There is no ISO download host anymore: TunaOS retired the R2 bucket
+# (tuna-os/tunaOS docs/r2-exit.md), and live ISOs are built from the
+# ghcr-published bootc images — by the browser builder, by Escape Hatch,
+# and here — with the same tacklebox engine. This script resolves the
+# image to its linux/amd64 platform digest, cosign-verifies that exact
+# digest with the repo's own verifier (scripts/lib/vm_gnome_reference.py
+# verify-platform, the same one the marlin-vm lane uses), and builds the
+# live ISO from the digest-pinned ref, so the baseline captures the image
+# whose signature was checked, never whatever a moving tag drifted to.
+#
+# The recipe is the plain tacklebox live build. Tacklebox's embedded live
+# baseline adds the passwordless live user and the GDM autologin
+# tuna-baseline drives; there is no live_customize and no offline
+# payload, because the tunaOS installer polish belongs to install media
+# and the baseline is the stock GNOME session of the image itself.
+#
+# Usage:
+#   sudo scripts/tuna-baseline-build-iso --out DIR [--image REF]
+#
+# Outputs in DIR:
+#   marlin-gnome.iso         the live ISO tuna-baseline boots
+#   source-image-digest.txt  the platform digest the ISO was built from
+#   native-base/             index.json + the retained cosign evidence
+#
+# Must run as root: tacklebox needs root for loop devices, mkfs and
+# mounts, and it drops to $SUDO_USER for its rootless podman steps (the
+# live squash is mounted through the invoking user's store, so the image
+# is pre-pulled there as well as into root's).
+set -euo pipefail
+
+# The tacklebox pin tunaOS builds its own ISOs with (image-versions.yaml
+# in tuna-os/tunaOS); bump both together.
+TACKLEBOX_SHA="${TACKLEBOX_SHA:-eb1357059cd6cee75c4084faa8d8dea289b60ecf}"
+# marlin:gnome CI builds in tunaOS ended tacklebox's post-customize
+# commit at its 600 s default (tunaOS#1893); allow 30 minutes, with the
+# outer build deadline below still bounding the whole run.
+TBOX_CUSTOMIZE_COMMIT_TIMEOUT="${TBOX_CUSTOMIZE_COMMIT_TIMEOUT:-1800}"
+# The live-customize container got no resolver on ubuntu-latest without
+# the host network (tunaOS run 45646606814).
+TBOX_CUSTOMIZE_NETWORK="${TBOX_CUSTOMIZE_NETWORK:-host}"
+export TBOX_CUSTOMIZE_COMMIT_TIMEOUT TBOX_CUSTOMIZE_NETWORK
+
+IMAGE="ghcr.io/tuna-os/marlin:gnome"
+OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out) OUT="${2:?--out needs a directory}"; shift 2 ;;
+    --image) IMAGE="${2:?--image needs a ref}"; shift 2 ;;
+    *) echo "usage: $0 --out DIR [--image REF]" >&2; exit 2 ;;
+  esac
+done
+[[ -n "$OUT" ]] || { echo "usage: $0 --out DIR [--image REF]" >&2; exit 2; }
+
+if [[ $EUID -ne 0 ]]; then
+  echo "ERROR: run with sudo: tacklebox needs root for loop devices, mkfs and mounts" >&2
+  exit 1
+fi
+for tool in skopeo cosign podman git go python3; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }
+done
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$OUT/native-base" "$OUT/tbox"
+
+# Build out of ROOT's container storage, not the invoking user's: podman
+# picks its store from HOME, and files from a rootless store land in the
+# live squash with the wrong owner (tuna-os/tunaOS
+# scripts/build-iso-tacklebox.sh tells the full sshd story). Plain sudo
+# already points HOME at /root; make it certain.
+export HOME=/root
+unset XDG_DATA_HOME XDG_CONFIG_HOME
+# Root-context podman can leave root-owned state in /run/user/<uid>,
+# after which the rootless steps tacklebox drops to $SUDO_USER for die
+# with "OCI permission denied". Hand that user a private runtime dir,
+# owned by this script and removed on exit.
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  XDG_RUNTIME_DIR="$(mktemp -d "/tmp/tbox-xdg-${SUDO_USER}-XXXXXX")"
+  install -d -o "$SUDO_USER" -g "$(id -g "$SUDO_USER")" -m 700 "$XDG_RUNTIME_DIR"
+  export XDG_RUNTIME_DIR
+  trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+else
+  unset XDG_RUNTIME_DIR
+fi
+
+# ── Resolve the image to its linux/amd64 platform digest ─────────────
+# Same admission rule as the marlin-vm lane in ci.yml: the index must
+# uniquely admit one linux/amd64 manifest.
+echo "==> Resolving ${IMAGE}"
+skopeo inspect --raw "docker://${IMAGE}" > "$OUT/native-base/index.json"
+DIGEST="$(python3 - "$OUT/native-base/index.json" <<'PY'
+import json, re, sys
+index = json.load(open(sys.argv[1]))
+entries = [row for row in index["manifests"]
+           if row.get("platform", {}).get("os") == "linux"
+           and row.get("platform", {}).get("architecture") == "amd64"]
+if len(entries) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", entries[0]["digest"]):
+    raise SystemExit("image index does not uniquely admit linux/amd64")
+print(entries[0]["digest"])
+PY
+)"
+printf '%s\n' "$DIGEST" > "$OUT/source-image-digest.txt"
+
+# Repository ref without tag or digest, for the pinned ref below.
+REPO_REF="${IMAGE%%@*}"
+_last="${REPO_REF##*:}"
+if [[ "$REPO_REF" == *:* && "$_last" != */* ]]; then
+  REPO_REF="${REPO_REF%:*}"
+fi
+PINNED_REF="${REPO_REF}@${DIGEST}"
+
+# ── Verify the signature on the exact digest ─────────────────────────
+echo "==> Verifying ${PINNED_REF}"
+python3 "$REPO_ROOT/scripts/lib/vm_gnome_reference.py" verify-platform \
+  --platform-digest "$DIGEST" --out "$OUT/native-base"
+
+# ── Pull into both stores tacklebox reads ────────────────────────────
+echo "==> Pulling ${PINNED_REF}"
+podman pull --platform linux/amd64 "$PINNED_REF"
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  # The live squash mounts the image through the invoking user's
+  # rootless store (tacklebox mounts via `sudo -u $SUDO_USER podman
+  # unshare`), so that store needs the image too.
+  sudo -u "$SUDO_USER" -H podman pull --platform linux/amd64 "$PINNED_REF"
+fi
+
+# ── Build tacklebox from source at the pinned commit ────────────────
+# TunaOS builds tacklebox from source in CI (TACKLEBOX_FROM_SOURCE=1)
+# rather than running the published container image: the nested
+# live-customize container failed on the container path.
+TB_SRC="$OUT/tacklebox-src"
+TB_BIN="$OUT/tacklebox"
+if [[ ! -x "$TB_BIN" ]]; then
+  rm -rf "$TB_SRC"
+  attempt=1
+  while ! git clone --quiet https://github.com/tuna-os/tacklebox.git "$TB_SRC"; do
+    if [[ $attempt -eq 3 ]]; then
+      echo "ERROR: could not clone tuna-os/tacklebox after 3 attempts" >&2
+      exit 1
+    fi
+    echo "==> tacklebox clone failed (attempt ${attempt}/3); retrying" >&2
+    rm -rf "$TB_SRC"
+    sleep $((attempt * 20))
+    attempt=$((attempt + 1))
+  done
+  git -C "$TB_SRC" -c advice.detachedHead=false checkout --quiet "$TACKLEBOX_SHA"
+  (cd "$TB_SRC" && go build -o "$TB_BIN" ./cmd/tacklebox)
+fi
+
+# ── Recipe: one live environment, the stock session ──────────────────
+RECIPE="$OUT/recipe.json"
+cat > "$RECIPE" <<EOF
+{
+  "media_name": "MARLIN-GNOME",
+  "size": "10G",
+  "shared_store": { "format": "ext4" },
+  "bootable_environments": [
+    {
+      "id": "marlin-gnome",
+      "image": "${PINNED_REF}",
+      "title": "Marlin GNOME (live)",
+      "desktop": "gnome",
+      "modes": ["live"]
+    }
+  ]
+}
+EOF
+
+# ── Build and verify the ISO ─────────────────────────────────────────
+ISO="$OUT/marlin-gnome.iso"
+echo "==> Building ${ISO} with tacklebox ${TACKLEBOX_SHA}"
+timeout --foreground --kill-after=120 3600 \
+  "$TB_BIN" build "$RECIPE" --iso "$ISO" --output-base "$OUT/tbox" --yes
+"$TB_BIN" verify "$ISO"
+
+# Hand the products back to the invoking user: the capture step runs
+# without sudo and must read the ISO and the digest.
+if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+  chown "$SUDO_USER:$(id -g "$SUDO_USER")" "$ISO" "$OUT/source-image-digest.txt" || true
+fi
+echo "==> Built ${ISO} from ${PINNED_REF}"
