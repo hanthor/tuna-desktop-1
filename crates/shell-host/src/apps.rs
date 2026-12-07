@@ -1072,8 +1072,8 @@ Type=Application
         );
         let apps = discover(&[dir.path().to_owned()]);
         let by_id = |id: &str| apps.iter().find(|a| a.app_id == id).expect("entry");
-        assert!(by_id("htop.desktop").terminal);
-        assert!(!by_id("plain.desktop").terminal);
+        assert!(by_id("htop").terminal);
+        assert!(!by_id("plain").terminal);
         let menu = desktop_menu_from_file(&dir.path().join("htop.desktop"));
         assert!(!menu.actions.is_empty() && menu.actions.iter().all(|a| a.terminal));
     }
