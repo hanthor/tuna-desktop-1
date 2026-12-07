@@ -25,6 +25,11 @@ pub const DOCK_NAMESPACE: &str = "tuna-shell-dock";
 pub const SWITCHER_NAMESPACE: &str = "tuna-shell-switcher";
 /// Existing GTK top-bar namespace, distinct from the legacy panel.
 pub const GTK_PANEL_NAMESPACE: &str = "tuna-panel";
+/// GNOME Initial Setup's panel namespace (the greeter's, in that
+/// session). That panel is its session's top bar, so the compositor
+/// treats its exclusive zone like the shell panels': the strip the
+/// work area already keeps for the bar, not a further reservation.
+pub const INITIAL_SETUP_PANEL_NAMESPACE: &str = "tuna-initial-setup-panel";
 /// Existing GTK notification-stack namespace, distinct from a legacy banner.
 pub const GTK_BANNERS_NAMESPACE: &str = "tuna-shell-banners";
 /// GTK Ctrl+Alt+Tab focus-group popup (gnome-shell's CtrlAltTabPopup).
