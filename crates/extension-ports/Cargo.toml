@@ -16,6 +16,10 @@ path = "src/bin/command_menu.rs"
 name = "tuna-ext-power-status"
 path = "src/bin/power_status.rs"
 
+[[bin]]
+name = "tuna-ext-tailscale"
+path = "src/bin/tailscale.rs"
+
 [dependencies]
 tuna-extension = { path = "../extension", version = "0.1.0" }
 serde_json.workspace = true
