@@ -44,11 +44,12 @@ pub use layer_namespaces::{
     APP_GRID_NAMESPACE, BANNER_NAMESPACE, CLOSE_DIALOG_NAMESPACE, CTRL_ALT_TAB_NAMESPACE,
     DASH_NAMESPACE, DISPLAY_CHANGE_NAMESPACE, DOCK_EDGE_NAMESPACE, DOCK_NAMESPACE,
     END_SESSION_NAMESPACE, FOLDER_DIALOG_NAMESPACE, GTK_BANNERS_NAMESPACE, GTK_PANEL_NAMESPACE,
-    IBUS_CANDIDATES_NAMESPACE, KBD_A11Y_NAMESPACE, MOUNT_OPERATION_NAMESPACE,
-    NETWORK_AGENT_NAMESPACE, OSD_NAMESPACE, OSK_NAMESPACE, OVERVIEW_NAMESPACE, PAD_OSD_NAMESPACE,
-    PANEL_NAMESPACE, POINTER_A11Y_NAMESPACE, POLKIT_NAMESPACE, PREVIEW_CHROME_NAMESPACE,
-    SCREENSHOT_NAMESPACE, SHORTCUT_CONSENT_NAMESPACE, SWITCHER_ICONS_NAMESPACE, SWITCHER_NAMESPACE,
-    SWITCHER_THUMBNAILS_NAMESPACE, WINDOW_MENU_NAMESPACE, WORKSPACE_POPUP_NAMESPACE,
+    IBUS_CANDIDATES_NAMESPACE, INITIAL_SETUP_PANEL_NAMESPACE, KBD_A11Y_NAMESPACE,
+    MOUNT_OPERATION_NAMESPACE, NETWORK_AGENT_NAMESPACE, OSD_NAMESPACE, OSK_NAMESPACE,
+    OVERVIEW_NAMESPACE, PAD_OSD_NAMESPACE, PANEL_NAMESPACE, POINTER_A11Y_NAMESPACE,
+    POLKIT_NAMESPACE, PREVIEW_CHROME_NAMESPACE, SCREENSHOT_NAMESPACE, SHORTCUT_CONSENT_NAMESPACE,
+    SWITCHER_ICONS_NAMESPACE, SWITCHER_NAMESPACE, SWITCHER_THUMBNAILS_NAMESPACE,
+    WINDOW_MENU_NAMESPACE, WORKSPACE_POPUP_NAMESPACE,
 };
 
 /// Panel height in pixels (compositor ↔ shell contract).
@@ -287,6 +288,18 @@ impl ProtocolVersion {
     /// `0.67` appends compositor-to-shell `OverviewWindowDrag`: whether a
     /// window preview is being dragged in the overview, for the dash's
     /// drag fade (#499). Positional postcard peers must ship together.
+    /// `0.68` appends GNOME's on-screen keyboard surrounding-text features
+    /// (#1201): compositor-to-shell `OskAutoShift` (the Shift decision of
+    /// `_updateLevelFromHints` for an auto-capitalised field, never the
+    /// text) and the `OskInput::Delete` variant (`toggleDelete`: the
+    /// compositor deletes character by character, then word by word).
+    /// Positional postcard peers must ship together.
+    /// `0.69` appends GNOME's
+    /// remaining window-manager key actions to `WindowAction`
+    /// (`ToggleFullscreen`, `Raise`, `Lower`, `RaiseOrLower`,
+    /// `MaximizeVertically`, `MaximizeHorizontally`, `MoveToMonitor`,
+    /// `MoveTo` and `ToggleShowDesktop`). Positional postcard peers must
+    /// ship together.
     /// `0.70` appends compositor-to-shell `DockOverlap`: which windows reach the
     /// shell's dock on one output, for Dash to Dock's intellihide.
     /// Positional postcard peers must ship together.
@@ -740,6 +753,13 @@ pub enum OskInput {
     /// `keyvalPress` / `keyvalRelease`: one keysym (Return, BackSpace)
     /// pressed or released through the active layout.
     Keyval { keysym: u32, pressed: bool },
+    /// Since 0.68: `toggleDelete(enabled)`, the delete key going down
+    /// (`true`) or up. The compositor deletes from the focused field's
+    /// surrounding text as GNOME does: one character, and while held one
+    /// more after each text update and a 50 ms pause, then whole words
+    /// after 50 deletions. Without input-method focus, during preedit,
+    /// in a terminal or without surrounding text it holds BackSpace.
+    Delete { enabled: bool },
 }
 
 /// Bytes one [`OskInput::Commit`] may carry (an emoji ZWJ sequence fits).
@@ -1013,6 +1033,59 @@ pub enum WindowAction {
     ToggleTiledLeft,
     /// Tile the right half, or untile (`toggle-tiled-right`).
     ToggleTiledRight,
+    /// Fullscreen, or leave fullscreen (`toggle-fullscreen`).
+    ToggleFullscreen,
+    /// Raise above the other windows (`raise`).
+    Raise,
+    /// Lower below the other windows (`lower`).
+    Lower,
+    /// Lower when nothing overlapping is above it, else raise
+    /// (`raise-or-lower`).
+    RaiseOrLower,
+    /// Fill the work area's height, or go back (`maximize-vertically`).
+    MaximizeVertically,
+    /// Fill the work area's width, or go back (`maximize-horizontally`).
+    MaximizeHorizontally,
+    /// Move to the neighbouring monitor that way (`move-to-monitor-*`).
+    MoveToMonitor {
+        /// Which way.
+        direction: Direction,
+    },
+    /// Move to a corner, side or the centre of the work area
+    /// (`move-to-corner-*`, `move-to-side-*`, `move-to-center`).
+    MoveTo {
+        /// Where.
+        place: WindowPlace,
+    },
+    /// Show the desktop, or bring back what that hid (`show-desktop`).
+    /// Not per window: the window id is ignored, and it applies with no
+    /// window at all.
+    ToggleShowDesktop,
+}
+
+/// A direction on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Where `move-to-corner-*`, `move-to-side-*` and `move-to-center` put a
+/// window in its work area (mutter's `handle_move_to_corner_*`,
+/// `handle_move_to_side_*` and `handle_move_to_center`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowPlace {
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+    North,
+    South,
+    East,
+    West,
+    Center,
 }
 
 /// Grabbed accelerators held at once.
@@ -1439,6 +1512,18 @@ pub enum Message {
     /// ease-out-quad). Sent on change, and in a handshake only while a
     /// drag is running, to peers advertising minor >= 67.
     OverviewWindowDrag { dragging: bool },
+    /// Since 0.68: the shift level GNOME's on-screen keyboard picks from
+    /// the focused field's surrounding text (`_updateLevelFromHints`,
+    /// #1201): `Some(true)` at the start of a sentence (or of a word in a
+    /// `titlecase` field), `Some(false)` elsewhere, `None` when the field
+    /// does not ask for `auto_capitalization` or `titlecase`, or is a
+    /// password, PIN, email, URL or terminal field. Only the decision
+    /// leaves the compositor, never the text. Sent after each change to
+    /// the field (text, cursor or content type), so the keyboard looks
+    /// again as GNOME's does when the cursor moves; follows the
+    /// `OnScreenKeyboard` update it belongs to. Sent only to peers
+    /// advertising minor >= 68.
+    OskAutoShift { shift: Option<bool> },
     /// Since 0.70: which windows reach the shell's dock (the dash layer
     /// surface while it stays out of the overview, Dash to Dock) on
     /// `output`: normal windows and dialogs shown on the active workspace
@@ -2703,6 +2788,7 @@ fn validate_titles(msg: &Message) -> Result<(), DecodeError> {
         | Message::PointerTimeout { .. }
         | Message::OnScreenKeyboard { .. }
         | Message::HideInputPanel
+        | Message::OskAutoShift { .. }
         | Message::WindowNearPanel { .. }
         | Message::WindowAttention { .. }
         | Message::OverviewWindowDrag { .. }
@@ -5019,8 +5105,46 @@ mod input_panel_wire_tests {
     }
 
     #[test]
-    fn dock_overlap_follows_the_overview_window_drag_and_round_trips() {
+    fn osk_auto_shift_and_delete_follow_0_67_and_round_trip() {
         let drag = encode_frame(&Message::OverviewWindowDrag { dragging: false })[4];
+        for (shift, body) in [
+            (None, vec![0]),
+            (Some(false), vec![1, 0]),
+            (Some(true), vec![1, 1]),
+        ] {
+            let message = Message::OskAutoShift { shift };
+            let frame = encode_frame(&message);
+            // The variant tag, then the option: never any text.
+            let mut expected = vec![drag + 1];
+            expected.extend(body);
+            assert_eq!(&frame[4..], &expected[..]);
+            assert_eq!(decode_frame(&frame).unwrap(), message);
+        }
+        // `Delete` is OskInput's third variant, after `Keyval`.
+        let mut buffer = [0_u8; 16];
+        let keyval = postcard::to_slice(
+            &OskInput::Keyval {
+                keysym: 0,
+                pressed: false,
+            },
+            &mut buffer,
+        )
+        .unwrap()[0];
+        for enabled in [true, false] {
+            let input = OskInput::Delete { enabled };
+            let bytes = postcard::to_slice(&input, &mut buffer).unwrap().to_vec();
+            assert_eq!(bytes, vec![keyval + 1, u8::from(enabled)]);
+            let command = Message::Command {
+                id: 9,
+                kind: CommandKind::OskInput { input },
+            };
+            assert_eq!(decode_frame(&encode_frame(&command)).unwrap(), command);
+        }
+    }
+
+    #[test]
+    fn dock_overlap_follows_the_osk_auto_shift_and_round_trips() {
+        let previous = encode_frame(&Message::OskAutoShift { shift: None })[4];
         let message = Message::DockOverlap {
             output: "eDP-1".into(),
             any: true,
@@ -5030,7 +5154,7 @@ mod input_panel_wire_tests {
         };
         let frame = encode_frame(&message);
         // The variant tag, the name, then the four flags.
-        assert_eq!(frame[4], drag + 1);
+        assert_eq!(frame[4], previous + 1);
         assert_eq!(&frame[5..11], &[5, b'e', b'D', b'P', b'-', b'1']);
         assert_eq!(&frame[11..], &[1, 0, 1, 0]);
         assert_eq!(decode_frame(&frame).unwrap(), message);
