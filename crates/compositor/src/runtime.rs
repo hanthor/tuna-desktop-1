@@ -5953,6 +5953,10 @@ impl Runtime {
             (Vec::new(), None)
         };
         self.control.set_overview_previews(previews, hovered);
+        // The dash fades while a preview is dragged (GNOME's window-drag).
+        self.control.set_overview_window_drag(
+            self.control.overview_open() && self.overview_dragged().is_some(),
+        );
     }
 
     /// windowPreview.js `addDialog`: a dialog that attaches to a window
