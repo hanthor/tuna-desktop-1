@@ -177,6 +177,10 @@ pub enum Handled {
     /// mutter's input-panel OFF); follows the `OnScreenKeyboard` update it
     /// belongs to.
     HideInputPanel,
+    /// The on-screen keyboard's shift level from the focused field's
+    /// surrounding text (0.68, `_updateLevelFromHints`); follows the
+    /// `OnScreenKeyboard` update it belongs to.
+    OskAutoShift(Option<bool>),
     /// Whether a window reaches the GTK top bar (0.63): the opt-in shell
     /// blur turns the bar opaque while it holds.
     WindowNearPanel(bool),
@@ -1440,6 +1444,7 @@ impl ControlClient {
                 touch_auto,
             }),
             Message::HideInputPanel => Ok(Handled::HideInputPanel),
+            Message::OskAutoShift { shift } => Ok(Handled::OskAutoShift(shift)),
             Message::WindowNearPanel { near } => Ok(Handled::WindowNearPanel(near)),
             Message::OverviewWindowDrag { dragging } => Ok(Handled::OverviewWindowDrag(dragging)),
             Message::DockPressure { output } => Ok(Handled::DockPressure { output }),
@@ -1765,6 +1770,7 @@ fn message_label(msg: &Message) -> &'static str {
         Message::DwellClickType { .. } => "DwellClickType",
         Message::OnScreenKeyboard { .. } => "OnScreenKeyboard",
         Message::HideInputPanel => "HideInputPanel",
+        Message::OskAutoShift { .. } => "OskAutoShift",
         Message::WindowNearPanel { .. } => "WindowNearPanel",
         Message::WindowAttention { .. } => "WindowAttention",
         Message::OverviewWindowDrag { .. } => "OverviewWindowDrag",
@@ -2381,6 +2387,17 @@ mod tests {
             client.poll().expect("end"),
             Handled::OverviewWindowDrag(false)
         );
+    }
+
+    #[test]
+    fn osk_auto_shift_reaches_the_keyboard_without_text() {
+        let (mut client, mut peer) = handshook();
+        server_write(&mut peer, &snapshot_rev7());
+        client.poll().expect("snapshot");
+        for shift in [Some(true), Some(false), None] {
+            server_write(&mut peer, &Message::OskAutoShift { shift });
+            assert_eq!(client.poll().expect("shift"), Handled::OskAutoShift(shift));
+        }
         assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
     }
 

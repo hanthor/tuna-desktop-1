@@ -44,6 +44,11 @@
 #   --window-leak-only runs panel readiness, G-WINDOW-LEAK (100 libadwaita
 #   windows opened and closed leave the compositor's memory within a fixed
 #   bound of its warm state, #1088) and G-SHELL-STABLE only.
+#   --gtk-notifications-only runs panel readiness, the org.gtk.Notifications
+#   gates (G-GTK-NOTIFY-OWNER, G-GTK-NOTIFY-INVALID, G-GTK-NOTIFY-GAPP,
+#   G-GTK-NOTIFY-PORTAL, G-GTK-NOTIFY-INVOKED: GNOME 51's
+#   GtkNotificationDaemon, through GLib and the installed Notification
+#   portal from a sandboxed app, #1531) and G-SHELL-STABLE only.
 #   --window-attention-only runs panel readiness, G-WINDOW-ATTENTION (a GTK
 #   window presenting itself without focus demands attention and gets
 #   GNOME's "“%s” is ready" notification, which focuses it; focus withdraws
@@ -70,6 +75,7 @@
 #   (G-OV-OPEN, G-OV-PICK), locking over the open date menu and quick
 #   settings and unlocking through PAM (G-LOCK-WITH-MENU-OPEN) and
 #   G-SHELL-STABLE (needs pam_wrapper).
+#   --extensions-only runs desktop readiness and G-EXTENSIONS alone.
 #   --panel-dash-only runs panel readiness, G-PANEL-LAYOUT and
 #   G-DASH-FAVORITES-RUNNING (#1198, #1199) and G-SHELL-STABLE only, at
 #   TUNA_SCALE in the proof's locale; a scale other than 1 adds
@@ -511,6 +517,9 @@
 #   G-WINDOW-MENU  GNOME's window menu: Always on Top, Hide, and the
 #                  overview brings the hidden window back
 #   G-WM-KEYS      Alt+Space, Alt+F10, Super+End/Home (wm keybindings)
+#   G-EXT-RESTORE  keys Tiling Shell cleared come back once at start
+#   G-GSD-CUSTOM   a custom shortcut (Ctrl+Alt+T) runs through gsd
+#   G-WM-KEYS-PARITY show-desktop and toggle-fullscreen by real keys
 #   G-WM-REBIND    GNOME's maximize key rebinds through its settings:
 #                  the old chord stops, the new one maximizes
 #   G-FOCUS-SLOPPY GNOME's focus-mode sloppy: entering a window focuses
@@ -627,6 +636,8 @@
 #               fit with center-new-windows off (P-WM-08)
 #   G-AUTO-MAXIMIZE a first map over 80% of the work area opens
 #               maximized; with auto-maximize off it floats (#1190, P-WM-12)
+#   G-TRAY-OFF  with org.tuna.shell.tray off (GNOME 51 has no tray) a
+#               registered item is not drawn (docs/extension-ports.md)
 #   G-TRAY      an AppIndicator item shows in the panel with its
 #               tooltip, its menu row reaches the item, and the row
 #               leaves the panel when the item exits (P-TR-01)
@@ -645,6 +656,12 @@
 #               show (P-TR-01)
 #   G-TRAY-X11  the same library item from an XWayland (GDK_BACKEND=x11)
 #               client shows and fires its menu (P-TR-01)
+#   G-EXTENSIONS an out-of-process extension (the sample) enabled through
+#               gsettings shows its indicator, reacts to a press, and
+#               supersedes a tray item while it runs: hidden, back when
+#               it is killed, still back once a crash loop turns it off,
+#               hidden after Restart, back when it is disabled
+#               (docs/extensions.md)
 #   G-SWITCHER-GROUP Alt+Above_Tab shows an app's windows as thumbnails
 #               inside the output and steps through them; W closes the
 #               focused one
@@ -716,6 +733,7 @@ WALLPAPER_ONLY=0
 SEARCH_LEAK_ONLY=0
 WINDOW_LEAK_ONLY=0
 WINDOW_ATTENTION_ONLY=0
+GTK_NOTIFICATIONS_ONLY=0
 DND_OVERVIEW_ONLY=0
 INHIBIT_PORTAL_ONLY=0
 PREVIEW_CLOSE_ONLY=0
@@ -724,6 +742,7 @@ APP_MENU_ONLY=0
 PANEL_DASH_ONLY=0
 DOCK_ONLY=0
 BLUR_APPS_ONLY=0
+EXTENSIONS_ONLY=0
 SOUND_ALERTS_ONLY=0
 REMOTE_ACCESS_ONLY=0
 GRID_CANCEL_ONLY=0
@@ -775,12 +794,14 @@ while [ $# -gt 0 ]; do
         --search-leak-only) SEARCH_LEAK_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --window-leak-only) WINDOW_LEAK_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --window-attention-only) WINDOW_ATTENTION_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
+        --gtk-notifications-only) GTK_NOTIFICATIONS_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --lock-menu-only) LOCK_MENU_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --app-menu-only) APP_MENU_ONLY=1; only_mode "$1" source-build no-media-source no-examples; shift ;;
         --smoke-only) SMOKE_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --folder-dnd-only) FOLDER_DND_ONLY=1; only_mode "$1" no-examples; shift ;;
         --blur-apps-only) BLUR_APPS_ONLY=1; only_mode "$1" source-build no-media-source no-examples no-camera-policy; shift ;;
         --dock-only) DOCK_ONLY=1; only_mode "$1" source-build no-media-source no-examples no-camera-policy; shift ;;
+        --extensions-only) EXTENSIONS_ONLY=1; only_mode "$1" source-build no-media-source no-examples no-camera-policy; shift ;;
         --panel-dash-only) PANEL_DASH_ONLY=1; only_mode "$1" source-build no-media-source no-examples no-camera-policy; shift ;;
         --dnd-overview-only) DND_OVERVIEW_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
         --inhibit-portal-only) INHIBIT_PORTAL_ONLY=1; only_mode "$1" no-media-source no-examples; shift ;;
@@ -1302,6 +1323,7 @@ pass G-GRID-ON-DEMAND "no grid tiles on the window picker or after close; a held
 . "$ROOT/scripts/lib/tuna-search-leak-proof.sh"
 . "$ROOT/scripts/lib/tuna-window-leak-proof.sh"
 . "$ROOT/scripts/lib/tuna-window-attention-proof.sh"
+. "$ROOT/scripts/lib/tuna-gtk-notifications-proof.sh"
 . "$ROOT/scripts/lib/tuna-app-menu-proof.sh"
 . "$ROOT/scripts/lib/tuna-panel-dash-proof.sh"
 . "$ROOT/scripts/lib/tuna-dock-proof.sh"
@@ -1479,6 +1501,19 @@ XML
     GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
     export GSETTINGS_SCHEMA_DIR
 fi
+# Tuna's own shell settings (extensions, blur, the tray, ...) for a source
+# tree run; an installed package ships them. The tray is off by default
+# (GNOME 51 has none): the proof turns it on, and G-TRAY-OFF checks the
+# default.
+if ! gsettings list-schemas 2>/dev/null | grep -qx org.tuna.shell.tray || \
+   ! gsettings list-schemas 2>/dev/null | grep -qx org.tuna.shell.extensions; then
+    mkdir -p "$ARTIFACTS/schemas"
+    cp "$ROOT/share/glib-2.0/schemas/org.tuna.shell.gschema.xml" "$ARTIFACTS/schemas/"
+    glib-compile-schemas "$ARTIFACTS/schemas"
+    GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
+    export GSETTINGS_SCHEMA_DIR
+fi
+gsettings set org.tuna.shell.tray enabled true
 # Installed older Shell schemas can lack newer monitor bindings even though
 # org.gnome.shell exists. Preserve their bindings in a private fixture overlay.
 "$PY" "$ROOT/scripts/lib/tuna-keybinding-schema.py" "$ARTIFACTS/schemas"
@@ -1509,6 +1544,40 @@ if [ "$APP_MENU_ONLY" = 1 ]; then
 else
     gsettings set org.gnome.shell favorite-apps "['org.tuna.ProofNoFavorite.desktop']"
 fi
+# G-EXT-RESTORE: a GNOME home Tiling Shell left behind (himachal,
+# migrated from Bluefin): maximize and toggle-tiled-left cleared, the
+# originals in its overridden-settings. The extension's schema is never
+# installed under Tuna, and Mutter's may not be: fixtures stand in.
+mkdir -p "$ARTIFACTS/schemas"
+cat >"$ARTIFACTS/schemas/org.tuna.fixture-tilingshell.gschema.xml" <<'XML'
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tilingshell" path="/org/gnome/shell/extensions/tilingshell/">
+    <key name="overridden-settings" type="s"><default>'{}'</default></key>
+  </schema>
+</schemalist>
+XML
+if ! gsettings list-schemas 2>/dev/null | grep -qx org.gnome.mutter.keybindings; then
+    cat >"$ARTIFACTS/schemas/org.tuna.fixture-mutter-keybindings.gschema.xml" <<'XML'
+<schemalist>
+  <schema id="org.gnome.mutter.keybindings" path="/org/gnome/mutter/keybindings/">
+    <key name="toggle-tiled-left" type="as"><default>['&lt;Super&gt;Left']</default></key>
+    <key name="toggle-tiled-right" type="as"><default>['&lt;Super&gt;Right']</default></key>
+  </schema>
+</schemalist>
+XML
+fi
+glib-compile-schemas "$ARTIFACTS/schemas"
+case ":${GSETTINGS_SCHEMA_DIR:-}:" in
+*":$ARTIFACTS/schemas:"*) ;;
+*) GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}" ;;
+esac
+export GSETTINGS_SCHEMA_DIR
+gsettings set org.gnome.shell.extensions.tilingshell overridden-settings \
+    '{"org.gnome.mutter.keybindings":{"toggle-tiled-right":"['"'"'<Super>Right'"'"']","toggle-tiled-left":"['"'"'<Super>Left'"'"']"},"org.gnome.desktop.wm.keybindings":{"maximize":"['"'"'<Super>Up'"'"']","unmaximize":"['"'"'<Super>Down'"'"']"}}'
+gsettings set org.gnome.desktop.wm.keybindings maximize "[]"
+gsettings set org.gnome.mutter.keybindings toggle-tiled-left "[]"
+# Changed by the user since: kept.
+gsettings set org.gnome.desktop.wm.keybindings unmaximize "['<Super>Down', '<Alt>F5']"
 # Media settings are also exercised on lean hosts without gsd's schema.
 if ! gsettings list-schemas 2>/dev/null | grep -qx org.gnome.settings-daemon.plugins.media-keys; then
     mkdir -p "$ARTIFACTS/schemas"
@@ -1856,7 +1925,7 @@ fi
 if [ "$INSTALLED_PACKAGE" = 0 ] && [ -z "${TUNA_PROOF_BIN_DIR:-}" ]; then
     # tuna-x11-frames sits beside the compositor, which runs it for X11
     # windows' title bars (G-X11-FRAME).
-    cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames
+    cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames -p tuna-extension
     if [ "$ONLY_NO_EXAMPLES" = 0 ]; then
         cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor --example icon-probe
         cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p tuna-compositor --example shortcut-inhibit-client
@@ -3004,6 +3073,16 @@ if [ "$WINDOW_LEAK_ONLY" = 1 ]; then
     shell_stable_gate
     exit 0
 fi
+if [ "$GTK_NOTIFICATIONS_ONLY" = 1 ]; then
+    cstate '.active_workspace != null and .locked == false' "gtk notifications desktop ready" ||
+        fail G-GTK-NOTIFY-OWNER "desktop never became ready"
+    # Let the startup cover settle before the first banner.
+    sleep 3
+    gtk_notifications_proof
+    grep -q panicked "$LOG" && fail G-NOPANIC "panic in nested log"
+    shell_stable_gate
+    exit 0
+fi
 if [ "$WINDOW_ATTENTION_ONLY" = 1 ]; then
     cstate '.active_workspace != null and .locked == false' "window attention desktop ready" ||
         fail G-WINDOW-ATTENTION "desktop never became ready"
@@ -3146,6 +3225,117 @@ if [ "$DOCK_ONLY" = 1 ]; then
     # The startup cover must be gone before frames are read.
     sleep 3
     dock_gates
+    grep -q panicked "$LOG" && fail G-NOPANIC "panic in nested log"
+    shell_stable_gate
+    exit 0
+fi
+extensions_gate() {
+    # Extensions (docs/extensions.md): the sample runs as its own process,
+    # draws an indicator that reacts to a press, and its manifest supersedes
+    # the tray probe while it runs. A crash brings the probe back at once;
+    # the budgeted restart hides it again; disabling brings it back.
+    EXT_BIN="${TUNA_PROOF_BIN_DIR:-$ROOT/target/debug}/tuna-extension-hello"
+    if [ ! -x "$EXT_BIN" ] && [ "$INSTALLED_PACKAGE" = 1 ]; then
+        echo "tuna-gtk-shell-proof: G-EXTENSIONS skipped: the package ships no sample extension"
+    elif [ "$GRID_CANCEL_ONLY" = 1 ]; then
+        # The comparison slice runs old binaries that predate extensions.
+        echo "tuna-gtk-shell-proof: G-EXTENSIONS skipped in the grid comparison slice"
+    else
+        [ -x "$EXT_BIN" ] || fail G-EXTENSIONS "no sample extension at $EXT_BIN"
+        ext_dump() {
+            "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-ext.json" 20 "$@" >/dev/null 2>&1
+        }
+        # Wait until `want` (showing|hidden) holds for `name`.
+        ext_wait() {
+            for _ in $(seq 1 30); do
+                ext_dump
+                "$1" "$ARTIFACTS/a11y-ext.json" "$2" && return 0
+                sleep 0.5
+            done
+            return 1
+        }
+        mkdir -p "$XDG_DATA_HOME/tuna/extensions"
+        # While the marker exists every launch fails at once: one crash
+        # becomes a crash loop the restart budget must contain.
+        EXT_MARK="$ARTIFACTS/ext-crash-loop"
+        EXT_WRAP="$ARTIFACTS/ext-hello-wrapper"
+        rm -f "$EXT_MARK"
+        printf '#!/bin/sh\n[ -e "%s" ] && exit 1\nexec "%s"\n' "$EXT_MARK" "$EXT_BIN" >"$EXT_WRAP"
+        chmod +x "$EXT_WRAP"
+        cat >"$XDG_DATA_HOME/tuna/extensions/org.tuna.extensions.Hello.toml" <<EXT
+id = "org.tuna.extensions.Hello"
+name = "Hello"
+description = "Proof sample"
+exec = "$EXT_WRAP"
+api = 1
+capabilities = ["add-indicator", "add-quick-settings-toggle", "send-notification", "supersede-tray-items"]
+
+[[supersedes-tray-item]]
+title = "Tuna Desktop Tray Probe"
+EXT
+        "$PY" "$ROOT/scripts/lib/tuna-tray-item-stub.py" "$ARTIFACTS/ext-tray-marker" >"$ARTIFACTS/ext-tray.log" 2>&1 &
+        EXT_TRAY_PID=$!
+        # Fail without leaving the probe behind for the session's cleanup.
+        ext_fail() {
+            kill "$EXT_TRAY_PID" 2>/dev/null || true
+            gsettings set org.tuna.shell.extensions enabled-extensions "[]" || true
+            fail G-EXTENSIONS "$1"
+        }
+        ext_wait showing "Tuna Desktop Tray Probe" || ext_fail "the tray probe never showed"
+        gsettings set org.tuna.shell.extensions enabled-extensions "['org.tuna.extensions.Hello']"
+        ext_wait showing "Hello" || ext_fail "the extension's indicator never showed"
+        ext_wait hidden "Tuna Desktop Tray Probe" ||
+            ext_fail "the superseded tray item stayed while the extension ran"
+        ext_dump --press "Hello" || ext_fail "could not press the indicator"
+        ext_wait showing "Hello ×1" || ext_fail "the press never reached the extension"
+        scrot "$ARTIFACTS/03c-extension.png" >/dev/null
+        gdbus call --session --dest org.tuna.Shell.Extensions --object-path /org/tuna/Shell/Extensions \
+            --method org.tuna.Shell.Extensions.List >"$ARTIFACTS/extensions-list.txt" ||
+            ext_fail "org.tuna.Shell.Extensions did not answer"
+        grep -q '"state":"running"' "$ARTIFACTS/extensions-list.txt" ||
+            ext_fail "List does not report the extension running"
+        # Crash, and keep crashing: the item comes back at once and stays
+        # while the budget runs out (1 + 2 + 4 s), and the extension ends
+        # up failed for the session.
+        # SIGKILL, not SIGSEGV: Rust's stack-overflow handler swallows a
+        # SIGSEGV that kill(2) sent, and the process carries on.
+        touch "$EXT_MARK"
+        pkill -KILL -f "^$EXT_BIN" || ext_fail "no extension process to crash"
+        ext_wait showing "Tuna Desktop Tray Probe" ||
+            ext_fail "the tray item did not come back when the extension crashed"
+        ext_wait hidden "Hello" || ext_fail "the crashed extension's indicator stayed"
+        ext_state() {
+            gdbus call --session --dest org.tuna.Shell.Extensions --object-path /org/tuna/Shell/Extensions \
+                --method org.tuna.Shell.Extensions.List 2>/dev/null | grep -q "\"state\":\"$1\""
+        }
+        for _ in $(seq 1 40); do ext_state failed && break; sleep 0.5; done
+        ext_state failed || ext_fail "a crash loop did not turn the extension off"
+        ext_dump
+        showing "$ARTIFACTS/a11y-ext.json" "Tuna Desktop Tray Probe" ||
+            ext_fail "the tray item was hidden again by a failing extension"
+        # Restart from Extensions: it runs again and supersedes again.
+        rm -f "$EXT_MARK"
+        gdbus call --session --dest org.tuna.Shell.Extensions --object-path /org/tuna/Shell/Extensions \
+            --method org.tuna.Shell.Extensions.Restart org.tuna.extensions.Hello >/dev/null ||
+            ext_fail "Restart did not answer"
+        ext_wait showing "Hello" || ext_fail "the extension did not come back after Restart"
+        ext_wait hidden "Tuna Desktop Tray Probe" ||
+            ext_fail "the restarted extension did not supersede the tray item again"
+        gsettings set org.tuna.shell.extensions enabled-extensions "[]"
+        ext_wait showing "Tuna Desktop Tray Probe" ||
+            ext_fail "the tray item did not come back when the extension was disabled"
+        ext_wait hidden "Hello" || ext_fail "the indicator stayed after disabling"
+        kill "$EXT_TRAY_PID" 2>/dev/null || true
+        rm -f "$XDG_DATA_HOME/tuna/extensions/org.tuna.extensions.Hello.toml"
+        pass G-EXTENSIONS "an out-of-process extension draws, reacts, and supersedes a tray item only while it runs; a crash loop is turned off and the item returns; Restart and disable work"
+    fi
+}
+
+if [ "$EXTENSIONS_ONLY" = 1 ]; then
+    cstate '.active_workspace != null and .locked == false' "extensions desktop ready" ||
+        fail G-EXTENSIONS "desktop never became ready"
+    sleep 3
+    extensions_gate
     grep -q panicked "$LOG" && fail G-NOPANIC "panic in nested log"
     shell_stable_gate
     exit 0
@@ -3496,9 +3686,28 @@ sleep 1
 # menu fires, and its row leaves the panel when it exits.
 TRAY_MARKER="$ARTIFACTS/tray-marker"
 rm -f "$TRAY_MARKER"
+# G-TRAY-OFF: with the tray switched off (GNOME 51's default) a registered
+# item is not drawn; switching it on shows it (G-TRAY below). The
+# comparison slice skips this gate: its old binaries predate the tray
+# switch and always draw the tray, as with the tray gates below. The
+# slice still runs G-TRAY, which the old binaries pass.
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    gsettings set org.tuna.shell.tray enabled false
+fi
 "$PY" "$ROOT/scripts/lib/tuna-tray-item-stub.py" "$TRAY_MARKER" >"$ARTIFACTS/tray.log" 2>&1 &
 TRAY_PID=$!
 for _ in $(seq 1 30); do grep -q registered "$ARTIFACTS/tray.log" 2>/dev/null && break; sleep 0.5; done
+sleep 2
+if [ "$GRID_CANCEL_ONLY" != 1 ]; then
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray-off.json" 20 >/dev/null 2>&1
+    if showing "$ARTIFACTS/a11y-tray-off.json" "Tuna Desktop Tray Probe"; then
+        kill "$TRAY_PID" 2>/dev/null || true
+        gsettings set org.tuna.shell.tray enabled true
+        fail G-TRAY-OFF "a registered item showed with the tray switched off"
+    fi
+    pass G-TRAY-OFF "with org.tuna.shell.tray off (GNOME 51's default) a registered item is not drawn"
+fi
+gsettings set org.tuna.shell.tray enabled true
 for _ in $(seq 1 20); do
     "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-tray.json" 20 >/dev/null 2>&1
     showing "$ARTIFACTS/a11y-tray.json" "Tuna Desktop Tray Probe" && break
@@ -3532,6 +3741,8 @@ fi
 pass G-TRAY "an AppIndicator item shows with its tooltip, fires its menu, and leaves on exit"
 xdotool key Escape
 sleep 1
+
+extensions_gate
 
 # The comparison slice runs old binaries that predate these tray gates.
 if [ "$GRID_CANCEL_ONLY" != 1 ]; then
@@ -10646,6 +10857,37 @@ WWW_DESKTOP
         fail G-GSD-LAUNCHER "XF86WWW did not fire gsd's grab exactly once"
     pass G-GSD-LAUNCHER "XF86WWW makes gsd-media-keys launch the default x-scheme-handler/http application"
 
+    # Bluefin and Dakota's custom shortcuts (02-bluefin-keybindings,
+    # 06-dakota-keybindings): Ctrl+Alt+T runs the terminal through
+    # gsd-media-keys' own grab on the shell.
+    gsd_custom_marker="$GSD_DIR/custom-terminal-ran"
+    gsd_custom_path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/
+    gsd_custom="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$gsd_custom_path"
+    # gnome-settings-daemon before 49 has its own `terminal` launcher key
+    # on Ctrl+Alt+T, which GNOME 51 dropped; it would take the chord
+    # first. Unbind it where the host's daemon still has it.
+    gsd_old_terminal=""
+    if gsettings range org.gnome.settings-daemon.plugins.media-keys terminal >/dev/null 2>&1; then
+        gsd_old_terminal=1
+        gsettings set org.gnome.settings-daemon.plugins.media-keys terminal "[]"
+        gsettings set org.gnome.settings-daemon.plugins.media-keys terminal-static "[]" 2>/dev/null || true
+        sleep 1
+    fi
+    gsettings set "$gsd_custom" name 'Terminal'
+    gsettings set "$gsd_custom" command "touch $gsd_custom_marker"
+    gsettings set "$gsd_custom" binding '<Control><Alt>t'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$gsd_custom_path']"
+    sleep 2
+    xdotool key ctrl+alt+t
+    gsd_until 10 test -e "$gsd_custom_marker" ||
+        fail G-GSD-CUSTOM "Ctrl+Alt+T did not run the custom shortcut's command"
+    gsettings reset org.gnome.settings-daemon.plugins.media-keys custom-keybindings
+    if [ -n "$gsd_old_terminal" ]; then
+        gsettings reset org.gnome.settings-daemon.plugins.media-keys terminal
+        gsettings reset org.gnome.settings-daemon.plugins.media-keys terminal-static 2>/dev/null || true
+    fi
+    pass G-GSD-CUSTOM "Bluefin's Ctrl+Alt+T custom shortcut runs its command through gsd-media-keys' grab"
+
     gsd_sink_held="$(real_volume @DEFAULT_AUDIO_SINK@)"
     gsd_off="$(log_mark)"
     kill "$GSD_MEDIA_KEYS_PID"
@@ -10888,6 +11130,53 @@ cstate ".active_workspace != $first_ws" "last workspace" || fail G-WM-KEYS "Supe
 xdotool key super+Home
 cstate ".active_workspace == $first_ws" "first workspace" || fail G-WM-KEYS "Super+Home did not come back"
 pass G-WM-KEYS "Alt+Space, Alt+F10 and Super+End/Home do what GNOME's window-manager keys do"
+
+# G-EXT-RESTORE: the shell put Tiling Shell's originals back once at
+# start, before grabbing, and left the key the user changed alone.
+grep -qF 'extension settings: tilingshell org.gnome.desktop.wm.keybindings maximize Restored' "$LOG" ||
+    fail G-EXT-RESTORE "maximize was not restored from Tiling Shell's backup"
+grep -qF 'extension settings: tilingshell org.gnome.desktop.wm.keybindings unmaximize Kept' "$LOG" ||
+    fail G-EXT-RESTORE "the user's unmaximize was not kept"
+[ "$(gsettings get org.gnome.desktop.wm.keybindings maximize)" = "['<Super>Up']" ] ||
+    fail G-EXT-RESTORE "maximize is $(gsettings get org.gnome.desktop.wm.keybindings maximize)"
+[ "$(gsettings get org.gnome.mutter.keybindings toggle-tiled-left)" = "['<Super>Left']" ] ||
+    fail G-EXT-RESTORE "toggle-tiled-left is $(gsettings get org.gnome.mutter.keybindings toggle-tiled-left)"
+grep -qx 'tilingshell org.gnome.desktop.wm.keybindings maximize' \
+    "$XDG_STATE_HOME/tuna-desktop/restored-extension-settings" ||
+    fail G-EXT-RESTORE "the restore was not recorded"
+before_w="$(jq -r '.focused_rect[2]' "$CSTATE")"
+xdotool key super+Left
+cstate ".focused_rect[2] == $WIDTH / 2" "tiled left" ||
+    fail G-EXT-RESTORE "the restored Super+Left did not tile"
+xdotool key super+Left
+cstate ".focused_rect[2] == $before_w" "untiled" || fail G-EXT-RESTORE "Super+Left again did not untile"
+pass G-EXT-RESTORE "Tiling Shell's cleared maximize and toggle-tiled-left came back once; the user's unmaximize stayed"
+
+# G-WM-KEYS-PARITY: GNOME 51's other window keys, bound the way Dakota
+# binds show-desktop (Super+D) and as a user binds toggle-fullscreen.
+parity_mark="$(log_mark)"
+gsettings set org.gnome.desktop.wm.keybindings show-desktop "['<Super>d']"
+gsettings set org.gnome.desktop.wm.keybindings toggle-fullscreen "['<Super>F11']"
+log_wait "$parity_mark" "tuna-shell-gtk: keybindings:" 10 ||
+    fail G-WM-KEYS-PARITY "the shell did not regrab after show-desktop and toggle-fullscreen were bound"
+sleep 1
+parity_focus="$(jq -r '.focused' "$CSTATE")"
+xdotool key super+d
+cstate ".focused == null and any(.minimized[]; . == $parity_focus)" "desktop shown" ||
+    fail G-WM-KEYS-PARITY "Super+D (show-desktop) did not hide the windows"
+grep -qF 'showing the desktop on workspace' "$LOG" || fail G-WM-KEYS-PARITY "no show-desktop in the log"
+xdotool key super+d
+cstate ".focused == $parity_focus and (any(.minimized[]; . == $parity_focus) | not)" "desktop hidden" ||
+    fail G-WM-KEYS-PARITY "Super+D again did not bring the windows back"
+fkey_tap Super_L ffc8 || fail G-WM-KEYS-PARITY "Super+F11 tap failed"
+cstate ".focused_rect[2] == $WIDTH and .focused_rect[3] == $HEIGHT and .focused_rect[1] == 0" "fullscreen" ||
+    fail G-WM-KEYS-PARITY "Super+F11 (toggle-fullscreen) did not fullscreen"
+fkey_tap Super_L ffc8 || fail G-WM-KEYS-PARITY "Super+F11 tap failed"
+cstate ".focused_rect[3] != $HEIGHT" "restored" || fail G-WM-KEYS-PARITY "Super+F11 again did not leave fullscreen"
+gsettings reset org.gnome.desktop.wm.keybindings show-desktop
+gsettings reset org.gnome.desktop.wm.keybindings toggle-fullscreen
+sleep 1
+pass G-WM-KEYS-PARITY "Super+D shows the desktop and brings it back; a bound toggle-fullscreen fullscreens and restores"
 
 # The window-manager keys follow org.gnome.desktop.wm.keybindings, the
 # compositor's defaults standing aside: rebinding maximize moves it.
