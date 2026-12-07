@@ -142,8 +142,7 @@ apps=$(systemctl --user -M "$USER_NAME@" list-units --type=scope,service --state
 flatpaks=$(runuser -u "$USER_NAME" -- env XDG_RUNTIME_DIR="/run/user/$USER_UID" flatpak ps --columns=application 2>/dev/null | sort -u || true)
 if [ -n "$apps$flatpaks" ]; then
 	warn "other applications are open; close them for a clean run:"
-	# shellcheck disable=SC2086 # one per line, split on purpose
-	printf '    %s\n' $apps $flatpaks
+	printf '%s\n' "$apps" "$flatpaks" | sed '/^$/d; s/^/    /'
 fi
 load=$(cut -d' ' -f1 /proc/loadavg)
 awk -v l="$load" 'BEGIN { exit !(l > 1.0) }' && warn "load average is $load: something is busy"

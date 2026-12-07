@@ -329,7 +329,6 @@ cmd_run() {
 	boot "$overlay" "$vars" "$m"
 	wait_ssh 900
 	gscp "$WORKLOAD" root@127.0.0.1:/var/tmp/bench_workload.py
-	# shellcheck disable=SC2086
 	gssh "python3 /var/tmp/bench_workload.py --user $BENCH_USER --out /var/tmp/bench-out --label $variant ${WORKLOAD_ARGS:-}" \
 		2> "$m/workload.stderr" | while IFS= read -r line; do
 		printf '%s\n' "$line" >> "$m/workload.log"
