@@ -91,6 +91,65 @@
       </description>
     </key>
   </schema>
+  <!-- Blur my Shell's root keys, at the extension's dconf path with its
+       key names and types: how the shell blur looks. -->
+  <schema id="org.tuna.shell.blur-my-shell" path="/org/gnome/shell/extensions/blur-my-shell/">
+    <key name="sigma" type="i">
+      <range min="0" max="200"/>
+      <default>12</default>
+      <summary>Blur strength (gaussian sigma, logical pixels)</summary>
+      <description>
+        The blur behind the shell and the windows of applications is a
+        gaussian of this sigma (its radius is twice it, at most 200).
+        Tuna's default, 12, is Mutter's own blur (radius 24); Blur my
+        Shell's is 30. Apps that ask for a blur region themselves keep
+        Mutter's.
+      </description>
+    </key>
+    <key name="brightness" type="d">
+      <range min="0" max="1"/>
+      <default>1.0</default>
+      <summary>Brightness of the blurred backdrop</summary>
+      <description>
+        The blurred backdrop is multiplied by this. Tuna's default, 1,
+        leaves it as Mutter draws it (the shell's own tints darken it);
+        Blur my Shell's is 0.6.
+      </description>
+    </key>
+  </schema>
+  <!-- Blur my Shell's applications component, at the extension's dconf
+       path with its key names and types: windows the compositor blurs
+       behind as a whole. Read only while org.tuna.shell.blur is on (or
+       blur-my-shell@aunetx is enabled). docs/dock-and-blur.md. -->
+  <schema id="org.tuna.shell.blur-my-shell.applications" path="/org/gnome/shell/extensions/blur-my-shell/applications/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur behind application windows</summary>
+      <description>
+        Blur behind the windows of the apps in whitelist (or every app with
+        enable-all), so a translucent window, such as a terminal with a
+        background opacity, shows its backdrop blurred. On by default in
+        Tuna (Blur my Shell's is off): the shell blur itself is off by
+        default. Apps that ask for a blur region themselves keep theirs.
+      </description>
+    </key>
+    <key name="enable-all" type="b">
+      <default>false</default>
+      <summary>Blur behind every window</summary>
+    </key>
+    <key name="whitelist" type="as">
+      <default>['org.tunaos.blueshell', 'com.mitchellh.ghostty']</default>
+      <summary>Apps blurred behind</summary>
+      <description>
+        App ids, or their last part, matched case-insensitively:
+        "Ghostty" names com.mitchellh.ghostty.
+      </description>
+    </key>
+    <key name="blacklist" type="as">
+      <default>['Plank', 'Conky']</default>
+      <summary>Apps never blurred behind, even with enable-all</summary>
+    </key>
+  </schema>
   <!-- Tuna's built-in Dash to Dock. Every key but "enabled" is the
        extension's own (name, type, nicks and default), at the
        extension's dconf path, so its users' settings carry over:
@@ -150,12 +209,17 @@
     <key name="require-pressure-to-show" type="b">
       <default>true</default>
       <summary>Require pressure to show the dock</summary>
-      <description>Not read yet: Tuna reveals the dock on its edge after show-delay.</description>
+      <description>
+        A hidden dock's edge is a pointer barrier: the pointer has to push
+        pressure-threshold pixels past it within a second. Off, resting on
+        the edge for show-delay reveals the dock. Without relative pointer
+        motion (a nested session), reaching the edge is the push.
+      </description>
     </key>
     <key name="pressure-threshold" type="d">
       <default>100</default>
       <summary>Pressure threshold</summary>
-      <description>Not read yet (see require-pressure-to-show).</description>
+      <description>Logical pixels of push past the edge (see require-pressure-to-show).</description>
     </key>
     <key name="show-delay" type="d">
       <default>0.25</default>
@@ -168,7 +232,7 @@
     <key name="animation-time" type="d">
       <default>0.2</default>
       <summary>Seconds the dock takes to slide in or out</summary>
-      <description>Not read yet: Tuna shows and hides the dock at once.</description>
+      <description>Tuna fades the dock in and out over it.</description>
     </key>
     <key name="extend-height" type="b">
       <default>false</default>
@@ -201,6 +265,19 @@
     <key name="show-favorites" type="b">
       <default>true</default>
       <summary>Show favorite apps</summary>
+    </key>
+    <key name="multi-monitor" type="b">
+      <default>false</default>
+      <summary>Show a dock on every monitor</summary>
+    </key>
+    <key name="preferred-monitor-by-connector" type="s">
+      <default>'primary'</default>
+      <summary>The monitor the dock goes on</summary>
+      <description>
+        A connector name (DP-1, HDMI-A-1...) or "primary". A monitor that is
+        not connected falls back to the primary; with multi-monitor every
+        monitor gets one.
+      </description>
     </key>
     <key name="show-apps-at-top" type="b">
       <default>false</default>
@@ -257,6 +334,55 @@
         DEFAULT and DOT draw GNOME's one dot; DOTS, SQUARES and DASHES one
         mark per window (up to four); SEGMENTED a bar split per window;
         SOLID one bar. CILIORA, METRO and BINARY draw as DOTS.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.tray" path="/org/tuna/shell/tray/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Show the AppIndicator tray</summary>
+      <description>
+        Show StatusNotifier (AppIndicator) items in the top bar, as the
+        AppIndicator extension does. Off by default: GNOME Shell 51 has no
+        tray. Enabling the AppIndicator extension in GNOME's own
+        enabled-extensions list also shows it. Apps can register items
+        either way; they appear as soon as the tray is shown.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.extensions" path="/org/tuna/shell/extensions/">
+    <key name="enabled-extensions" type="as">
+      <default>[]</default>
+      <summary>Enabled extensions</summary>
+      <description>
+        Ids of the Tuna extensions to run (manifests in tuna/extensions/
+        under the XDG data dirs; see docs/extensions.md). Enabling one
+        grants the capabilities its manifest declares.
+      </description>
+    </key>
+    <key name="disable-user-extensions" type="b">
+      <default>false</default>
+      <summary>Turn off user-installed extensions</summary>
+      <description>
+        Run no extension installed under the user's own data dir, whatever
+        enabled-extensions says. System extensions are unaffected.
+      </description>
+    </key>
+    <key name="revoked-capabilities" type="a{sas}">
+      <default>{}</default>
+      <summary>Revoked capabilities</summary>
+      <description>
+        Extension id to the capabilities taken back from it. A running
+        extension is restarted without them at once, and what it drew
+        with them disappears.
+      </description>
+    </key>
+    <key name="gnome-migrated" type="b">
+      <default>false</default>
+      <summary>GNOME extension list carried over</summary>
+      <description>
+        Set once the shell has read GNOME Shell's enabled-extensions and
+        enabled the Tuna extensions that replace them.
       </description>
     </key>
   </schema>

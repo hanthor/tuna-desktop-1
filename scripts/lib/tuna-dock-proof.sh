@@ -26,6 +26,9 @@
 #   G-DOCK-SCROLL     scroll-action switch-workspace: scrolling over the
 #                     dock moves one workspace down and back up
 #   G-DOCK-INDICATOR  running-indicator-style DOTS draws one mark per window
+#   G-DOCK-ANIMATION  with animations on the dock fades out over
+#                     animation-time (0.4 s) as a window dodges it and back
+#                     in; with them off it hides at once
 #   G-DOCK-PLACES     show-trash puts Trash on the dock, live; show-apps-at-top
 #                     puts Show Apps before the apps
 
@@ -78,7 +81,8 @@ dock_point() {
 # dock_click NAME [BUTTON]: click the dock's button named NAME.
 dock_click() {
     dock_at="$(dock_point "$1")" || return 1
-    xdotool mousemove --window "$WID" "${dock_at% *}" "${dock_at#* }"
+    read -r dock_x dock_y <<<"$dock_at"
+    xdotool mousemove --window "$WID" "$dock_x" "$dock_y"
     sleep 0.3
     xdotool click "${2:-1}"
 }
@@ -156,6 +160,10 @@ dock_gates() {
     xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT - 1))
     dock_wait "$dock_mark" "tuna-shell-gtk: dock shown" ||
         fail G-DOCK-INTELLIHIDE "the pointer at the bottom edge did not reveal the dock"
+    # require-pressure-to-show (on by default) runs through the
+    # compositor's barrier; nested, reaching the strip is the push.
+    dock_has "$dock_mark" "tuna-compositor: dock pressure on" ||
+        fail G-DOCK-INTELLIHIDE "the reveal did not come from the compositor's pressure barrier"
     dock_frame revealed
     dock_shown_share="$(dock_drawn revealed)"
     [ "$dock_shown_share" -ge 40 ] ||
@@ -247,7 +255,8 @@ dock_gates() {
     gsettings set org.tuna.shell.dock scroll-action switch-workspace
     dock_workspace="$(jq .active_workspace "$CSTATE")"
     dock_at="$(dock_point "Show Apps")" || fail G-DOCK-SCROLL "Show Apps has no bounds"
-    xdotool mousemove --window "$WID" "${dock_at% *}" "${dock_at#* }"
+    read -r dock_x dock_y <<<"$dock_at"
+    xdotool mousemove --window "$WID" "$dock_x" "$dock_y"
     sleep 0.3
     xdotool click 5
     cstate ".active_workspace == $((dock_workspace + 1))" "scrolled a workspace down" ||
@@ -288,6 +297,37 @@ dock_gates() {
     gsettings reset org.tuna.shell.dock show-trash
     kill "$dock_pid2" 2>/dev/null || true
     pass G-DOCK-PLACES "Trash shows by default and leaves with show-trash false; show-apps-at-top puts Show Apps (x $dock_apps_x) before the app (x $dock_app_x)"
+
+    # animation-time: the fade over 400 ms, then none with animations off.
+    gsettings set org.gnome.desktop.interface enable-animations true
+    gsettings set org.tuna.shell.dock animation-time 0.4
+    sleep 1
+    xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
+    dock_mark="$(dock_mark)"
+    xdotool key --clearmodifiers super+Up
+    dock_wait "$dock_mark" "dock fade hide start from=1.00 ms=400" ||
+        fail G-DOCK-ANIMATION "a dodging window did not start a 400 ms fade out"
+    dock_wait "$dock_mark" "dock fade hide frame opacity=0\.[1-8]" ||
+        fail G-DOCK-ANIMATION "the fade out drew no frame between 10% and 90%"
+    dock_wait "$dock_mark" "dock fade hide settle" ||
+        fail G-DOCK-ANIMATION "the fade out never settled"
+    cstate "[$DOCK_LAYER] | length == 0" "dock unmapped after the fade" ||
+        fail G-DOCK-ANIMATION "the dock stayed mapped after fading out"
+    dock_mark="$(dock_mark)"
+    xdotool key --clearmodifiers super+Down
+    dock_wait "$dock_mark" "dock fade show start from=0.02 ms=400" ||
+        fail G-DOCK-ANIMATION "restoring the window did not fade the dock in over 400 ms"
+    dock_wait "$dock_mark" "dock fade show settle" ||
+        fail G-DOCK-ANIMATION "the fade in never settled"
+    gsettings set org.gnome.desktop.interface enable-animations false
+    sleep 1
+    dock_mark="$(dock_mark)"
+    xdotool key --clearmodifiers super+Up
+    dock_wait "$dock_mark" "dock fade hide start from=1.00 ms=0" ||
+        fail G-DOCK-ANIMATION "with animations off the dock did not hide at once"
+    xdotool key --clearmodifiers super+Down
+    gsettings reset org.tuna.shell.dock animation-time
+    pass G-DOCK-ANIMATION "with animations on the dock fades out and in over animation-time's 400 ms, drawing intermediate frames; with them off it hides at once"
 
     gsettings set org.tuna.shell.dock enabled false
     cstate "([$DOCK_LAYER] | length == 0) and ([$DOCK_EDGE] | length == 0)" "dock gone" ||

@@ -118,6 +118,8 @@ mod dash_motion;
 mod display_change;
 mod dock;
 mod events;
+mod extension_restore;
+mod extensions;
 mod fd_watch;
 mod folder_dialog;
 mod folders;
@@ -146,6 +148,7 @@ mod magnifier_sync;
 mod media_keys;
 mod monitor_labels;
 mod motion;
+mod mount_handler;
 mod mount_operation;
 mod mpris;
 mod network_agent;
@@ -189,6 +192,7 @@ mod test_settings;
 mod thunderbolt;
 mod transient;
 mod tray;
+mod tray_switch;
 mod user_switch;
 mod wall_clock;
 mod weather;
@@ -296,6 +300,8 @@ struct Drained {
     /// Which windows reach the dock, per output, in order (wire 0.70;
     /// Dash to Dock's intellihide).
     dock_overlaps: Vec<(String, dock::Overlap)>,
+    /// Pushes past a hidden dock's edge, by output (wire 0.73).
+    dock_pressures: Vec<String>,
     /// The latest active remote access grants, when the compositor sent
     /// them (#1162 F2).
     remote_access: Option<Vec<tuna_shell_control::RemoteAccessHandle>>,
@@ -307,6 +313,8 @@ enum OskUpdate {
     State(Option<tuna_shell_control::TextFieldFocus>, bool, bool),
     /// The input-panel OFF request (0.62).
     HidePanel,
+    /// The shift level from the field's surrounding text (0.68).
+    AutoShift(Option<bool>),
 }
 
 /// One compositor request for the tablet OSDs (wire 0.45).
@@ -415,6 +423,7 @@ fn drain(
                 touch_auto,
             } => out.osk.push(OskUpdate::State(focus, show, touch_auto)),
             Handled::HideInputPanel => out.osk.push(OskUpdate::HidePanel),
+            Handled::OskAutoShift(shift) => out.osk.push(OskUpdate::AutoShift(shift)),
             Handled::OskGesture(phase) => out.osk_gestures.push(phase),
             Handled::PointerTimeout {
                 kind,
@@ -458,6 +467,7 @@ fn drain(
             Handled::ClosePadOsd { pad } => out.tablet.push(TabletUi::Close(pad)),
             Handled::SeatTouchMode(touch_mode) => out.touch_mode = Some(touch_mode),
             Handled::WindowNearPanel(near) => out.window_near_panel = Some(near),
+            Handled::DockPressure { output } => out.dock_pressures.push(output),
             Handled::DockOverlap {
                 output,
                 any,
@@ -536,6 +546,9 @@ struct Shell {
     pills: Rc<ws_dots::Indicator>,
     pill_state: Vec<bool>,
 }
+
+/// The blur style last sent: connection generation, sigma, brightness.
+type SentBlurStyle = (u64, (u32, u32));
 
 /// Overview actions routed through the control socket.
 struct ShellActions(Rc<RefCell<Shell>>);
@@ -669,6 +682,20 @@ impl overview::OverviewActions for ShellActions {
         if let Some(control) = self.0.borrow_mut().control.as_mut() {
             let _ = control.window_action(id, tuna_shell_control::WindowAction::Minimize);
         }
+    }
+
+    fn outputs(&self) -> Vec<(String, bool)> {
+        self.0
+            .borrow()
+            .control
+            .as_ref()
+            .map(|c| {
+                c.outputs()
+                    .iter()
+                    .map(|o| (o.name.clone(), o.primary))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn switch_workspace(&self, step: i32) {
@@ -1247,6 +1274,13 @@ impl QsGrid {
         self.relayout();
     }
 
+    /// Take a toggle (by its `outer` widget) and its menu out again
+    /// (an extension's toggle that went away).
+    fn remove(&self, outer: &gtk::Widget) {
+        self.items.borrow_mut().retain(|(w, _, _)| w != outer);
+        self.relayout();
+    }
+
     fn relayout(&self) {
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
@@ -1299,6 +1333,7 @@ fn quick_settings_popover(
     power_ui: &Rc<power::PowerUi>,
     brightness_controller: &Rc<brightness_service::Controller>,
     icons: PanelIcons,
+    extension_host: &Rc<extensions::Host>,
 ) -> gtk::Popover {
     let popover = transient::MenuPopover::new_popover();
     popover.add_css_class("tuna-shell-popover");
@@ -1790,6 +1825,15 @@ fn quick_settings_popover(
     // GNOME 51 panel.js adds `_autoRotate` after `_rfkill`.
     grid.add(&auto_rotate, None);
     grid.add(&caffeine_tile, Some(&caffeine_menu_ui));
+    // Extension toggles follow the built-in ones, as GNOME's
+    // `addExternalIndicator` items do.
+    {
+        let (add, remove) = (grid.clone(), grid.clone());
+        extension_host.attach_quick_settings(extensions::QsHooks {
+            add: Rc::new(move |tile, menu| add.add(tile, menu)),
+            remove: Rc::new(move |outer| remove.remove(outer)),
+        });
+    }
     let (
         wifi_outer,
         wired_outer,
@@ -2544,6 +2588,8 @@ fn build(app: &adw::Application) {
             }),
         )
     };
+    // Apps' mount prompts (gvfs) come to the shell's dialogs.
+    mount_handler::start(app.upcast_ref());
     // gsd-media-keys asks which device an ambiguous jack plug is.
     audio_selection::start(app.upcast_ref(), {
         let shell = shell.clone();
@@ -2638,6 +2684,24 @@ fn build(app: &adw::Application) {
             }
         });
     }
+    // org.gtk.Notifications (notificationDaemon.js, #1531): a notification
+    // without a default action opens its app (`source.open()`, which is
+    // `Shell.App.activate()`), and every activation hides the overview and
+    // closes the calendar.
+    {
+        let (shell, popover) = (shell.clone(), cal_popover.downgrade());
+        notify.on_gtk_activated(Rc::new(move |app_id: &str, open_app: bool| {
+            if open_app {
+                if let Some(entry) = notify::desktop_app(app_id) {
+                    activate_app(&shell, &entry);
+                }
+            }
+            overview::OverviewActions::close_overview(&ShellActions(shell.clone()));
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        }));
+    }
     // GNOME 51's media players, one MediaMessage each (js/ui/mpris.js):
     // above the calendar's notifications (messageList.js
     // `MessageView._setupMpris`, #1037) and on the lock screen
@@ -2706,6 +2770,9 @@ fn build(app: &adw::Application) {
     if let Some(settings) = brightness_policy_settings {
         brightness_controller.settings(settings);
     }
+    // Out-of-process extensions (docs/extensions.md): their toggles go
+    // into the grid, their indicators left of the tray.
+    let extension_host = extensions::Host::new(notify.clone());
     let qs = quick_settings_popover(
         app,
         &shell,
@@ -2726,6 +2793,7 @@ fn build(app: &adw::Application) {
             battery_icon,
             battery_percentage,
         },
+        &extension_host,
     );
     let system = panel_menu_button(&indicators, "System", &qs);
 
@@ -2838,7 +2906,19 @@ fn build(app: &adw::Application) {
     // AppIndicator items sit right after the screen-recording indicator
     // (`addToStatusArea(id, icon, 1)` in the extension), ahead of GNOME's
     // screen-sharing indicator and the dwell-click chooser.
-    end.append(&tray_box);
+    end.append(&extension_host.panel());
+    // The tray shows only when turned on (org.tuna.shell.tray) or the
+    // user's own GNOME list enables AppIndicator; GNOME 51 has none. The
+    // watcher behind it runs either way.
+    let tray_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tray_slot.append(&tray_box);
+    tray_switch::bind(&tray_slot);
+    end.append(&tray_slot);
+    extension_host.start();
+    // The host lives for the session: its callbacks hold it weakly, so
+    // without this its settings watch and connections went with this
+    // function's frame.
+    std::mem::forget(extension_host.clone());
     end.append(&remote_access.sharing);
     end.append(&dwell_chooser.button);
     end.append(&input);
@@ -3501,6 +3581,9 @@ fn build(app: &adw::Application) {
     };
     lock_ui.set_osk(osk.clone());
 
+    // Keys an extension Tuna replaces (Tiling Shell, PaperWM) cleared
+    // and never put back: restore them once, before they are grabbed.
+    extension_restore::run_at_session_start();
     // GNOME's Ctrl+Alt+Tab popup (ctrlAltTab.js): its chosen group takes
     // the keyboard.
     let ctrl_alt_tab = ctrl_alt_tab::CtrlAltTab::new(app.upcast_ref());
@@ -3750,6 +3833,28 @@ fn build(app: &adw::Application) {
                                 .find(|w| w.active)
                                 .map(|w| w.id);
                             if let Some(id) = focused {
+                                let _ = control.window_action(id, what);
+                            }
+                        }
+                    }
+                    Action::Swallow => {}
+                    Action::Window(what) => {
+                        let mut shell = shell.borrow_mut();
+                        if let Some(control) = shell.control.as_mut() {
+                            let focused = control
+                                .model()
+                                .windows()
+                                .iter()
+                                .find(|w| w.active)
+                                .map(|w| w.id);
+                            // show-desktop acts with no window focused.
+                            let target = match what {
+                                tuna_shell_control::WindowAction::ToggleShowDesktop => {
+                                    Some(focused.unwrap_or(0))
+                                }
+                                _ => focused,
+                            };
+                            if let Some(id) = target {
                                 let _ = control.window_action(id, what);
                             }
                         }
@@ -4313,6 +4418,9 @@ fn build(app: &adw::Application) {
         };
         let chrome_apps = apps.clone();
         let shell_rc = shell.clone();
+        let blur_windows_sent: Rc<RefCell<Option<(u64, blur::WindowBlur)>>> = Rc::default();
+        let blur_style_sent: Rc<Cell<Option<SentBlurStyle>>> = Rc::default();
+        let dock_pressure_sent: Rc<Cell<Option<(u64, u32)>>> = Rc::default();
         let activities_button = activities.clone();
         let last_frames: RefCell<Vec<tuna_shell_control::SwitcherThumbnail>> = RefCell::default();
         // A later re-sync, however often it is asked for before it runs
@@ -4368,6 +4476,7 @@ fn build(app: &adw::Application) {
                     overview_window_drag,
                     window_attention: attention_updates,
                     dock_overlaps,
+                    dock_pressures,
                     osk_gestures,
                     remote_access: remote_access_update,
                 } = drained;
@@ -4510,6 +4619,7 @@ fn build(app: &adw::Application) {
                             osk.update(focus, show, touch_auto);
                         }
                         OskUpdate::HidePanel => osk.hide_panel(),
+                        OskUpdate::AutoShift(shift) => osk.auto_shift(shift),
                     }
                 }
                 for phase in osk_gestures {
@@ -4626,6 +4736,30 @@ fn build(app: &adw::Application) {
                 if let Some(near) = window_near_panel {
                     shell_blur.set_window_near_panel(near);
                 }
+                // Blur my Shell's applications: the compositor blurs these
+                // windows behind as a whole, sent again on each connection.
+                {
+                    let want = shell_blur.window_blur();
+                    if let Ok(mut shell) = shell_rc.try_borrow_mut() {
+                        if let Some(control) = shell.control.as_mut() {
+                            let key = (control.connection_generation(), want.clone());
+                            if blur_windows_sent.borrow().as_ref() != Some(&key)
+                                && control
+                                    .set_blur_windows(want.apps, want.all, want.except)
+                                    .is_ok()
+                            {
+                                *blur_windows_sent.borrow_mut() = Some(key);
+                            }
+                            let style = shell_blur.blur_style();
+                            let key = (control.connection_generation(), style);
+                            if blur_style_sent.get() != Some(key)
+                                && control.set_blur_style(style.0, style.1).is_ok()
+                            {
+                                blur_style_sent.set(Some(key));
+                            }
+                        }
+                    }
+                }
                 if let Some(dragging) = overview_window_drag {
                     overview::OverviewUi::set_window_drag(&overview_ui, dragging);
                 }
@@ -4637,6 +4771,24 @@ fn build(app: &adw::Application) {
                 overview::OverviewUi::set_open(&overview_ui, open);
                 for (output, overlap) in dock_overlaps {
                     overview_ui.borrow().set_dock_overlap(output, overlap);
+                }
+                for output in dock_pressures {
+                    overview_ui.borrow().dock_pressure(&output);
+                }
+                // Dash to Dock's pressure barrier, sent again on each
+                // connection.
+                if let Ok(mut shell) = shell_rc.try_borrow_mut() {
+                    if let Some(control) = shell.control.as_mut() {
+                        let key = (
+                            control.connection_generation(),
+                            overview_ui.borrow().dock_pressure_threshold(),
+                        );
+                        if dock_pressure_sent.get() != Some(key)
+                            && control.set_dock_pressure(key.1).is_ok()
+                        {
+                            dock_pressure_sent.set(Some(key));
+                        }
+                    }
                 }
                 // After the open state: a release that opened or closed the
                 // overview has already reached the grid.

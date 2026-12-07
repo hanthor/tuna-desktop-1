@@ -201,6 +201,20 @@ pub fn arrange(
     out
 }
 
+/// Whether `namespace` names a top bar: the shell panels and GNOME
+/// Initial Setup's panel. A top bar's exclusive zone is not a further
+/// work-area reservation: the work area already keeps the bar's strip
+/// for it ([`crate::windows::WORK_AREA_TOP`]), so counting the zone
+/// too would inset maximized windows twice below the bar.
+fn is_top_bar_namespace(namespace: &str) -> bool {
+    matches!(
+        namespace,
+        tuna_shell_control::GTK_PANEL_NAMESPACE
+            | tuna_shell_control::PANEL_NAMESPACE
+            | tuna_shell_control::INITIAL_SETUP_PANEL_NAMESPACE
+    )
+}
+
 /// What layer surfaces with exclusive zones reserve along each edge of
 /// their output, as [`arrange`] cuts the usable area: `(top, right,
 /// bottom, left)` in logical pixels, each zone plus its margin.
@@ -243,6 +257,10 @@ type OutputGroup = (Option<String>, Vec<(WlSurface, LayerRequest, Layer)>);
 
 fn output_requests(state: &State) -> Vec<OutputGroup> {
     let mut groups: Vec<OutputGroup> = Vec::new();
+    // An unbound surface arranges against the primary output, together
+    // with the surfaces bound to it (a dock bound to the primary keeps
+    // clear of the unbound top bar's zone).
+    let primary = state.primary_output_name();
     for record in &state.panel_surfaces {
         let live = state
             .layer_shell_state
@@ -256,9 +274,10 @@ fn output_requests(state: &State) -> Vec<OutputGroup> {
             LayerRequest::of(&record.surface),
             record.layer,
         );
-        match groups.iter_mut().find(|(k, _)| *k == record.output_name) {
+        let key = record.output_name.clone().or_else(|| primary.clone());
+        match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, list)) => list.push(entry),
-            None => groups.push((record.output_name.clone(), vec![entry])),
+            None => groups.push((key, vec![entry])),
         }
     }
     groups
@@ -640,9 +659,9 @@ impl State {
 
     /// What the layer surfaces on the primary output (and the unbound
     /// ones, which arrange against it) reserve along its edges:
-    /// [`reserved`]'s `(top, right, bottom, left)`. The GTK top bar's
-    /// zone is among them; a fixed Dash to Dock dock adds its own, which
-    /// maximized and tiled windows keep clear of.
+    /// [`reserved`]'s `(top, right, bottom, left)`. A fixed Dash to
+    /// Dock dock's zone is among them, which maximized and tiled
+    /// windows keep clear of.
     ///
     /// The top bar is left out: the work area keeps GNOME's strip under
     /// it ([`crate::windows::WORK_AREA_TOP`]) whatever its zone, so the
@@ -651,11 +670,9 @@ impl State {
     pub fn primary_reserved(&self) -> (i32, i32, i32, i32) {
         let primary = self.primary_output_name();
         let bar = |surface: &WlSurface| {
-            self.panel_surfaces.iter().any(|record| {
-                &record.surface == surface
-                    && (record.namespace == tuna_shell_control::GTK_PANEL_NAMESPACE
-                        || record.namespace == tuna_shell_control::PANEL_NAMESPACE)
-            })
+            self.panel_surfaces
+                .iter()
+                .any(|record| &record.surface == surface && is_top_bar_namespace(&record.namespace))
         };
         let reqs: Vec<LayerRequest> = output_requests(self)
             .into_iter()
@@ -667,9 +684,39 @@ impl State {
         reserved(&reqs)
     }
 
+    /// Every mapped layer surface (only the supervised shell may create
+    /// them, [`is_shell_peer`]) and the popups it opened from them (quick
+    /// settings, menus).
+    pub fn shell_layer_surfaces(&self) -> Vec<WlSurface> {
+        let mut surfaces = Vec::new();
+        for record in &self.panel_surfaces {
+            surfaces.push(record.surface.clone());
+            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&record.surface) {
+                surfaces.push(popup.wl_surface().clone());
+            }
+        }
+        surfaces
+    }
+
     /// The GTK dash surfaces with the output each is on (the primary's
     /// name for an unbound one): the docks Dash to Dock's intellihide
     /// watches.
+    pub fn dock_edges(&self) -> Vec<(WlSurface, Option<String>)> {
+        let primary = self.primary_output_name();
+        self.panel_surfaces
+            .iter()
+            .filter(|record| record.namespace == tuna_shell_control::DOCK_EDGE_NAMESPACE)
+            .map(|record| {
+                (
+                    record.surface.clone(),
+                    record.output_name.clone().or_else(|| primary.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// The GTK dash surfaces with the output each is on (the primary's
+    /// name for an unbound one).
     pub fn gtk_dashes(&self) -> Vec<(WlSurface, Option<String>)> {
         let primary = self.primary_output_name();
         self.panel_surfaces
@@ -709,9 +756,31 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{
-        front_to_back, hit_layer_rect, is_shell_peer, press_takes_keyboard, KeyboardInteractivity,
-        OVERVIEW_KEYBOARD_PRIORITY, OVERVIEW_KEYNAV_NAMESPACES,
+        front_to_back, hit_layer_rect, is_shell_peer, is_top_bar_namespace, press_takes_keyboard,
+        KeyboardInteractivity, OVERVIEW_KEYBOARD_PRIORITY, OVERVIEW_KEYNAV_NAMESPACES,
     };
+
+    #[test]
+    fn every_sessions_top_bar_is_a_top_bar() {
+        // The shell's two panels and GNOME Initial Setup's panel: each
+        // is its session's bar, whose zone the work area's strip
+        // already counts. The initial-setup panel was the one left
+        // out, which inset that session's maximized windows by the
+        // panel height a second time.
+        assert!(is_top_bar_namespace(
+            tuna_shell_control::GTK_PANEL_NAMESPACE
+        ));
+        assert!(is_top_bar_namespace(tuna_shell_control::PANEL_NAMESPACE));
+        assert!(is_top_bar_namespace(
+            tuna_shell_control::INITIAL_SETUP_PANEL_NAMESPACE
+        ));
+        // A dock reserves real work-area space; it is not a bar.
+        assert!(!is_top_bar_namespace(tuna_shell_control::DOCK_NAMESPACE));
+        assert!(!is_top_bar_namespace(tuna_shell_control::DASH_NAMESPACE));
+        assert!(!is_top_bar_namespace(
+            tuna_shell_control::OVERVIEW_NAMESPACE
+        ));
+    }
 
     #[test]
     fn ctrl_alt_tab_and_the_bar_it_focuses_hold_the_overview_keyboard_first() {

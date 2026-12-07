@@ -960,6 +960,17 @@ struct RemoteHeld {
     /// NotifyKeyboardKeysym presses: keysym to its key and the level
     /// modifier this grant pressed around it (evdev).
     keysyms: std::collections::HashMap<u32, (u32, Option<u32>)>,
+    /// Touch contacts this grant holds, by compositor slot.
+    touches: std::collections::HashSet<u32>,
+}
+
+/// A remote contact's compositor slot: a prefix no physical device
+/// reports, then the session, then the caller's slot, so two grants (or a
+/// grant and the touchscreen) never share a contact.
+fn remote_touch_slot(session_id: u64, slot: u32) -> u32 {
+    0x4000_0000
+        | (((session_id & 0x3fff) as u32) << 16)
+        | (slot & crate::mutter::remote_desktop::MAX_TOUCH_SLOT)
 }
 
 struct PendingScreenshotReply {
@@ -989,6 +1000,12 @@ pub struct Runtime {
     /// Dock dock unmaps, and intellihide keeps watching that rectangle
     /// so the dock comes back once windows leave it.
     dock_rects: std::collections::BTreeMap<String, Rectangle<i32, Logical>>,
+    /// Which windows the shell asked to blur behind as a whole.
+    blur_policy: crate::background_effect::WindowBlurPolicy,
+    /// Dash to Dock's pressure threshold the shell asked for (0: off), and
+    /// the barriers for backends without relative motion.
+    dock_pressure_threshold: u32,
+    dock_pressure: crate::dock_pressure::DockPressure,
     display: Display<State>,
     state: State,
     backend: Backend,
@@ -1931,6 +1948,9 @@ impl Runtime {
         let mut runtime = Runtime {
             layer_reserved: (0, 0, 0, 0),
             dock_rects: Default::default(),
+            blur_policy: Default::default(),
+            dock_pressure_threshold: 0,
+            dock_pressure: Default::default(),
             display,
             state,
             backend,
@@ -3331,6 +3351,20 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        // The active workspace's window clones as drawn this frame, also
+        // mid-transition, bottom to top (#1512: a held swipe keeps them
+        // in window stacking order).
+        let transition_previews: Vec<serde_json::Value> = transition_scene
+            .iter()
+            .flat_map(|l| l.previews.iter())
+            .filter(|p| p.active)
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "rect": [p.rect.loc.x, p.rect.loc.y, p.rect.size.w, p.rect.size.h],
+                })
+            })
+            .collect();
         let preview_close = {
             let (shown, hovered) = self.control.overview_previews();
             hovered
@@ -3457,6 +3491,13 @@ impl Runtime {
                     }),
                     // The committed ext-background-effect blur region,
                     // surface-local, as the client sent it (null: none).
+                    // Blurred behind as a whole at the shell's request
+                    // (Blur my Shell's applications).
+                    "blur_behind": self.blur_policy.blurs(app_of(w.id).as_deref()),
+                    "blur_style": {
+                        "radius": self.state.protocols.background_effects.style().radius,
+                        "brightness": self.state.protocols.background_effects.style().brightness,
+                    },
                     "blur_region": self.manager.surface_of(w.id)
                         .and_then(|s| crate::background_effect::blur_region(&s))
                         .map(|rects| rects.iter()
@@ -3465,6 +3506,7 @@ impl Runtime {
                 })
             }).collect::<Vec<_>>(),
             "previews": previews,
+            "transition_previews": transition_previews,
             // What the shell's preview chrome was last told: the hovered
             // preview, whose caption and close button it shows, and that
             // close button's rect (#1530).
@@ -5463,6 +5505,14 @@ impl Runtime {
                 },
             );
         }
+        if !held.touches.is_empty() {
+            for slot in held.touches {
+                self.manager
+                    .on_input(&mut self.state, ManagerInput::TouchUp { slot, time });
+            }
+            self.manager
+                .on_input(&mut self.state, ManagerInput::TouchFrame { time });
+        }
     }
 
     fn remote_input(
@@ -5488,6 +5538,7 @@ impl Runtime {
                 keys: Default::default(),
                 buttons: Default::default(),
                 keysyms: Default::default(),
+                touches: Default::default(),
             });
         let input = match input {
             RemoteInput::Key { evdev, pressed } => {
@@ -5564,8 +5615,46 @@ impl Runtime {
                 stop: crate::windows::AxisStop::NONE,
                 time,
             },
+            RemoteInput::TouchDown { slot, x, y } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.insert(slot) {
+                    return;
+                }
+                ManagerInput::TouchDown {
+                    slot,
+                    pos: (x, y).into(),
+                    time,
+                }
+            }
+            RemoteInput::TouchMotion { slot, x, y } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.contains(&slot) {
+                    return;
+                }
+                ManagerInput::TouchMotion {
+                    slot,
+                    pos: (x, y).into(),
+                    time,
+                }
+            }
+            RemoteInput::TouchUp { slot } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.remove(&slot) {
+                    return;
+                }
+                ManagerInput::TouchUp { slot, time }
+            }
         };
+        let touch = matches!(
+            input,
+            ManagerInput::TouchDown { .. }
+                | ManagerInput::TouchMotion { .. }
+                | ManagerInput::TouchUp { .. }
+        );
         self.on_manager_input(input);
+        if touch {
+            self.on_manager_input(ManagerInput::TouchFrame { time });
+        }
     }
 
     /// mutter's `notify_keyval` (meta-virtual-input-device-native.c):
@@ -6045,6 +6134,47 @@ impl Runtime {
                     .insert(output, Rectangle::new((*x, *y).into(), size));
             }
         }
+        // Hidden docks' edge strips are pointer barriers (Dash to Dock's
+        // pressure reveal): relative motion on DRM pushes past them, and
+        // elsewhere reaching one is the push.
+        let mut barriers = Vec::new();
+        for (surface, output) in self.state.dock_edges() {
+            let Some(output) = output else { continue };
+            let Some((_, (x, y), _)) = placed.iter().find(|(s, _, _)| *s == surface) else {
+                continue;
+            };
+            let Some(size) = crate::layer::placed_size(&self.state, &surface) else {
+                continue;
+            };
+            let rect = Rectangle::new((*x, *y).into(), size);
+            let screen = Rectangle::new(
+                self.state.loc_for_output(Some(&output)).into(),
+                self.state.size_for_output(Some(&output)),
+            );
+            if let Some(side) = crate::dock_pressure::side_of(rect, screen) {
+                barriers.push(crate::dock_pressure::Barrier { output, rect, side });
+            }
+        }
+        let threshold = self.dock_pressure_threshold;
+        let revealed: Vec<String> = match &mut self.backend {
+            #[cfg(feature = "drm")]
+            Backend::Drm(drm) => {
+                drm.set_dock_barriers(barriers, threshold);
+                drm.take_dock_pressure()
+            }
+            #[allow(unreachable_patterns)]
+            _ => {
+                self.dock_pressure.set(barriers, threshold);
+                self.dock_pressure
+                    .reached(self.manager.pointer_pos())
+                    .into_iter()
+                    .collect()
+            }
+        };
+        for output in revealed {
+            eprintln!("tuna-compositor: dock pressure on {output}");
+            self.control.push_dock_pressure(output);
+        }
         // An output that went away takes its dock with it.
         let outputs: Vec<String> = self
             .state
@@ -6297,6 +6427,8 @@ impl Runtime {
             self.auth.next_deadline(),
             // A pending launch's startup sequence timing out (#1193).
             self.state.startup.next_deadline(),
+            // The held OSK delete key's next deletion (#1201).
+            self.osk_delete_deadline(),
             // An owed frame held to the display rate (#1542).
             paced,
         ]
@@ -6655,6 +6787,25 @@ impl Runtime {
         }
         if let Some(click) = outcome.dwell_click {
             self.set_dwell_click_type(click);
+        }
+        if let Some((sigma, brightness)) = outcome.blur_style {
+            let style = crate::background_effect::BlurStyle::from_wire(sigma, brightness);
+            eprintln!(
+                "tuna-compositor: blur style: radius {} brightness {}",
+                style.radius, style.brightness
+            );
+            self.state.protocols.background_effects.set_style(style);
+        }
+        if let Some(threshold) = outcome.dock_pressure {
+            eprintln!("tuna-compositor: dock pressure threshold {threshold}");
+            self.dock_pressure_threshold = threshold;
+        }
+        if let Some(policy) = outcome.blur_windows {
+            eprintln!(
+                "tuna-compositor: blur behind windows: apps {:?} all {} except {:?}",
+                policy.apps, policy.all, policy.except
+            );
+            self.blur_policy = policy;
         }
         if let Some((grayscale, fade)) = outcome.wellbeing_effects {
             self.wellbeing_effects.set(
@@ -7076,6 +7227,16 @@ impl Runtime {
         self.publish_panel_proximity();
         crate::grid_trace::stage(&self.state, "publish_panel_proximity");
         self.publish_dock_overlap();
+        let blurred = self.manager.blurred_windows(&self.blur_policy);
+        self.state
+            .protocols
+            .background_effects
+            .set_blurred_windows(blurred);
+        let shell = self.state.shell_layer_surfaces();
+        self.state
+            .protocols
+            .background_effects
+            .set_shell_surfaces(shell);
         self.publish_window_attention();
         if !idle
             || arrived
@@ -9190,6 +9351,7 @@ impl Scene {
         if blurred.is_empty() {
             return self;
         }
+        let style = state.protocols.background_effects.style();
         for (index, element) in self.elements.iter().enumerate() {
             let Some(surface) = blurred.iter().find(|b| b.id == *element.id()) else {
                 continue;
@@ -9202,11 +9364,17 @@ impl Scene {
             let sx = f64::from(geometry.size.w) / f64::from(surface.size.w);
             let sy = f64::from(geometry.size.h) / f64::from(surface.size.h);
             let rects = crate::background_blur::frame_rects(&surface.rects, geometry, sx, sy);
+            let (radius, brightness) = if surface.styled {
+                (style.radius, style.brightness)
+            } else {
+                (crate::background_blur::BLUR_RADIUS, 1.0)
+            };
             let behind = crate::background_blur::Behind {
                 index,
                 rects,
-                radius: (crate::background_blur::BLUR_RADIUS * sx.max(sy)) as f32,
+                radius: (radius * sx.max(sy)) as f32,
                 alpha: element.alpha(),
+                brightness,
             };
             let Some(sample) = behind.sample() else {
                 continue;
@@ -10288,6 +10456,7 @@ fn draw_slots(
                     &under,
                     blur.radius,
                     blur.alpha,
+                    blur.brightness,
                     output,
                 )?;
             }

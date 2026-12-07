@@ -368,6 +368,10 @@ pub struct Prefs {
     pub shift_middle_click_action: ClickAction,
     pub scroll_action: ScrollAction,
     pub indicator: IndicatorStyle,
+    pub require_pressure: bool,
+    /// `pressure-threshold`, logical pixels.
+    pub pressure_threshold: u32,
+    pub multi_monitor: bool,
 }
 
 impl Default for Prefs {
@@ -402,6 +406,9 @@ impl Default for Prefs {
             shift_middle_click_action: ClickAction::Launch,
             scroll_action: ScrollAction::DoNothing,
             indicator: IndicatorStyle::Default,
+            require_pressure: true,
+            pressure_threshold: 100,
+            multi_monitor: false,
         }
     }
 }
@@ -499,6 +506,16 @@ impl Prefs {
             nick("scroll-action").map_or(defaults.scroll_action, |n| ScrollAction::from_nick(&n));
         prefs.indicator = nick("running-indicator-style")
             .map_or(defaults.indicator, |n| IndicatorStyle::from_nick(&n));
+        prefs.require_pressure = flag("require-pressure-to-show", defaults.require_pressure);
+        if has("pressure-threshold") {
+            let threshold = settings.double("pressure-threshold");
+            prefs.pressure_threshold = if threshold.is_finite() {
+                threshold.clamp(1.0, 2000.0).round() as u32
+            } else {
+                defaults.pressure_threshold
+            };
+        }
+        prefs.multi_monitor = flag("multi-monitor", defaults.multi_monitor);
         prefs
     }
 }
@@ -597,6 +614,47 @@ pub fn wants_shown(prefs: Prefs, now: Conditions) -> bool {
         return !now.overlap.dodges(prefs.intellihide_mode);
     }
     !prefs.autohide
+}
+
+/// The threshold the compositor's barrier takes (`SetDockPressure`): the
+/// pressure in logical pixels while the dock asks for it, else 0 (the
+/// strip reveals on rest, after `show-delay`).
+pub fn pressure_threshold(prefs: Prefs) -> u32 {
+    if prefs.enabled && prefs.autohide && prefs.require_pressure {
+        prefs.pressure_threshold.max(1)
+    } else {
+        0
+    }
+}
+
+/// The outputs that get a dock, primary first: every one with
+/// `multi-monitor`, else the one `preferred-monitor-by-connector` names
+/// (`primary`, or a connector that is not connected, is the primary).
+/// `outputs` are `(connector, primary)`.
+pub fn dock_outputs(multi: bool, preferred: &str, outputs: &[(String, bool)]) -> Vec<String> {
+    let primary = outputs
+        .iter()
+        .find(|(_, p)| *p)
+        .or(outputs.first())
+        .map(|(name, _)| name.clone());
+    let Some(primary) = primary else {
+        return Vec::new();
+    };
+    if multi {
+        let mut all = vec![primary.clone()];
+        all.extend(
+            outputs
+                .iter()
+                .map(|(n, _)| n.clone())
+                .filter(|n| *n != primary),
+        );
+        return all;
+    }
+    if preferred != "primary" && outputs.iter().any(|(n, _)| n == preferred) {
+        vec![preferred.to_owned()]
+    } else {
+        vec![primary]
+    }
 }
 
 /// Whether the edge strip of a hidden dock reveals it: with autohide on
@@ -822,6 +880,16 @@ pub fn mark_running(
     }
 }
 
+/// The least opacity the dock is drawn at while fading: GTK attaches no
+/// new buffer to a window that draws nothing at all.
+const FADE_FLOOR: f64 = 0.02;
+
+/// Ease-out-quad, Clutter's `EASE_OUT_QUAD`.
+pub fn fade_curve(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * (2.0 - t)
+}
+
 /// Whether an item's app menu is open under `widget` (app_menu.rs marks
 /// its tile `menu-open`).
 fn menu_open(widget: &gtk::Widget) -> bool {
@@ -878,6 +946,13 @@ pub struct Dock {
     /// these do not count as focused (a click on the app raises it again
     /// rather than minimizing it twice).
     minimized: RefCell<Vec<u64>>,
+    /// The fade in flight: a newer one stops an older one.
+    fade_generation: Rc<Cell<u64>>,
+    /// The compositor reported a push past the hidden dock's edge.
+    pressed: Cell<bool>,
+    /// The output this dock is bound to (`None`: the compositor's
+    /// primary).
+    monitor: RefCell<Option<gtk::gdk::Monitor>>,
 }
 
 impl Dock {
@@ -914,6 +989,9 @@ impl Dock {
             place_watch: RefCell::new(None),
             on_places: RefCell::new(None),
             minimized: RefCell::default(),
+            fade_generation: Rc::default(),
+            pressed: Cell::new(false),
+            monitor: RefCell::new(None),
         });
         dock.prefs
             .set(Prefs::read(dock.settings.as_ref(), dock.shell.as_ref()));
@@ -1103,6 +1181,10 @@ impl Dock {
         } else {
             &self.on_dock
         };
+        // A pressure reveal holds until the pointer leaves the dock.
+        if !on_edge && !inside {
+            self.pressed.set(false);
+        }
         if cell.replace(inside) != inside {
             self.update();
         }
@@ -1110,15 +1192,72 @@ impl Dock {
 
     /// The report for the output the dock is on: its monitor's connector,
     /// else the one report there is.
-    fn overlap(&self) -> Overlap {
-        let overlaps = self.overlaps.borrow();
-        let connector = [&self.window, &self.edge]
+    /// The connector of the output the dock is on: the one it is bound
+    /// to, else where its surface lies.
+    pub fn connector(&self) -> Option<String> {
+        if let Some(monitor) = self.monitor.borrow().as_ref() {
+            return monitor.connector().map(|c| c.to_string());
+        }
+        [&self.window, &self.edge]
             .into_iter()
             .filter_map(|window| window.surface())
             .find_map(|surface| {
                 gtk::prelude::WidgetExt::display(&self.window).monitor_at_surface(&surface)
             })
-            .and_then(|monitor| monitor.connector());
+            .and_then(|monitor| monitor.connector())
+            .map(|c| c.to_string())
+    }
+
+    /// Bind the dock (and its edge strip) to `monitor` (`None`: the
+    /// compositor's primary).
+    pub fn set_monitor(&self, monitor: Option<&gtk::gdk::Monitor>) {
+        let same = self.monitor.borrow().as_ref() == monitor;
+        if same {
+            return;
+        }
+        *self.monitor.borrow_mut() = monitor.cloned();
+        self.window.set_monitor(monitor);
+        self.edge.set_monitor(monitor);
+    }
+
+    /// `preferred-monitor-by-connector`: the connector the dock goes on
+    /// without `multi-monitor` (`primary`, the default, is the primary).
+    pub fn preferred_connector(&self) -> String {
+        self.settings
+            .as_ref()
+            .filter(|s| {
+                s.settings_schema()
+                    .is_some_and(|schema| schema.has_key("preferred-monitor-by-connector"))
+            })
+            .map_or_else(
+                || "primary".to_owned(),
+                |s| s.string("preferred-monitor-by-connector").to_string(),
+            )
+    }
+
+    /// A dock on an output that went away: its edge strip goes too.
+    pub fn retire(&self) {
+        self.edge.destroy();
+        if let Some((_, id)) = self.pending.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// The compositor's `DockPressure` for `output`: a push past the
+    /// hidden dock's edge reveals it.
+    pub fn pressure(&self, output: &str) {
+        let mine = self.connector();
+        if mine.as_deref().is_some_and(|c| c != output) {
+            return;
+        }
+        trace(format_args!("pressure on {output}"));
+        self.pressed.set(true);
+        self.update();
+    }
+
+    fn overlap(&self) -> Overlap {
+        let overlaps = self.overlaps.borrow();
+        let connector = self.connector();
         connector
             .and_then(|c| overlaps.get(c.as_str()).copied())
             .or_else(|| {
@@ -1137,8 +1276,15 @@ impl Dock {
         Conditions {
             overview: self.overview.get(),
             overlap,
-            // The edge strip counts only while it reveals.
-            hovered: self.on_dock.get() || (self.on_edge.get() && edge_reveals(prefs, overlap)),
+            // The edge strip counts only while it reveals: on rest, or
+            // once the compositor reports enough pressure past it.
+            hovered: self.on_dock.get()
+                || (edge_reveals(prefs, overlap)
+                    && if pressure_threshold(prefs) > 0 {
+                        self.pressed.get()
+                    } else {
+                        self.on_edge.get()
+                    }),
             held: menu_open(self.window.upcast_ref()),
         }
     }
@@ -1238,23 +1384,101 @@ impl Dock {
 
     fn apply(&self, shown: bool) {
         self.shown.set(Some(shown));
+        let animate = !self.overview.get();
         if shown {
-            self.window.present();
+            let was_visible = self.window.is_visible();
             self.edge.set_visible(false);
             self.on_edge.set(false);
+            if !was_visible {
+                // GTK attaches no buffer to a window that draws nothing:
+                // fade in from barely there.
+                self.set_opacity(FADE_FLOOR);
+            }
+            self.window.present();
+            self.fade(true, animate, |_| {});
         } else {
             let size = (self.window.width(), self.window.height());
             if size.0 > 0 && size.1 > 0 {
                 self.last_size.set(size);
             }
-            self.window.set_visible(false);
             self.on_dock.set(false);
-            self.sync_edge();
+            self.pressed.set(false);
+            // Unmapped once faded out, unless it was shown again meanwhile.
+            self.fade(false, animate, |dock| {
+                if dock.shown.get() == Some(false) {
+                    dock.window.set_visible(false);
+                    dock.set_opacity(1.0);
+                    dock.sync_edge();
+                }
+            });
         }
         eprintln!(
             "tuna-shell-gtk: dock {}",
             if shown { "shown" } else { "hidden" }
         );
+    }
+
+    fn set_opacity(&self, opacity: f64) {
+        if let Some(content) = self.window.child() {
+            content.set_opacity(opacity);
+        }
+    }
+
+    /// Fade the dock in or out over `animation-time`, ease-out-quad
+    /// (Dash to Dock animates over it), from the opacity drawn now; at
+    /// once with animations off or `animate` false. A fade, so reduced
+    /// motion keeps it. `done` runs when it lands.
+    fn fade(&self, shown: bool, animate: bool, done: impl FnOnce(&Self) + 'static) {
+        let generation = self.fade_generation.get() + 1;
+        self.fade_generation.set(generation);
+        let to = if shown { 1.0 } else { 0.0 };
+        let from = self.window.child().map_or(to, |c| c.opacity());
+        let policy = crate::motion::current();
+        let ms = if animate && policy.allows_fades() {
+            f64::from(self.prefs.get().animation_ms) * f64::from(policy.slowdown_milli) / 1000.0
+        } else {
+            0.0
+        };
+        let what = if shown { "show" } else { "hide" };
+        trace(format_args!(
+            "fade {what} start from={from:.2} ms={}",
+            ms.round()
+        ));
+        if ms <= 0.0 || (from - to).abs() < 1e-3 {
+            self.set_opacity(if shown { 1.0 } else { from.max(FADE_FLOOR) });
+            trace(format_args!("fade {what} settle"));
+            done(self);
+            return;
+        }
+        let weak = self.me.clone();
+        let current = self.fade_generation.clone();
+        let start = Cell::new(None::<i64>);
+        let done = RefCell::new(Some(done));
+        self.window.add_tick_callback(move |_, _| {
+            if current.get() != generation {
+                return gtk::glib::ControlFlow::Break;
+            }
+            let Some(dock) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            // Wall time: the frame clock's time holds still between
+            // presented frames.
+            let now = gtk::glib::monotonic_time();
+            let begun = start.get().unwrap_or(now);
+            start.set(Some(begun));
+            let t = ((now - begun) as f64 / 1000.0 / ms).clamp(0.0, 1.0);
+            let opacity = (from + (to - from) * fade_curve(t)).max(FADE_FLOOR);
+            dock.set_opacity(opacity);
+            if t < 1.0 {
+                trace(format_args!("fade {what} frame opacity={opacity:.2}"));
+                return gtk::glib::ControlFlow::Continue;
+            }
+            trace(format_args!("fade {what} settle"));
+            if let Some(done) = done.borrow_mut().take() {
+                done(&dock);
+            }
+            gtk::glib::ControlFlow::Break
+        });
     }
 
     /// Map the edge strip of a hidden dock where the edge reveals it, as
@@ -1393,6 +1617,9 @@ mod tests {
         shift_middle_click_action: ClickAction::Launch,
         scroll_action: ScrollAction::DoNothing,
         indicator: IndicatorStyle::Default,
+        require_pressure: true,
+        pressure_threshold: 100,
+        multi_monitor: false,
     };
     const OVER_FOCUSED: Overlap = Overlap {
         any: true,
@@ -1586,6 +1813,58 @@ mod tests {
             surface_origin(monitor, (400, 80), Position::Top, false),
             (2360, 32)
         );
+    }
+
+    #[test]
+    fn docks_go_on_every_output_or_the_preferred_one() {
+        let outputs = vec![
+            ("eDP-1".to_owned(), true),
+            ("DP-1".to_owned(), false),
+            ("HDMI-A-1".to_owned(), false),
+        ];
+        assert_eq!(dock_outputs(false, "primary", &outputs), ["eDP-1"]);
+        assert_eq!(dock_outputs(false, "DP-1", &outputs), ["DP-1"]);
+        // A connector that is not plugged in falls back to the primary.
+        assert_eq!(dock_outputs(false, "DP-9", &outputs), ["eDP-1"]);
+        assert_eq!(
+            dock_outputs(true, "DP-1", &outputs),
+            ["eDP-1", "DP-1", "HDMI-A-1"]
+        );
+        assert!(dock_outputs(true, "primary", &[]).is_empty());
+    }
+
+    #[test]
+    fn the_barrier_takes_the_threshold_only_while_pressure_is_asked() {
+        assert_eq!(pressure_threshold(ON), 100);
+        assert_eq!(
+            pressure_threshold(Prefs {
+                require_pressure: false,
+                ..ON
+            }),
+            0
+        );
+        assert_eq!(
+            pressure_threshold(Prefs {
+                autohide: false,
+                ..ON
+            }),
+            0
+        );
+        assert_eq!(
+            pressure_threshold(Prefs {
+                enabled: false,
+                ..ON
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn the_fade_eases_out_quad() {
+        assert_eq!(fade_curve(0.0), 0.0);
+        assert_eq!(fade_curve(0.5), 0.75);
+        assert_eq!(fade_curve(1.0), 1.0);
+        assert_eq!(fade_curve(3.0), 1.0);
     }
 
     #[test]
@@ -1823,6 +2102,8 @@ mod tests {
             ("shift-middle-click-action", "s", "'launch'"),
             ("scroll-action", "s", "'do-nothing'"),
             ("running-indicator-style", "s", "'DEFAULT'"),
+            ("multi-monitor", "b", "false"),
+            ("preferred-monitor-by-connector", "s", "'primary'"),
         ];
         for (name, ty, default) in upstream {
             assert!(schema.has_key(name), "{name}");

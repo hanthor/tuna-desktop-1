@@ -261,6 +261,23 @@ a click on the banner must focus the window and withdraw the notification, and
 after a second refusal a click on the window itself must withdraw it too.
 `window-attention.png` in DIR shows the banner.
 
+`scripts/tuna-gtk-shell-proof --gtk-notifications-only --artifacts DIR` runs
+the org.gtk.Notifications gates (#1531, GNOME 51's GtkNotificationDaemon).
+The shell must own the name (G-GTK-NOTIFY-OWNER) and refuse an app id with
+no `.desktop` file with `org.gtk.Notifications.Error.InvalidApp`
+(G-GTK-NOTIFY-INVALID). A host GApplication's `g_application_send_notification`
+must show under the app's name, and a pointer click on the banner must reach
+the app as `app.open(42)` with an activation token (G-GTK-NOTIFY-GAPP). A
+sandboxed app (bubblewrap with `/.flatpak-info`, as Flatpak runs it; on
+Ubuntu 24.04 through Flatpak's AppArmor profile) sends through the installed
+xdg-desktop-portal, whose GTK backend forwards it to org.gtk.Notifications;
+a pointer click on its Reply button must reach the app as
+`app.reply("thread-7")` (G-GTK-NOTIFY-PORTAL). What
+xdg-desktop-portal-gnome 51 forwards, a button naming no `app.` action, must
+come back as `ActionInvoked`, and `RemoveNotification` must take a
+notification away (G-GTK-NOTIFY-INVOKED). Needs `bubblewrap` and `flatpak`.
+`gtk-notify-portal.png` in DIR shows the expanded portal banner.
+
 `scripts/tuna-gtk-shell-proof --window-leak-only --artifacts DIR` runs
 G-WINDOW-LEAK (#1088): after five warm-up windows, 100 libadwaita windows
 (`TUNA_WINDOW_LEAK_WINDOWS` sets the count) are opened and closed, odd ones
@@ -403,6 +420,25 @@ menu's gates alone, the same functions the full GTK proof calls
 wall clock's next minute to see the world clocks tick. The Weather card is
 fed from `TUNA_WEATHER_FIXTURE`, so the slice needs no network.
 
+`scripts/tuna-gtk-shell-proof --blur-apps-only --artifacts DIR` maps a
+window of one-pixel stripes and over it a 15%-white translucent window
+under Blueshell's app id that asks for no blur region, then measures the
+mean step between neighbouring pixels inside and beside it
+(`scripts/lib/tuna-blur-apps-proof.sh`): G-BLUR-APPS-OFF (sharp with the
+shell blur off), G-BLUR-APPS (blurred, under 16, once
+`org.tuna.shell.blur enabled` is set, and sharp beside it),
+G-BLUR-APPS-LIST (sharp off the whitelist, blurred with `enable-all`,
+sharp again when blacklisted) and G-BLUR-STYLE (Blur my Shell's
+`brightness` 0.5 darkens the blurred backdrop by more than 30 grey levels;
+`sigma` 30 blurs with radius 60).
+
+`scripts/tuna-dock-monitors-proof --out DIR` (hotplug lane; Linux 6.19+
+vkms configfs, sudo) runs the dock on real DRM outputs with the hotplug
+lane's hardware: D-DOCK-PRIMARY, D-DOCK-PREFERRED, D-DOCK-MULTI and
+D-DOCK-PRESSURE (a uinput relative mouse pushes 16 px, which leaves the
+dock hidden, then past the 100 px threshold, which reveals it through the
+compositor's barrier).
+
 `scripts/tuna-gtk-shell-proof --dock-only --artifacts DIR` runs Tuna's
 built-in Dash to Dock gates (`scripts/lib/tuna-dock-proof.sh`,
 [dock-and-blur.md](dock-and-blur.md)), each step a live `gsettings` change
@@ -418,7 +454,9 @@ thickness), G-DOCK-CLICK (with two windows of one app, `cycle-windows`
 moves the focus between them and `minimize` minimizes both, the next click
 raising one), G-DOCK-SCROLL (`switch-workspace` over the dock),
 G-DOCK-INDICATOR (`DOTS` marks two windows) and G-DOCK-PLACES (Trash, and
-Show Apps first).
+Show Apps first) and G-DOCK-ANIMATION (with animations on, a dodging
+window fades the dock out over `animation-time` 0.4 s with intermediate
+frames and back in; off, it hides at once).
 
 `scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts DIR` runs
 GNOME 51's top bar and dash checks (`scripts/lib/tuna-panel-dash-proof.sh`,
