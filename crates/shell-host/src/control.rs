@@ -180,6 +180,8 @@ pub enum Handled {
     /// Whether a window reaches the GTK top bar (0.63): the opt-in shell
     /// blur turns the bar opaque while it holds.
     WindowNearPanel(bool),
+    /// An overview window drag started or ended (0.67): the dash fades.
+    OverviewWindowDrag(bool),
     /// A window's attention flags changed (0.64): mutter's
     /// `demands-attention` and `urgent`, for gnome-shell's "“%s” is
     /// ready" notification.
@@ -188,7 +190,7 @@ pub enum Handled {
         demands_attention: bool,
         urgent: bool,
     },
-    /// Which windows reach the dock on `output` (0.67), for Dash to
+    /// Which windows reach the dock on `output` (0.70), for Dash to
     /// Dock's intellihide.
     DockOverlap {
         output: String,
@@ -197,7 +199,7 @@ pub enum Handled {
         maximized: bool,
         fullscreen: bool,
     },
-    /// A push past the hidden dock's edge on `output` reveals it (0.70).
+    /// A push past the hidden dock's edge on `output` reveals it (0.73).
     DockPressure {
         output: String,
     },
@@ -1439,6 +1441,7 @@ impl ControlClient {
             }),
             Message::HideInputPanel => Ok(Handled::HideInputPanel),
             Message::WindowNearPanel { near } => Ok(Handled::WindowNearPanel(near)),
+            Message::OverviewWindowDrag { dragging } => Ok(Handled::OverviewWindowDrag(dragging)),
             Message::DockPressure { output } => Ok(Handled::DockPressure { output }),
             Message::DockOverlap {
                 output,
@@ -1764,6 +1767,7 @@ fn message_label(msg: &Message) -> &'static str {
         Message::HideInputPanel => "HideInputPanel",
         Message::WindowNearPanel { .. } => "WindowNearPanel",
         Message::WindowAttention { .. } => "WindowAttention",
+        Message::OverviewWindowDrag { .. } => "OverviewWindowDrag",
         Message::DockOverlap { .. } => "DockOverlap",
         Message::DockPressure { .. } => "DockPressure",
         Message::PointerTimeout { .. } => "PointerTimeout",
@@ -2359,6 +2363,24 @@ mod tests {
             }
         );
         assert_eq!(client.poll().expect("hide"), Handled::HideInputPanel);
+        assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
+    }
+
+    #[test]
+    fn overview_window_drag_reaches_the_shell_without_moving_the_revision() {
+        let (mut client, mut peer) = handshook();
+        server_write(&mut peer, &snapshot_rev7());
+        client.poll().expect("snapshot");
+        server_write(&mut peer, &Message::OverviewWindowDrag { dragging: true });
+        server_write(&mut peer, &Message::OverviewWindowDrag { dragging: false });
+        assert_eq!(
+            client.poll().expect("drag"),
+            Handled::OverviewWindowDrag(true)
+        );
+        assert_eq!(
+            client.poll().expect("end"),
+            Handled::OverviewWindowDrag(false)
+        );
         assert_eq!(client.revision(), Some(7), "UI messages keep the revision");
     }
 
