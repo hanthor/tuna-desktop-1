@@ -6083,7 +6083,7 @@ impl Runtime {
             }
         }
         let threshold = self.dock_pressure_threshold;
-        let revealed = match &mut self.backend {
+        let revealed: Vec<String> = match &mut self.backend {
             #[cfg(feature = "drm")]
             Backend::Drm(drm) => {
                 drm.set_dock_barriers(barriers, threshold);
