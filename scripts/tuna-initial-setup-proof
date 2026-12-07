@@ -636,7 +636,15 @@ while True:
                 pass
         for log in logs:
             log.close()
-        shutil.rmtree(runtime, ignore_errors=True)
+        try:
+            shutil.rmtree(runtime, ignore_errors=True)
+        except OSError as error:
+            # The gates have already reported, so removing the runtime tree
+            # is best-effort. ignore_errors does not cover errors raised
+            # inside rmtree's fd traversal (os.path.samestat aborted with
+            # ECONNABORTED on a dying mount in CI), so guard the call itself
+            # and let the step keep the gates' verdict.
+            print(f"tuna-initial-setup-proof: warning: could not remove {runtime}: {error}", flush=True)
     return 0
 
 
