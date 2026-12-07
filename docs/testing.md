@@ -320,6 +320,16 @@ and input-method focus, `show_input_panel` opens it again, and
 `set_available_actions` with `none` raises `invalid_action`, as Mutter 51's
 `text_input_commit_state` and GNOME's keyboard do.
 
+`scripts/tuna-gtk-shell-proof --inhibit-portal-only --artifacts DIR` runs
+G-INHIBIT-PORTAL (#1532): the installed xdg-desktop-portal-gtk, started
+once org.gnome.SessionManager and org.gnome.ScreenSaver have owners, takes
+a logout and suspend inhibit for an app with an id
+(`scripts/lib/tuna-inhibit-portal-client.py`, as the portal frontend calls
+it). The inhibit must reach the session manager (`InhibitedActions` 5, the
+app's inhibitor listed), take a weak logind `shutdown:sleep` inhibitor from
+the logind stub, be listed by the logout and power-off dialogs, and go away,
+weak inhibitor included, when the app closes its request.
+
 `scripts/tuna-gtk-shell-proof --preview-close-only --artifacts DIR` runs
 G-OV-CLOSE (#1530): with a Wayland window, an XWayland `xev` and a window
 with unsaved changes (`scripts/lib/tuna-test-window.py` with
