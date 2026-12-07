@@ -80,7 +80,7 @@ dock is on, as Dash to Dock's does.
 ### How it works
 
 - The compositor reports, for each output with a dash surface, which
-  windows overlap it (`Message::DockOverlap`, control protocol 0.67): any
+  windows overlap it (`Message::DockOverlap`, control protocol 0.70): any
   normal window or dialog on the active workspace, one of the focused
   window's app, a maximized or fullscreen one, and whether a fullscreen
   window covers the output (`WindowManager::dock_overlap`).
