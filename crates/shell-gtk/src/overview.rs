@@ -2433,7 +2433,6 @@ impl OverviewUi {
     fn sync_mirrors(&self, items: &[MirrorItem], icon: i32, show_apps: bool) {
         let prefs = self.dock.prefs();
         let outputs = self.actions.outputs();
-        *self.dock_outputs.borrow_mut() = outputs.clone();
         let targets = if prefs.enabled {
             crate::dock::dock_outputs(
                 prefs.multi_monitor,
@@ -2449,6 +2448,15 @@ impl OverviewUi {
             (0..monitors.n_items())
                 .filter_map(|i| monitors.item(i).and_downcast::<gtk::gdk::Monitor>())
                 .find(|m| m.connector().as_deref() == Some(connector))
+        };
+        // The compositor can report a plugged output before GTK has its
+        // monitor. Until every target has one, keep the outputs unrecorded
+        // so the next refresh places the docks again.
+        let resolved = targets.iter().all(|c| monitor(c).is_some());
+        *self.dock_outputs.borrow_mut() = if resolved {
+            outputs.clone()
+        } else {
+            Vec::new()
         };
         // The dash goes where the first target is; unbound (the
         // compositor's primary) when that output is not known yet.
