@@ -2570,7 +2570,7 @@ impl OverviewUi {
     fn new_mirror(&self, connector: &str, monitor: &gtk::gdk::Monitor) -> Mirror {
         let window = layer_window(
             &self.app,
-            tuna_shell_control::GTK_DASH_NAMESPACE,
+            tuna_shell_control::DASH_NAMESPACE,
             "tuna-overview-dash",
         );
         window.set_keyboard_mode(KeyboardMode::None);
