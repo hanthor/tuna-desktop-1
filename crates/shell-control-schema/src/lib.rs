@@ -293,9 +293,15 @@ impl ProtocolVersion {
     /// text) and the `OskInput::Delete` variant (`toggleDelete`: the
     /// compositor deletes character by character, then word by word).
     /// Positional postcard peers must ship together.
+    /// `0.69` appends GNOME's
+    /// remaining window-manager key actions to `WindowAction`
+    /// (`ToggleFullscreen`, `Raise`, `Lower`, `RaiseOrLower`,
+    /// `MaximizeVertically`, `MaximizeHorizontally`, `MoveToMonitor`,
+    /// `MoveTo` and `ToggleShowDesktop`). Positional postcard peers must
+    /// ship together.
     pub const CURRENT: Self = Self {
         major: 0,
-        minor: 68,
+        minor: 69,
     };
 
     /// Build a version explicitly (handy for `Hello` probes in tests).
@@ -997,6 +1003,59 @@ pub enum WindowAction {
     ToggleTiledLeft,
     /// Tile the right half, or untile (`toggle-tiled-right`).
     ToggleTiledRight,
+    /// Fullscreen, or leave fullscreen (`toggle-fullscreen`).
+    ToggleFullscreen,
+    /// Raise above the other windows (`raise`).
+    Raise,
+    /// Lower below the other windows (`lower`).
+    Lower,
+    /// Lower when nothing overlapping is above it, else raise
+    /// (`raise-or-lower`).
+    RaiseOrLower,
+    /// Fill the work area's height, or go back (`maximize-vertically`).
+    MaximizeVertically,
+    /// Fill the work area's width, or go back (`maximize-horizontally`).
+    MaximizeHorizontally,
+    /// Move to the neighbouring monitor that way (`move-to-monitor-*`).
+    MoveToMonitor {
+        /// Which way.
+        direction: Direction,
+    },
+    /// Move to a corner, side or the centre of the work area
+    /// (`move-to-corner-*`, `move-to-side-*`, `move-to-center`).
+    MoveTo {
+        /// Where.
+        place: WindowPlace,
+    },
+    /// Show the desktop, or bring back what that hid (`show-desktop`).
+    /// Not per window: the window id is ignored, and it applies with no
+    /// window at all.
+    ToggleShowDesktop,
+}
+
+/// A direction on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Where `move-to-corner-*`, `move-to-side-*` and `move-to-center` put a
+/// window in its work area (mutter's `handle_move_to_corner_*`,
+/// `handle_move_to_side_*` and `handle_move_to_center`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowPlace {
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+    North,
+    South,
+    East,
+    West,
+    Center,
 }
 
 /// Grabbed accelerators held at once.
@@ -3095,11 +3154,11 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_0_68() {
-        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 68));
-        // A 0.67 shell still negotiates; a newer minor does not.
-        assert!(ProtocolVersion::new(0, 67).is_compatible_with(&CURRENT_VERSION));
-        assert!(!ProtocolVersion::new(0, 69).is_compatible_with(&CURRENT_VERSION));
+    fn current_version_is_0_69() {
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 69));
+        // A 0.68 shell still negotiates; a newer minor does not.
+        assert!(ProtocolVersion::new(0, 68).is_compatible_with(&CURRENT_VERSION));
+        assert!(!ProtocolVersion::new(0, 70).is_compatible_with(&CURRENT_VERSION));
     }
 
     fn remote_access_handle(targets: Vec<RemoteAccessTarget>) -> RemoteAccessHandle {

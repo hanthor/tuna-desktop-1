@@ -125,6 +125,11 @@ before decoding.
   shell-to-compositor `OskInput::Delete { enabled }` is
   `KeyboardController.toggleDelete`. The compositor refuses it from a
   shell with an older minor.
+- Window-manager keys (0.69): `WindowAction` gains
+  `ToggleFullscreen`, `Raise`, `Lower`, `RaiseOrLower`,
+  `MaximizeVertically`, `MaximizeHorizontally`, `MoveToMonitor`,
+  `MoveTo` and `ToggleShowDesktop` (window id ignored), GNOME 51's
+  remaining `org.gnome.desktop.wm.keybindings` actions.
 - Messages: `Message`, `StateOp`, `CommandKind`, `CommandStatus`,
   `ErrorKind`.
 - State types: `WindowInfo`, `WorkspaceInfo`, `OutputInfo`, `PreviewInfo`,
