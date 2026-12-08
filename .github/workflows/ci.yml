@@ -71,6 +71,10 @@ jobs:
           CI_ROUND_ROBIN_SIZE: ${{ vars.CI_ROUND_ROBIN_SIZE }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          # Set only for a pull request in a GitHub stack (docs/ci-runners.md).
+          STACK_POSITION: ${{ github.event.pull_request.stack.position }}
+          STACK_SIZE: ${{ github.event.pull_request.stack.size }}
+          STACK_BASE_SHA: ${{ github.event.pull_request.stack.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -83,6 +87,19 @@ jobs:
           # Ask for the pull request's current state instead.
           if [ "$DRAFT" = true ]; then
             DRAFT=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .draft) || DRAFT=true
+          fi
+          # A pull request in a GitHub stack: only the top one, which holds
+          # every change below it, runs proof lanes, chosen from the diff
+          # against the stack's base (main), not against the branch below.
+          # The others run check alone, as a draft does: merging a stack
+          # needs each pull request's ci-gate, and the merge queue and the
+          # push to main still prove what lands.
+          if [ -n "$STACK_SIZE" ]; then
+            if [ "$STACK_POSITION" -lt "$STACK_SIZE" ]; then
+              echo "Stacked pull request $STACK_POSITION of $STACK_SIZE: proof lanes run on the top one" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              DRAFT=true
+            fi
+            BASE_SHA=$STACK_BASE_SHA
           fi
           # The selector also prints the marlin-vm legs (vm_matrix): a pull
           # request runs the primary lifecycle leg (whose assertions carry the
