@@ -4392,6 +4392,7 @@ fn build(app: &adw::Application) {
         };
         let chrome_apps = apps.clone();
         let shell_rc = shell.clone();
+        let blur_windows_sent: Rc<RefCell<Option<(u64, blur::WindowBlur)>>> = Rc::default();
         let activities_button = activities.clone();
         let last_frames: RefCell<Vec<tuna_shell_control::SwitcherThumbnail>> = RefCell::default();
         // A later re-sync, however often it is asked for before it runs
@@ -4710,6 +4711,23 @@ fn build(app: &adw::Application) {
                 shell_blur.set_overview(open);
                 if let Some(near) = window_near_panel {
                     shell_blur.set_window_near_panel(near);
+                }
+                // Blur my Shell's applications: the compositor blurs these
+                // windows behind as a whole, sent again on each connection.
+                {
+                    let want = shell_blur.window_blur();
+                    if let Ok(mut shell) = shell_rc.try_borrow_mut() {
+                        if let Some(control) = shell.control.as_mut() {
+                            let key = (control.connection_generation(), want.clone());
+                            if blur_windows_sent.borrow().as_ref() != Some(&key)
+                                && control
+                                    .set_blur_windows(want.apps, want.all, want.except)
+                                    .is_ok()
+                            {
+                                *blur_windows_sent.borrow_mut() = Some(key);
+                            }
+                        }
+                    }
                 }
                 if let Some(dragging) = overview_window_drag {
                     overview::OverviewUi::set_window_drag(&overview_ui, dragging);
