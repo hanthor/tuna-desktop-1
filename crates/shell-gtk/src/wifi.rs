@@ -86,7 +86,10 @@ impl WifiMenu {
             return;
         };
         let networks = self.networks.borrow();
-        let active = networks.iter().find(|n| n.active).filter(|_| self.enabled.get());
+        let active = networks
+            .iter()
+            .find(|n| n.active)
+            .filter(|_| self.enabled.get());
         if self.wired_up.get() {
             panel.set_icon_name(Some("network-wired-symbolic"));
             panel.set_visible(true);
