@@ -306,9 +306,11 @@ impl ProtocolVersion {
     /// `0.71` appends the shell-to-compositor `SetBlurWindows` command:
     /// the windows blurred behind as a whole (Blur my Shell's
     /// applications). Positional postcard peers must ship together.
+    /// `0.72` appends `SetBlurStyle` (Blur my Shell's sigma and
+    /// brightness). Positional postcard peers must ship together.
     pub const CURRENT: Self = Self {
         major: 0,
-        minor: 71,
+        minor: 72,
     };
 
     /// Build a version explicitly (handy for `Hello` probes in tests).
@@ -643,6 +645,11 @@ pub enum CommandKind {
         all: bool,
         except: Vec<String>,
     },
+    /// Since 0.72: Blur my Shell's `sigma` (logical pixels; the blur
+    /// radius is twice it, clamped to 200) and `brightness` (thousandths,
+    /// clamped to 2000) for the shell's own surfaces and the windows of
+    /// `SetBlurWindows`; other clients' blur regions keep Mutter's look.
+    SetBlurStyle { sigma: u32, brightness_milli: u32 },
 }
 
 /// The longest [`CommandKind::SetBlurWindows`] lists.
@@ -3211,11 +3218,11 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_0_71() {
-        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 71));
-        // A 0.70 shell still negotiates; a newer minor does not.
-        assert!(ProtocolVersion::new(0, 70).is_compatible_with(&CURRENT_VERSION));
-        assert!(!ProtocolVersion::new(0, 72).is_compatible_with(&CURRENT_VERSION));
+    fn current_version_is_0_72() {
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(0, 72));
+        // A 0.71 shell still negotiates; a newer minor does not.
+        assert!(ProtocolVersion::new(0, 71).is_compatible_with(&CURRENT_VERSION));
+        assert!(!ProtocolVersion::new(0, 73).is_compatible_with(&CURRENT_VERSION));
     }
 
     fn remote_access_handle(targets: Vec<RemoteAccessTarget>) -> RemoteAccessHandle {
@@ -5188,5 +5195,30 @@ mod input_panel_wire_tests {
             },
         };
         assert!(decode_frame(&encode_frame(&too_many)).is_err());
+    }
+
+    #[test]
+    fn set_blur_style_follows_set_blur_windows() {
+        let mut buffer = [0u8; 256];
+        let windows = postcard::to_slice(
+            &CommandKind::SetBlurWindows {
+                apps: Vec::new(),
+                all: false,
+                except: Vec::new(),
+            },
+            &mut buffer,
+        )
+        .unwrap()[0];
+        let kind = CommandKind::SetBlurStyle {
+            sigma: 30,
+            brightness_milli: 600,
+        };
+        let mut buffer = [0u8; 256];
+        assert_eq!(
+            postcard::to_slice(&kind, &mut buffer).unwrap()[0],
+            windows + 1
+        );
+        let message = Message::Command { id: 9, kind };
+        assert_eq!(decode_frame(&encode_frame(&message)).unwrap(), message);
     }
 }
