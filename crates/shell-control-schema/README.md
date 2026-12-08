@@ -130,6 +130,10 @@ before decoding.
   `MaximizeVertically`, `MaximizeHorizontally`, `MoveToMonitor`,
   `MoveTo` and `ToggleShowDesktop` (window id ignored), GNOME 51's
   remaining `org.gnome.desktop.wm.keybindings` actions.
+- Dock overlap (0.70): `Message::DockOverlap { output, any, focused_app,
+  maximized, fullscreen }` (peers >=70 only) says which windows on the
+  active workspace intersect the shell's dock surface on `output`, for
+  Dash to Dock's intellihide modes, on change and in each handshake.
 - Messages: `Message`, `StateOp`, `CommandKind`, `CommandStatus`,
   `ErrorKind`.
 - State types: `WindowInfo`, `WorkspaceInfo`, `OutputInfo`, `PreviewInfo`,
