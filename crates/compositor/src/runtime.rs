@@ -6375,6 +6375,8 @@ impl Runtime {
             self.auth.next_deadline(),
             // A pending launch's startup sequence timing out (#1193).
             self.state.startup.next_deadline(),
+            // The held OSK delete key's next deletion (#1201).
+            self.osk_delete_deadline(),
             // The shell's window activation tokens, before they expire.
             self.control.token_deadline(self.manager.model()),
             // An owed frame held to the display rate (#1542).
