@@ -141,6 +141,9 @@ before decoding.
 - Blur look (0.72): `CommandKind::SetBlurStyle { sigma, brightness_milli }`
   carries Blur my Shell's sigma and brightness for the shell's surfaces
   and the windows of `SetBlurWindows`.
+- Dock pressure (0.73): `CommandKind::SetDockPressure { threshold }` makes
+  a hidden dock's edge strip a pointer barrier; the compositor answers a
+  push past it with `Message::DockPressure { output }` (peers >=73).
 - Messages: `Message`, `StateOp`, `CommandKind`, `CommandStatus`,
   `ErrorKind`.
 - State types: `WindowInfo`, `WorkspaceInfo`, `OutputInfo`, `PreviewInfo`,
