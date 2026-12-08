@@ -380,6 +380,9 @@ OWNED = [
     # The in-binary identity probe: G-SCREENSHOT-WINDOWS-DENY and R-GRD-ENABLE.
     ("scripts/lib/tuna-service-identity-probe.c", ["gtk-shell", "remote-security"]),
     ("scripts/tuna-niri-*", ["niri-parity"]),
+    # The scroll comparison's capture and verify steps.
+    ("scripts/lib/tuna-scroll-*", ["niri-parity"]),
+    ("scripts/lib/tuna_strip_endpoint.py", ["niri-parity"]),
     ("tests/niri-reference/*", ["niri-parity"]),
     ("scripts/tuna-blur-parity", ["blur-parity"]),
     ("scripts/lib/tuna-blur-parity.py", ["blur-parity"]),
