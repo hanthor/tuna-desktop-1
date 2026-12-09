@@ -2863,7 +2863,7 @@ mod gtk_list_layout_tests {
     /// its minimum height, squeezing collapsed groups to a header and
     /// letting single cards draw over their neighbours.
     ///
-    /// Not a test of its own: the ratchet counts every `#[ignore]`, so the
+    /// Not a test of its own: the ratchet counts every ignored test, so the
     /// admitted real-GTK notification test in `gtk_action_lifecycle_tests`
     /// runs this first, in the same private X11/D-Bus session.
     pub(super) fn prove_many_notifications_stack_without_overlap(app: &gtk::Application) {
