@@ -1738,6 +1738,17 @@ pub fn subpage(title: &str, tag: &str, page: &adw::PreferencesPage) -> adw::Navi
 mod tests {
     use super::*;
 
+    /// The GTK tests (tests/extension_settings.rs) call these accessors
+    /// and read these fields; this unit-test build does not, so name
+    /// them here rather than allow dead code.
+    #[test]
+    fn gtk_test_accessors_are_named() {
+        let _ = Page::row;
+        let _ = CommandEditor::commands;
+        let _ = AudioDevices::rows;
+        let _ = |page: &Page| (&page.commands, &page.lists);
+    }
+
     fn choice(value: &str, label: &str) -> SettingsChoice {
         SettingsChoice {
             value: value.into(),
