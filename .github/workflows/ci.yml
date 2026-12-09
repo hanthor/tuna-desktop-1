@@ -71,6 +71,10 @@ jobs:
           CI_ROUND_ROBIN_SIZE: ${{ vars.CI_ROUND_ROBIN_SIZE }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          # Set only for a pull request in a GitHub stack (docs/ci-runners.md).
+          STACK_POSITION: ${{ github.event.pull_request.stack.position }}
+          STACK_SIZE: ${{ github.event.pull_request.stack.size }}
+          STACK_BASE_SHA: ${{ github.event.pull_request.stack.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -83,6 +87,19 @@ jobs:
           # Ask for the pull request's current state instead.
           if [ "$DRAFT" = true ]; then
             DRAFT=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .draft) || DRAFT=true
+          fi
+          # A pull request in a GitHub stack: only the top one, which holds
+          # every change below it, runs proof lanes, chosen from the diff
+          # against the stack's base (main), not against the branch below.
+          # The others run check alone, as a draft does: merging a stack
+          # needs each pull request's ci-gate, and the merge queue and the
+          # push to main still prove what lands.
+          if [ -n "$STACK_SIZE" ]; then
+            if [ "$STACK_POSITION" -lt "$STACK_SIZE" ]; then
+              echo "Stacked pull request $STACK_POSITION of $STACK_SIZE: proof lanes run on the top one" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              DRAFT=true
+            fi
+            BASE_SHA=$STACK_BASE_SHA
           fi
           # The selector also prints the marlin-vm legs (vm_matrix): a pull
           # request runs the primary lifecycle leg (whose assertions carry the
@@ -188,7 +205,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - run: scripts/tuna-a11y-baseline check
       # The rename to Tuna Desktop (#505): the script's self-test, and
       # a guard that no branch brings the old name back.
@@ -487,6 +504,7 @@ jobs:
       # gettext (msgfmt) and locales for the installed greeter proof's
       # G-GREETER-I18N.
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get install -y --no-install-recommends libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1 libgl1-mesa-dri libgbm1 pkg-config xvfb xdotool scrot ffmpeg jq dbus libglib2.0-bin xwayland x11-apps x11-utils pipewire wireplumber gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good at-spi2-core python3-pyatspi python3-pil libnotify-bin libsecret-tools gnome-keyring gnome-settings-daemon-common gnome-settings-daemon fonts-cantarell shellcheck libglib2.0-dev libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev meson ninja-build libwayland-dev wayland-protocols libpam-wrapper ibus ibus-gtk3 ibus-gtk4 gir1.2-ibus-1.0 gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 wayland-utils xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk libgtk4-layer-shell-dev dpkg-dev gsettings-desktop-schemas build-essential desktop-file-utils gettext locales
+
       - run: pkg-config --atleast-version=1.1 gtk4-layer-shell-0 && pkg-config --atleast-version=4.14 gtk4 && pkg-config --atleast-version=1.0 libadwaita-1 && pkg-config --atleast-version=4.4 gweather4
       - run: shellcheck -x scripts/tuna-journey scripts/tuna-nested scripts/tuna-release scripts/check-release-package scripts/check-deb-clean-install scripts/lib/tuna-introspect.sh scripts/lib/tuna-proof-session-launch scripts/ci-prepare-artifacts
       - run: python3 scripts/lib/installed-deb-proof-tests.py
@@ -665,10 +683,10 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Install real colour capture consumers
         run: sudo apt-get install -y libegl-dev libgles-dev gdb xvfb xdotool scrot pipewire wireplumber gstreamer1.0-pipewire gstreamer1.0-tools gstreamer1.0-plugins-good python3-pil gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
-      - run: shellcheck -x scripts/ci-install-vkms scripts/tuna-drm-smoke scripts/lib/colord-startup.sh scripts/tuna-frame-pacer-build
+      - run: shellcheck -x scripts/ci-install-vkms scripts/tuna-drm-smoke scripts/tuna-idle-wakeups-proof scripts/lib/colord-startup.sh scripts/tuna-frame-pacer-build
       - run: bash -n scripts/tuna-drm-smoke scripts/lib/colord-startup.sh
       - run: python3 scripts/tests/test_colord_startup.py
       - run: python3 -m py_compile scripts/tuna-drm-dual scripts/lib/drm_dual.py scripts/lib/drm_kms_readback.py scripts/tuna-scroll-parity-proof scripts/lib/tuna-uinput-scroll.py tests/gnome-reference/scroll-logind.py
@@ -684,6 +702,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           clean: false
       - run: scripts/tuna-drm-smoke --artifacts drm-smoke-artifacts
+      # D-IDLE-WAKEUPS (#1542): an idle DRM session with the GTK shell,
+      # every thread's wakeups counted over 60 s against a budget; the line
+      # joins drm-smoke's assertions.txt.
+      - run: scripts/tuna-idle-wakeups-proof --artifacts drm-smoke-artifacts/idle-wakeups --assertions drm-smoke-artifacts/assertions.txt
       # G-SCROLL-PARITY: himachal's touchpad and two wheel mice (uinput,
       # real libinput) on the vkms card; what a client window is sent
       # against Mutter 51's capture (tests/gnome-reference/scroll-reference.json).
@@ -927,13 +949,20 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
-      - run: python3 -m py_compile scripts/tuna-hotplug-stress scripts/lib/tuna_process_metrics.py scripts/lib/tuna_display_state_watch.py
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
+      - run: python3 -m py_compile scripts/tuna-hotplug-stress scripts/tuna-dock-monitors-proof scripts/lib/tuna_process_metrics.py scripts/lib/tuna_display_state_watch.py
       - run: python3 scripts/tests/test_display_state_watch.py
       - run: scripts/ci-install-vkms
       - run: cargo build -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk
       - name: Plug and unplug outputs under a hardware session; gate outputs, windows, lock, colord, casts and growth
         run: scripts/tuna-hotplug-stress --rounds 4 --out hotplug-artifacts
+      # Tuna's built-in Dash to Dock on real DRM outputs
+      # (docs/dock-and-blur.md): the dock on the primary, on the preferred
+      # connector, on every output with multi-monitor across plugs, and
+      # the pressure barrier on its edge fed by a uinput relative mouse.
+      - name: Dash to Dock on several outputs and its pressure barrier
+        if: ${{ !cancelled() }}
+        run: scripts/tuna-dock-monitors-proof --out hotplug-artifacts/dock-monitors
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
@@ -1007,7 +1036,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Install controlled GTK build and private proof dependencies
         run: sudo apt-get install -y --no-install-recommends quilt gettext sassc libvulkan-dev glslc libtiff-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-gi gir1.2-gtk-4.0 dbus-x11 xauth
       - uses: $/.github/actions/ci-tool
@@ -1140,7 +1169,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       # On GitHub's 16 GB runners `shellcheck -x scripts/tuna-gtk-shell-proof`
       # (14,800 lines, with what it sources) starved the runner until it shut
       # down or lost communication, three runs in a row. There, that script
@@ -1436,7 +1465,7 @@ jobs:
         id: proof-binaries
         if: ${{ !cancelled() }}
         run: |
-          cargo build --locked -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames -p tuna-extension
+          cargo build --locked -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames -p tuna-extension -p tuna-extension-ports
           cargo build --locked -p tuna-compositor --example icon-probe --example shortcut-inhibit-client
       # Qualify sound gates before unrelated full-shell stages can stop them.
       - name: Prove visual bells and output-slider feedback independently
@@ -1556,6 +1585,16 @@ jobs:
         env:
           TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
         run: scripts/tuna-gtk-shell-proof --search-leak-only --artifacts gtk-shell-artifacts/search-leak
+      # GNOME 51's search keyboard navigation (#1516): the first result
+      # alone selected while typing, the arrows moving the focus and its
+      # one highlight through the results, Enter launching the focused
+      # result, Escape clearing then closing.
+      - name: Overview search keyboard navigation
+        if: ${{ !cancelled() && steps.proof-binaries.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
+        run: scripts/tuna-gtk-shell-proof --search-keynav-only --artifacts gtk-shell-artifacts/search-keynav
       # GNOME 51's top bar and dash (#1198, #1199): Activities at the
       # leading edge, the clock centred and the system menu at the trailing
       # edge, and the dash's favourites, running app and running dots, at
@@ -1571,6 +1610,25 @@ jobs:
           TUNA_SCALE=1.25 scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts gtk-shell-artifacts/panel-dash/scale-1.25
           LANG=he_IL.UTF-8 LC_ALL=he_IL.UTF-8 scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts gtk-shell-artifacts/panel-dash/rtl
           cat gtk-shell-artifacts/panel-dash/*/assertions.txt > gtk-shell-artifacts/panel-dash/assertions.txt
+      # Tuna's built-in Dash to Dock (docs/dock-and-blur.md): enabled
+      # live, the dash stays outside the overview as a dock that dodges
+      # the focused app's maximized window, reveals at its edge, reserves
+      # a strut when fixed, moves to each edge and follows its icon size.
+      - name: Dash to Dock dock
+        if: ${{ !cancelled() && steps.proof-binaries.outcome == 'success' }}
+        timeout-minutes: 8
+        env:
+          TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
+        run: scripts/tuna-gtk-shell-proof --dock-only --artifacts gtk-shell-artifacts/dock
+      # Blur my Shell's applications blur (docs/dock-and-blur.md): with the
+      # shell blur on, the compositor blurs behind the whole window of a
+      # whitelisted app (Blueshell) that asks for no blur region itself.
+      - name: Blur behind application windows
+        if: ${{ !cancelled() && steps.proof-binaries.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          TUNA_PROOF_BIN_DIR: ${{ github.workspace }}/target/debug
+        run: scripts/tuna-gtk-shell-proof --blur-apps-only --artifacts gtk-shell-artifacts/blur-apps
       # Mutter 51's protocols (#364, #588), each answering a real client:
       # xdg_wm_base 7 edge states, xdg-foreign v1, wl_fixes, the
       # background blur drawn behind a clear window and an X11 client's
@@ -1622,6 +1680,8 @@ jobs:
       # On-screen keyboard (#349): real clicks into a GTK entry and on the
       # shell's keys (found in its AT-SPI tree), the client's text read
       # back, and the lock screen's own keyboard unlocking through PAM.
+      # G-OSK-AUTOCAP and G-OSK-WORD-DELETE (#1201) type into a GTK entry
+      # that asks for sentence capitals and hold its Backspace key.
       # Independent of the proofs above, so it runs (and gates) even when
       # one of them already failed the job.
       - if: ${{ !cancelled() }}
@@ -1778,7 +1838,7 @@ jobs:
       - uses: $/.github/actions/ci-tool
         with:
           tool: gtk4-layer-shell
-          version: 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          version: 948622589fbfc8cb6bf1f436ba06592d5802e255
       - name: Session, bar, app windows, overview, lock and unlock
         timeout-minutes: 20
         env:
@@ -1823,7 +1883,11 @@ jobs:
       # ignores SIGPIPE only after module init: a missing sd_espeak-ng that
       # exits before speechd writes INIT kills the autospawned server, so
       # Orca starts without speech (runs 46100729124, 46118847699).
+      # python3-pil: the greeter proof run below (scripts/tuna-greeter-proof
+      # --orca-only) draws its avatar fixture with PIL and fails SETUP with
+      # ModuleNotFoundError without it.
       - run: sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1 libgl1-mesa-dri libgbm1 pkg-config xvfb xdotool jq dbus dbus-x11 libglib2.0-bin xwayland at-spi2-core python3-gi python3-pyatspi python3-pil python3-yaml gir1.2-gtk-4.0 libnotify-bin fonts-cantarell shellcheck libglib2.0-dev libgtk-4-dev libfontconfig1-dev librsvg2-common libpipewire-0.3-dev libadwaita-1-dev libgweather-4-dev libwayland-dev wayland-protocols libpam-wrapper libpam0g-dev libgtk4-layer-shell-dev gsettings-desktop-schemas libclang-dev speech-dispatcher speech-dispatcher-espeak-ng
+
       - name: Build and install pinned native Orca
         shell: bash
         run: |
@@ -2442,7 +2506,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends qemu-system-gui xvfb xauth libgl1-mesa-dri libegl-mesa0 libegl1 xdotool
       - uses: sigstore/cosign-installer@v4.1.4
         with:
-          cosign-release: v3.1.4
+          cosign-release: v3.1.6
       - name: Resolve and verify the current native media base before product selection
         if: matrix.profile == 'lifecycle' || matrix.profile == 'autotz' || matrix.profile == 'colour'
         run: |
@@ -2913,6 +2977,8 @@ jobs:
           --assertions ledger-in/gtk-shell/colour/assertions.txt
           --assertions ledger-in/gtk-shell/colour-icc/assertions.txt
           --assertions ledger-in/gtk-shell/panel-dash/assertions.txt
+          --assertions ledger-in/gtk-shell/dock/assertions.txt
+          --assertions ledger-in/gtk-shell/blur-apps/assertions.txt
           --assertions ledger-in/gtk-shell/app-menu/assertions.txt
           --assertions ledger-in/gtk-shell/window-attention/assertions.txt
           --assertions ledger-in/gtk-shell/gtk-notifications/assertions.txt
@@ -2928,6 +2994,7 @@ jobs:
           --assertions ledger-in/orca-speech/initial-setup/assertions.txt
           --assertions ledger-in/drm-smoke/assertions.txt
           --assertions ledger-in/hotplug/assertions.txt
+          --assertions ledger-in/hotplug/dock-monitors/assertions.txt
           --assertions ledger-in/marlin-vm/assertions.txt
           --assertions ledger-in/colour-native/hdr/assertions.txt
           --assertions ledger-in/colour-native/hdr/capture-assertions.txt

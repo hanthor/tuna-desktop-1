@@ -386,6 +386,7 @@ pub fn attach(w: &Rc<Widgets>) {
 }
 
 fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
+    w.wifi_menu.set_panel(w.panel_network.clone());
     let nm = Remote::new(conn, NM_NAME, NM_PATH, NM_NAME);
     let refresh: Rc<dyn Fn()> = {
         let (nm, w) = (nm.clone(), w.clone());
@@ -453,7 +454,7 @@ fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
                             w.wwan_menu.attach(&conn);
                             // GNOME's primary network indicator: shown
                             // while the main connection is up.
-                            w.panel_network.set_visible(wired && connected);
+                            w.wifi_menu.set_wired_up(wired && connected);
                         }
                     });
                 }
@@ -473,6 +474,7 @@ fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
                 w.wifi.present(false);
                 w.wired_menu.detach();
                 w.wwan_menu.detach();
+                w.wifi_menu.set_wired_up(false);
                 w.panel_network.set_visible(false);
             }
         });
@@ -850,16 +852,34 @@ fn brightness(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
         })
     };
     read();
-    let mapped = read.clone();
-    w.brightness.connect_map(move |_| mapped());
-    let weak = Rc::downgrade(w);
-    let poll = read.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-        if weak.upgrade().is_none() {
-            return glib::ControlFlow::Break;
+    // The slider follows the backlight only while quick settings show it
+    // (#1542): its row's container is mapped. Hidden, nothing reads.
+    let anchor: gtk::Widget = w
+        .brightness_row
+        .parent()
+        .unwrap_or_else(|| w.brightness_row.clone().upcast());
+    let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+    {
+        let (read, timer) = (read.clone(), timer.clone());
+        anchor.connect_map(move |_| {
+            read();
+            if timer.borrow().is_some() {
+                return;
+            }
+            let poll = read.clone();
+            *timer.borrow_mut() = Some(glib::timeout_add_local(
+                std::time::Duration::from_millis(500),
+                move || {
+                    poll();
+                    glib::ControlFlow::Continue
+                },
+            ));
+        });
+    }
+    anchor.connect_unmap(move |_| {
+        if let Some(id) = timer.borrow_mut().take() {
+            id.remove();
         }
-        poll();
-        glib::ControlFlow::Continue
     });
     let conn = conn.clone();
     let controller = w.brightness_controller.clone();
@@ -1783,7 +1803,9 @@ fn battery_icon(percent: u32, state: u32) -> String {
     if state == 3 {
         return "battery-empty-symbolic".into();
     }
-    if state == 4 {
+    // Adwaita has no battery-level-100-charging: a full battery that UPower
+    // still calls charging gets the charged icon, as GNOME shows.
+    if state == 4 || (percent >= 100 && matches!(state, 1 | 5)) {
         return "battery-level-100-charged-symbolic".into();
     }
     let level = percent.min(100) / 10 * 10;
@@ -1830,6 +1852,10 @@ mod battery_tests {
         assert_eq!(battery_icon(37, 1), "battery-level-30-charging-symbolic");
         assert_eq!(battery_icon(0, 3), "battery-empty-symbolic");
         assert_eq!(battery_icon(100, 4), "battery-level-100-charged-symbolic");
+        // Adwaita ships no battery-level-100-charging-symbolic.
+        assert_eq!(battery_icon(100, 1), "battery-level-100-charged-symbolic");
+        assert_eq!(battery_icon(100, 5), "battery-level-100-charged-symbolic");
+        assert_eq!(battery_icon(99, 1), "battery-level-90-charging-symbolic");
         assert_eq!(
             battery_summary(37, 2, 5400),
             "37% · Discharging · 1∶30 remaining"

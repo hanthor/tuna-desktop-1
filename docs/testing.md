@@ -397,7 +397,8 @@ the no-post-start-motion wire tests establish the precise protocol ordering.
 frame gates of the full GTK proof alone (`G-X11-FRAME`,
 `G-X11-FRAME-ACTIONS`, `G-X11-FRAME-CSD`, `G-X11-FRAME-RECOVERY`; P-WM-10)
 and `G-SCROLL-X11` (P-WM-07: the framed window as a scroll-mode column,
-tiled on every edge, its frame without shadow over the focus ring):
+every edge free so its frame keeps its rounded corners and shadow, with
+PaperWM's selection around it):
 real X11 clients on the session's own Xwayland, the frames client
 `tuna-x11-frames` beside the compositor, and the real pointer on the title
 bar. After them it runs `G-X11-MENU` and `G-X11-TOOLTIP` (P-SY-04: a GTK3
@@ -419,6 +420,44 @@ menu's gates alone, the same functions the full GTK proof calls
 `G-SHELL-STABLE`. It takes about two minutes, one of them waiting for the
 wall clock's next minute to see the world clocks tick. The Weather card is
 fed from `TUNA_WEATHER_FIXTURE`, so the slice needs no network.
+
+`scripts/tuna-gtk-shell-proof --blur-apps-only --artifacts DIR` maps a
+window of one-pixel stripes and over it a 15%-white translucent window
+under Blueshell's app id that asks for no blur region, then measures the
+mean step between neighbouring pixels inside and beside it
+(`scripts/lib/tuna-blur-apps-proof.sh`): G-BLUR-APPS-OFF (sharp with the
+shell blur off), G-BLUR-APPS (blurred, under 16, once
+`org.tuna.shell.blur enabled` is set, and sharp beside it),
+G-BLUR-APPS-LIST (sharp off the whitelist, blurred with `enable-all`,
+sharp again when blacklisted) and G-BLUR-STYLE (Blur my Shell's
+`brightness` 0.5 darkens the blurred backdrop by more than 30 grey levels;
+`sigma` 30 blurs with radius 60).
+
+`scripts/tuna-dock-monitors-proof --out DIR` (hotplug lane; Linux 6.19+
+vkms configfs, sudo) runs the dock on real DRM outputs with the hotplug
+lane's hardware: D-DOCK-PRIMARY, D-DOCK-PREFERRED, D-DOCK-MULTI and
+D-DOCK-PRESSURE (a uinput relative mouse pushes 16 px, which leaves the
+dock hidden, then past the 100 px threshold, which reveals it through the
+compositor's barrier).
+
+`scripts/tuna-gtk-shell-proof --dock-only --artifacts DIR` runs Tuna's
+built-in Dash to Dock gates (`scripts/lib/tuna-dock-proof.sh`,
+[dock-and-blur.md](dock-and-blur.md)), each step a live `gsettings` change
+with a frame saved as `dock-<step>.png`: G-DOCK-OFF (no dash outside the
+overview by default, and none once disabled again), G-DOCK-VISIBLE (the
+dock flush with the bottom edge and centred, naming the running app and
+Show Apps to screen readers), G-DOCK-INTELLIHIDE (the focused app's
+maximized window hides it, the bottom edge reveals it, leaving hides it,
+restoring the window shows it), G-DOCK-STRUT (with `dock-fixed` the
+maximized window ends at the dock's top), G-DOCK-POSITION (left, right and
+panel mode), G-DOCK-ICON-SIZE (32 and 64 px icons differ by 32 px of
+thickness), G-DOCK-CLICK (with two windows of one app, `cycle-windows`
+moves the focus between them and `minimize` minimizes both, the next click
+raising one), G-DOCK-SCROLL (`switch-workspace` over the dock),
+G-DOCK-INDICATOR (`DOTS` marks two windows) and G-DOCK-PLACES (Trash, and
+Show Apps first) and G-DOCK-ANIMATION (with animations on, a dodging
+window fades the dock out over `animation-time` 0.4 s with intermediate
+frames and back in; off, it hides at once).
 
 `scripts/tuna-gtk-shell-proof --panel-dash-only --artifacts DIR` runs
 GNOME 51's top bar and dash checks (`scripts/lib/tuna-panel-dash-proof.sh`,
@@ -444,7 +483,7 @@ it; the locale must be generated, or the slice fails.
 `scripts/tuna-gtk-shell-proof --search-leak-only --artifacts DIR` runs
 G-SEARCH-LEAK (#1084): after five warm-up searches, 50 overview searches
 with results (`TUNA_SEARCH_LEAK_SEARCHES` sets the count), each typed with
-real keys and closed with Escape, must leave the shell's
+real keys, cleared with Escape and closed with a second Escape, must leave the shell's
 `memfd:gdk-wayland` mappings and the shell's and compositor's open
 descriptors exactly where they were. `scripts/lib/tuna-resource-sample.py`
 reads them from `/proc` and leaves `search-leak-{before,after}.json` in the
@@ -452,6 +491,21 @@ artifacts. The compositor side is `cargo test -p tuna-compositor --test
 buffer_release`: an uploaded `wl_shm` buffer comes back with
 `wl_buffer.release` at once, as Mutter's do, and its pool closes once the
 client destroys it and the surface moves on to another buffer.
+
+`scripts/tuna-gtk-shell-proof --search-keynav-only --artifacts DIR` runs
+G-SEARCH-KEYNAV (#1516), GNOME 51's search keyboard navigation with real
+keys: "report" lists three apps and the stub provider's document. While
+typing, the entry keeps the keys and the first result alone has the
+accessible SELECTED state and a highlight in the screenshot. Right moves
+the focus, and the one highlight, to the next tile, and Right again to the
+third; past the row's end the focus stays. Left goes back, Down reaches
+the provider's section and Up returns to the row. Typing returns to the
+entry with the first result selected again. A hovered tile leaves no
+highlight once the pointer goes. Enter on the focused third tile launches
+it and closes the overview. Escape clears the search with the overview
+still open, and a second Escape closes it. The steps and pixel samples are
+in `search-keynav-{steps,pixels}.txt`. The navigation itself is St's
+`navigate_focus`, unit-tested in `crates/shell-gtk/src/search_nav.rs`.
 
 `scripts/tuna-gtk-shell-proof --subsurface-only --artifacts DIR` runs
 G-SUBSURFACE-STACKING: `tuna-subsurface-client` (a compositor example)
@@ -907,6 +961,7 @@ drop mid-bracket. The bracket checks themselves are unchanged.
 | `gtk-shell` | `scripts/tuna-slow-portal-proof --artifacts gtk-shell-artifacts/slow-portal` | as above | On a dbus-daemon bus whose portal activation hangs, the shell owns `org.gnome.Shell` within 15 s (40 s on GTK before 4.17, whose GtkApplication always waits on the inhibit portal) and makes no GDK portal call; writes `assertions.txt` |
 | `gtk-shell-smoke` | `TUNA_REQUIRE_PAM_WRAPPER=1 scripts/tuna-gtk-shell-proof --smoke-only --artifacts gtk-shell-smoke-artifacts` | as for `gtk-shell` | The merge queue's battery: bar, app windows, overview, lock and unlock through PAM; writes `assertions.txt` |
 | `drm-smoke` | `scripts/tuna-drm-smoke --artifacts drm-smoke-artifacts` | `seatd jq ffmpeg kmod python3-evdev python3-gi gir1.2-gtk-4.0 gsettings-desktop-schemas acl`; run `scripts/ci-install-vkms` after `apt-get update` to ensure vkms for the running kernel | Hardware backend on the vkms virtual KMS device; needs `sudo` for `modprobe`, seatd, uinput and the card's seat ACL (`setfacl`, which a logind seat session would grant; the DRM lease device opens its own non-master fd) |
+| `drm-smoke` | `scripts/tuna-idle-wakeups-proof --artifacts drm-smoke-artifacts/idle-wakeups --assertions drm-smoke-artifacts/assertions.txt` | as above, after `scripts/tuna-drm-smoke` (its vkms card and debug build) | Idle wakeup budget (#1542): a DRM session with `tuna-shell-gtk` left alone for 90 s, then every thread's voluntary context switches over 60 s; `tuna-compositor` and `tuna-shell-gtk` must each stay under 1 wakeup/s. `threads.txt` names the thread that broke it; appends D-IDLE-WAKEUPS to drm-smoke's `assertions.txt` |
 | `drm-smoke` | `scripts/tuna-drm-dual --artifacts drm-smoke-artifacts/dual --assertions drm-smoke-artifacts/assertions.txt` | as above; Linux 6.19 or newer for vkms configfs (the job pins `ubuntu-26.04`) | Two connectors of a vkms configfs device: mirroring, disabling and kept layouts, workspaces on the primary only, the workspace slide per monitor, mixed fractional/integer scale, the screenshot UI's per-monitor screen selectors; appends to drm-smoke's `assertions.txt` |
 | `hotplug` | `scripts/tuna-hotplug-stress --rounds 4 --out hotplug-artifacts` | as for `drm-smoke`, plus `libpam-wrapper colord pipewire wireplumber gstreamer1.0-pipewire gstreamer1.0-tools xdg-desktop-portal-gnome`; Linux 6.19+ for vkms configfs (the job pins `ubuntu-26.04`) | Connector hotplug on vkms: outputs, window re-homing, a full unplug, lock, colord and screencast gates (see [Output hotplug storm](#output-hotplug-storm)); writes `assertions.txt` |
 

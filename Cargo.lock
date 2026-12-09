@@ -1613,30 +1613,28 @@ dependencies = [
 
 [[package]]
 name = "gtk4-session-lock"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26659c1334b67c91fc270ebb5ccfb6f20c92b169164b967bcf9f62d79d1f033f"
+checksum = "8558775b0be6d14d425556ad6b4d4228355f9e32ae7057c5f205a1bafaf7609d"
 dependencies = [
  "gdk4",
  "glib",
- "glib-sys",
  "gtk4",
  "gtk4-session-lock-sys",
- "libc",
 ]
 
 [[package]]
 name = "gtk4-session-lock-sys"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51b694670ce8c85cfdafeaec6faf1567bf6abe661be147ba9dab0059564522ba"
+checksum = "b2849d3f27f0517d3562432ef022cc2172038e0f8b4f3ad1b823912922a7d5a9"
 dependencies = [
  "gdk4-sys",
  "glib-sys",
  "gobject-sys",
  "gtk4-sys",
  "libc",
- "system-deps 8.0.0",
+ "system-deps 9.0.0",
 ]
 
 [[package]]
@@ -3634,9 +3632,9 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
-version = "1.1.1"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
 ]
@@ -3932,19 +3930,6 @@ dependencies = [
 
 [[package]]
 name = "system-deps"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83779a5c956bcb6ba627a4ecf0a9d7625db47d7537e0892d97f712ac995648a3"
-dependencies = [
- "cfg-expr",
- "heck",
- "pkg-config",
- "toml",
- "version-compare",
-]
-
-[[package]]
-name = "system-deps"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a0dae2cbca1f0ff93795713cfe0a4c02f760e3c0b8ae2ab4ec4045808ff429f"
@@ -4094,9 +4079,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.1.6+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "920602543f0911ab71da12c50d59701da54c196d1a2bf5cb4b75667f137a406a"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -4109,9 +4094,9 @@ dependencies = [
 
 [[package]]
 name = "toml_datetime"
-version = "1.1.1+spec-1.1.0"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
 ]
@@ -4130,18 +4115,18 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.3+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
 
 [[package]]
 name = "toml_writer"
-version = "1.1.2+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -4302,6 +4287,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuna-ibus"
+version = "0.1.0"
+dependencies = [
+ "gio",
+]
+
+[[package]]
 name = "tuna-magnifier"
 version = "0.1.0"
 dependencies = [
@@ -4368,6 +4360,7 @@ dependencies = [
  "tuna-background",
  "tuna-backlight",
  "tuna-extension",
+ "tuna-ibus",
  "tuna-magnifier",
  "tuna-osk",
  "tuna-output",
@@ -4394,6 +4387,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tuna-compositor",
+ "tuna-ibus",
  "tuna-output",
  "tuna-shell-control",
  "wayland-client",

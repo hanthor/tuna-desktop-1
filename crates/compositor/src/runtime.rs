@@ -86,6 +86,25 @@ const FRAME_BUDGET: Duration = Duration::from_millis(16);
 /// `producer_wake`.
 const IDLE_WAKE: Duration = Duration::from_millis(500);
 
+/// How many times the quiet fallback doubles before the loop stops waking
+/// on its own (#1542): idle ticks follow activity at 0.5, 1, 2 … 32 s,
+/// giving a flush that met a full client socket a few more tries, and
+/// then the loop sleeps until an event source or a producer's deadline
+/// wakes it. GNOME Shell idles the same way, with no periodic wakeup.
+const IDLE_BACKOFF_STEPS: u32 = 6;
+
+/// The wait with no timeout at all (see [`IDLE_BACKOFF_STEPS`]).
+const FOREVER: Duration = Duration::MAX;
+
+/// The quiet fallback after `streak` consecutive idle ticks.
+fn idle_fallback(streak: u32) -> Duration {
+    if streak > IDLE_BACKOFF_STEPS {
+        FOREVER
+    } else {
+        IDLE_WAKE * (1 << streak)
+    }
+}
+
 /// How long the loop may sleep, and what kind of sleep that is.
 #[derive(Debug, Clone, Copy)]
 struct NextWake {
@@ -960,6 +979,17 @@ struct RemoteHeld {
     /// NotifyKeyboardKeysym presses: keysym to its key and the level
     /// modifier this grant pressed around it (evdev).
     keysyms: std::collections::HashMap<u32, (u32, Option<u32>)>,
+    /// Touch contacts this grant holds, by compositor slot.
+    touches: std::collections::HashSet<u32>,
+}
+
+/// A remote contact's compositor slot: a prefix no physical device
+/// reports, then the session, then the caller's slot, so two grants (or a
+/// grant and the touchscreen) never share a contact.
+fn remote_touch_slot(session_id: u64, slot: u32) -> u32 {
+    0x4000_0000
+        | (((session_id & 0x3fff) as u32) << 16)
+        | (slot & crate::mutter::remote_desktop::MAX_TOUCH_SLOT)
 }
 
 struct PendingScreenshotReply {
@@ -981,6 +1011,20 @@ struct UnlockWorker {
 }
 
 pub struct Runtime {
+    /// What layer surfaces last reserved on the primary output, so a
+    /// fixed dock appearing, moving or going refits maximized and tiled
+    /// windows.
+    layer_reserved: (i32, i32, i32, i32),
+    /// Where each output's GTK dash surface last was: a hidden Dash to
+    /// Dock dock unmaps, and intellihide keeps watching that rectangle
+    /// so the dock comes back once windows leave it.
+    dock_rects: std::collections::BTreeMap<String, Rectangle<i32, Logical>>,
+    /// Which windows the shell asked to blur behind as a whole.
+    blur_policy: crate::background_effect::WindowBlurPolicy,
+    /// Dash to Dock's pressure threshold the shell asked for (0: off), and
+    /// the barriers for backends without relative motion.
+    dock_pressure_threshold: u32,
+    dock_pressure: crate::dock_pressure::DockPressure,
     display: Display<State>,
     state: State,
     backend: Backend,
@@ -1036,6 +1080,9 @@ pub struct Runtime {
     /// yet. They are not descriptors, so the idle wait cannot see one
     /// fall due: while any is armed the loop keeps dispatching.
     loop_timers: usize,
+    /// Consecutive idle ticks: ticks after a wait that nothing ended
+    /// (see [`idle_fallback`]).
+    idle_streak: u32,
     /// The DRM device's page-flip events, on a loop of their own so that a
     /// wake that brought nothing else is served without a full tick
     /// ([`FlipLoop`]).
@@ -1141,6 +1188,12 @@ pub struct Runtime {
     wm_preferences: crate::wm_preferences::Reader,
     /// Last reported reader status, so a change logs once.
     wm_preferences_status: Option<crate::night_light_settings::CacheStatus>,
+    /// `org.tuna.shell.strip enabled` as last read or written: the mode
+    /// follows the key only when the key itself changes (#1492).
+    strip_setting: Option<bool>,
+    /// A keyboard flip being written, and when: reads that still carry the
+    /// old value are stale until the write lands (bounded).
+    strip_written: Option<(bool, Instant)>,
     /// GNOME's per-device tablet and stylus settings (owned GIO reader).
     tablet_settings: crate::tablet_settings::Reader,
     tablet_settings_status: Option<crate::night_light_settings::CacheStatus>,
@@ -1921,6 +1974,11 @@ impl Runtime {
             .transpose()
             .map_err(|error| RuntimeError::Loop(format!("state snapshot publisher: {error}")))?;
         let mut runtime = Runtime {
+            layer_reserved: (0, 0, 0, 0),
+            dock_rects: Default::default(),
+            blur_policy: Default::default(),
+            dock_pressure_threshold: 0,
+            dock_pressure: Default::default(),
             display,
             state,
             backend,
@@ -1949,6 +2007,8 @@ impl Runtime {
             // Mutter reads them in-process (prefs.c); changes wake the loop.
             wm_preferences: crate::wm_preferences::Reader::new(&wake),
             wm_preferences_status: None,
+            strip_setting: None,
+            strip_written: None,
             // Tablet and stylus settings, read on their own GIO thread as
             // Mutter's meta-input-settings.c reads them in-process.
             tablet_settings: crate::tablet_settings::Reader::new(&wake),
@@ -1966,6 +2026,7 @@ impl Runtime {
             xwayland: XWaylandSupervisor::new(),
             loop_handle,
             loop_timers: 0,
+            idle_streak: 0,
             #[cfg(feature = "drm")]
             flips,
             flip_changed: false,
@@ -2936,14 +2997,19 @@ impl Runtime {
             }
             // An open menu (an xdg popup holding the grab) takes Escape
             // first, as GNOME's menus do: it closes the menu and the
-            // overview stays.
+            // overview stays. So does a running search: the shell's
+            // search takes it and clears (searchController.js `reset`),
+            // and the next Escape closes the overview (#1516).
             if let ManagerInput::Key {
                 keycode: ESCAPE_KEYCODE,
                 pressed: true,
                 ..
             } = input
             {
-                if self.control.overview_open() && !self.state.popup_grab_active() {
+                if self.control.overview_open()
+                    && !self.state.popup_grab_active()
+                    && !self.overview_search
+                {
                     self.control.set_overview(false);
                     return;
                 }
@@ -3400,6 +3466,19 @@ impl Runtime {
                 crate::windows::SessionMode::Gnome => "gnome",
             },
             "strip_offset": self.manager.strip_offset(),
+            // How the focused column is marked (#1497), and where
+            // PaperWM's selection frames this frame (the window rectangle;
+            // the selection reaches 10px past it).
+            "focus_indicator": match self.manager.focus_indicator() {
+                crate::windows::FocusIndicator::PaperWm => "paperwm",
+                crate::windows::FocusIndicator::Ring => "ring",
+                crate::windows::FocusIndicator::None => "none",
+            },
+            "high_contrast": self.manager.high_contrast(),
+            "selection_rect": self
+                .manager
+                .selection_rect()
+                .map(|g| [g.loc.x, g.loc.y, g.size.w, g.size.h]),
             // Where the strip is drawn this frame: trails the target
             // on niri's view-movement spring, equal once settled.
             "strip_view": self.manager.strip_view(),
@@ -3461,6 +3540,13 @@ impl Runtime {
                     }),
                     // The committed ext-background-effect blur region,
                     // surface-local, as the client sent it (null: none).
+                    // Blurred behind as a whole at the shell's request
+                    // (Blur my Shell's applications).
+                    "blur_behind": self.blur_policy.blurs(app_of(w.id).as_deref()),
+                    "blur_style": {
+                        "radius": self.state.protocols.background_effects.style().radius,
+                        "brightness": self.state.protocols.background_effects.style().brightness,
+                    },
                     "blur_region": self.manager.surface_of(w.id)
                         .and_then(|s| crate::background_effect::blur_region(&s))
                         .map(|rects| rects.iter()
@@ -4986,7 +5072,7 @@ impl Runtime {
         if overview.is_none() {
             elements
                 .tile
-                .extend(focus_ring_elements(&self.manager, view, None));
+                .extend(focus_ring_elements(&self.manager, view, accent));
         }
         elements.top = switcher_elements(
             renderer,
@@ -5468,6 +5554,14 @@ impl Runtime {
                 },
             );
         }
+        if !held.touches.is_empty() {
+            for slot in held.touches {
+                self.manager
+                    .on_input(&mut self.state, ManagerInput::TouchUp { slot, time });
+            }
+            self.manager
+                .on_input(&mut self.state, ManagerInput::TouchFrame { time });
+        }
     }
 
     fn remote_input(
@@ -5493,6 +5587,7 @@ impl Runtime {
                 keys: Default::default(),
                 buttons: Default::default(),
                 keysyms: Default::default(),
+                touches: Default::default(),
             });
         let input = match input {
             RemoteInput::Key { evdev, pressed } => {
@@ -5569,8 +5664,46 @@ impl Runtime {
                 stop: crate::windows::AxisStop::NONE,
                 time,
             },
+            RemoteInput::TouchDown { slot, x, y } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.insert(slot) {
+                    return;
+                }
+                ManagerInput::TouchDown {
+                    slot,
+                    pos: (x, y).into(),
+                    time,
+                }
+            }
+            RemoteInput::TouchMotion { slot, x, y } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.contains(&slot) {
+                    return;
+                }
+                ManagerInput::TouchMotion {
+                    slot,
+                    pos: (x, y).into(),
+                    time,
+                }
+            }
+            RemoteInput::TouchUp { slot } => {
+                let slot = remote_touch_slot(session_id, slot);
+                if !held.touches.remove(&slot) {
+                    return;
+                }
+                ManagerInput::TouchUp { slot, time }
+            }
         };
+        let touch = matches!(
+            input,
+            ManagerInput::TouchDown { .. }
+                | ManagerInput::TouchMotion { .. }
+                | ManagerInput::TouchUp { .. }
+        );
         self.on_manager_input(input);
+        if touch {
+            self.on_manager_input(ManagerInput::TouchFrame { time });
+        }
     }
 
     /// mutter's `notify_keyval` (meta-virtual-input-device-native.c):
@@ -6026,6 +6159,90 @@ impl Runtime {
         self.control.set_window_near_panel(near);
     }
 
+    /// Which windows reach each GTK dash surface (`DockOverlap`), for
+    /// Dash to Dock's intellihide; and when what layer surfaces reserve
+    /// on the primary output changed (a fixed dock), maximized and tiled
+    /// windows refit to the new work area.
+    fn publish_dock_overlap(&mut self) {
+        let reserved = self.state.primary_reserved();
+        if reserved != self.layer_reserved {
+            self.layer_reserved = reserved;
+            self.manager.reapply_derived_layouts(&mut self.state);
+        }
+        let placed = crate::layer::layer_layout(&self.state);
+        for (surface, output) in self.state.gtk_dashes() {
+            let Some(output) = output else { continue };
+            let Some((_, (x, y), _)) = placed.iter().find(|(s, _, _)| *s == surface) else {
+                continue;
+            };
+            let Some(size) = crate::layer::placed_size(&self.state, &surface) else {
+                continue;
+            };
+            if size.w > 0 && size.h > 0 {
+                self.dock_rects
+                    .insert(output, Rectangle::new((*x, *y).into(), size));
+            }
+        }
+        // Hidden docks' edge strips are pointer barriers (Dash to Dock's
+        // pressure reveal): relative motion on DRM pushes past them, and
+        // elsewhere reaching one is the push.
+        let mut barriers = Vec::new();
+        for (surface, output) in self.state.dock_edges() {
+            let Some(output) = output else { continue };
+            let Some((_, (x, y), _)) = placed.iter().find(|(s, _, _)| *s == surface) else {
+                continue;
+            };
+            let Some(size) = crate::layer::placed_size(&self.state, &surface) else {
+                continue;
+            };
+            let rect = Rectangle::new((*x, *y).into(), size);
+            let screen = Rectangle::new(
+                self.state.loc_for_output(Some(&output)).into(),
+                self.state.size_for_output(Some(&output)),
+            );
+            if let Some(side) = crate::dock_pressure::side_of(rect, screen) {
+                barriers.push(crate::dock_pressure::Barrier { output, rect, side });
+            }
+        }
+        let threshold = self.dock_pressure_threshold;
+        let revealed: Vec<String> = match &mut self.backend {
+            #[cfg(feature = "drm")]
+            Backend::Drm(drm) => {
+                drm.set_dock_barriers(barriers, threshold);
+                drm.take_dock_pressure()
+            }
+            #[allow(unreachable_patterns)]
+            _ => {
+                self.dock_pressure.set(barriers, threshold);
+                self.dock_pressure
+                    .reached(self.manager.pointer_pos())
+                    .into_iter()
+                    .collect()
+            }
+        };
+        for output in revealed {
+            eprintln!("tuna-compositor: dock pressure on {output}");
+            self.control.push_dock_pressure(output);
+        }
+        // An output that went away takes its dock with it.
+        let outputs: Vec<String> = self
+            .state
+            .output_entries()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        self.dock_rects.retain(|output, _| outputs.contains(output));
+        let mut docks = std::collections::BTreeMap::new();
+        for (output, dock) in &self.dock_rects {
+            let screen = Rectangle::new(
+                self.state.loc_for_output(Some(output)).into(),
+                self.state.size_for_output(Some(output)),
+            );
+            docks.insert(output.clone(), self.manager.dock_overlap(*dock, screen));
+        }
+        self.control.set_dock_overlap(docks);
+    }
+
     /// The flagged windows' attention flags (`WindowAttention`), for
     /// gnome-shell's "“%s” is ready" notification.
     fn publish_window_attention(&mut self) {
@@ -6192,11 +6409,20 @@ impl Runtime {
         // Timed producers are served no more often than the display
         // rate: a gate that is due but cannot act yet (the IME bridge
         // while locked, say) costs what the fixed loop did, never a spin.
-        let mut wake = IDLE_WAKE;
+        // The fallback lengthens while the loop stays idle, and ends
+        // only where nothing else can wake it (no descriptor watch on the
+        // runtime dir, a calloop timer, a clock-driven wallpaper).
+        let quiet = self.loop_timers == 0 && self.blank_watched && !self.wallpaper.follows_clock();
+        let fallback = if quiet {
+            idle_fallback(self.idle_streak)
+        } else {
+            IDLE_WAKE
+        };
+        let mut wake = fallback;
         // Whether any of them is due by the time the fallback wake fires.
         let mut timed = false;
         let mut due = |after: Duration| {
-            timed |= after <= IDLE_WAKE;
+            timed |= after <= fallback;
             wake = wake.min(after.max(FRAME_BUDGET));
         };
         // An inhibited session neither blanks nor locks; its end is
@@ -6259,6 +6485,10 @@ impl Runtime {
             self.auth.next_deadline(),
             // A pending launch's startup sequence timing out (#1193).
             self.state.startup.next_deadline(),
+            // The held OSK delete key's next deletion (#1201).
+            self.osk_delete_deadline(),
+            // The shell's window activation tokens, before they expire.
+            self.control.token_deadline(self.manager.model()),
             // An owed frame held to the display rate (#1542).
             paced,
         ]
@@ -6334,7 +6564,6 @@ impl Runtime {
         // draw: a pending calloop timer, shell files nobody reports (the
         // tick reads them instead) and a wallpaper that follows the clock
         // all keep the loop to its full ticks.
-        let quiet = self.loop_timers == 0 && self.blank_watched && !self.wallpaper.follows_clock();
         NextWake {
             after,
             idle: !timed && quiet,
@@ -6617,6 +6846,25 @@ impl Runtime {
         }
         if let Some(click) = outcome.dwell_click {
             self.set_dwell_click_type(click);
+        }
+        if let Some((sigma, brightness)) = outcome.blur_style {
+            let style = crate::background_effect::BlurStyle::from_wire(sigma, brightness);
+            eprintln!(
+                "tuna-compositor: blur style: radius {} brightness {}",
+                style.radius, style.brightness
+            );
+            self.state.protocols.background_effects.set_style(style);
+        }
+        if let Some(threshold) = outcome.dock_pressure {
+            eprintln!("tuna-compositor: dock pressure threshold {threshold}");
+            self.dock_pressure_threshold = threshold;
+        }
+        if let Some(policy) = outcome.blur_windows {
+            eprintln!(
+                "tuna-compositor: blur behind windows: apps {:?} all {} except {:?}",
+                policy.apps, policy.all, policy.except
+            );
+            self.blur_policy = policy;
         }
         if let Some((grayscale, fade)) = outcome.wellbeing_effects {
             self.wellbeing_effects.set(
@@ -7037,6 +7285,17 @@ impl Runtime {
         crate::grid_trace::stage(&self.state, "publish_overview_previews");
         self.publish_panel_proximity();
         crate::grid_trace::stage(&self.state, "publish_panel_proximity");
+        self.publish_dock_overlap();
+        let blurred = self.manager.blurred_windows(&self.blur_policy);
+        self.state
+            .protocols
+            .background_effects
+            .set_blurred_windows(blurred);
+        let shell = self.state.shell_layer_surfaces();
+        self.state
+            .protocols
+            .background_effects
+            .set_shell_surfaces(shell);
         self.publish_window_attention();
         if !idle
             || arrived
@@ -7097,14 +7356,14 @@ impl Runtime {
         let Some(flips) = &self.flips else {
             return false;
         };
-        if !crate::wake::ready_within(&flips.events, Duration::ZERO).unwrap_or(false) {
+        if !crate::wake::ready_within(&flips.events, Some(Duration::ZERO)).unwrap_or(false) {
             return false;
         }
         let handle = events.handle();
         if handle.disable(&flips.token).is_err() {
             return false;
         }
-        let others = crate::wake::ready_within(events, Duration::ZERO);
+        let others = crate::wake::ready_within(events, Some(Duration::ZERO));
         if let Err(error) = handle.enable(&flips.token) {
             eprintln!("tuna-compositor: drm: page flips unwatched: {error}");
             return false;
@@ -7457,6 +7716,43 @@ impl Runtime {
                         .as_deref()
                         .unwrap_or_default(),
                 ));
+            let look = (self.manager.focus_indicator(), self.manager.high_contrast());
+            self.manager
+                .set_high_contrast(raw.high_contrast.unwrap_or(false));
+            if let Some(strip) = &raw.strip {
+                self.manager
+                    .set_focus_indicator(crate::windows::FocusIndicator::from_nick(
+                        &strip.focus_indicator,
+                    ));
+                // Scroll mode follows the key (Quick Settings, gsettings,
+                // the saved choice at login) when the key changes.
+                let stale = self.strip_written.is_some_and(|(value, at)| {
+                    value != strip.enabled && now.saturating_duration_since(at) < STRIP_WRITE_GRACE
+                });
+                if !stale {
+                    self.strip_written = None;
+                }
+                if !stale && self.strip_setting != Some(strip.enabled) {
+                    self.strip_setting = Some(strip.enabled);
+                    let scrolling =
+                        self.manager.session_mode() == crate::windows::SessionMode::Scroll;
+                    if scrolling != strip.enabled {
+                        self.manager.set_scroll(&mut self.state, strip.enabled);
+                        self.active_at = now;
+                        self.publish_state();
+                    }
+                }
+            }
+            // A new look repaints at once, even with nothing else moving.
+            if look != (self.manager.focus_indicator(), self.manager.high_contrast()) {
+                self.active_at = now;
+            }
+        }
+        // Super+Shift+T flips are written back so the choice persists.
+        for enabled in self.manager.take_mode_writes() {
+            self.strip_setting = Some(enabled);
+            self.strip_written = Some((enabled, now));
+            self.wm_preferences.write_strip_enabled(enabled);
         }
         if !self.is_locked() {
             self.manager.repick_pointer_window(&mut self.state);
@@ -7793,7 +8089,7 @@ impl Runtime {
                     if overview.is_none() && show_content {
                         elements
                             .tile
-                            .extend(focus_ring_elements(&self.manager, view, None));
+                            .extend(focus_ring_elements(&self.manager, view, accent));
                     }
                     elements.top = switcher_elements(
                         renderer,
@@ -8250,7 +8546,7 @@ impl Runtime {
                     if overview.is_none() && show_content {
                         elements
                             .tile
-                            .extend(focus_ring_elements(&self.manager, view, None));
+                            .extend(focus_ring_elements(&self.manager, view, accent));
                     }
                     elements.top = switcher_elements(
                         renderer,
@@ -9080,6 +9376,9 @@ fn admit_background_blur(
     supported
 }
 
+/// How long a read that predates a keyboard flip's write is ignored.
+const STRIP_WRITE_GRACE: Duration = Duration::from_secs(3);
+
 /// One output's surfaces, front to back, with GNOME's tile preview
 /// slotted in: `elements[..above]` draw over the preview (the dragged
 /// window, its popups and the shell's layers), the rest beneath it.
@@ -9151,6 +9450,7 @@ impl Scene {
         if blurred.is_empty() {
             return self;
         }
+        let style = state.protocols.background_effects.style();
         for (index, element) in self.elements.iter().enumerate() {
             let Some(surface) = blurred.iter().find(|b| b.id == *element.id()) else {
                 continue;
@@ -9163,11 +9463,17 @@ impl Scene {
             let sx = f64::from(geometry.size.w) / f64::from(surface.size.w);
             let sy = f64::from(geometry.size.h) / f64::from(surface.size.h);
             let rects = crate::background_blur::frame_rects(&surface.rects, geometry, sx, sy);
+            let (radius, brightness) = if surface.styled {
+                (style.radius, style.brightness)
+            } else {
+                (crate::background_blur::BLUR_RADIUS, 1.0)
+            };
             let behind = crate::background_blur::Behind {
                 index,
                 rects,
-                radius: (crate::background_blur::BLUR_RADIUS * sx.max(sy)) as f32,
+                radius: (radius * sx.max(sy)) as f32,
                 alpha: element.alpha(),
+                brightness,
             };
             let Some(sample) = behind.sample() else {
                 continue;
@@ -9366,20 +9672,95 @@ fn tile_elements(
     })
 }
 
-/// niri's focus ring in scroll mode (its default `focus-ring`): 4px of
-/// #7fc8ff around the focused column, outside its edges, where the
-/// strip's 16px gaps leave room.
+/// The focused column's mark in scroll mode, by `org.tuna.shell.strip
+/// focus-indicator` (#1497): PaperWM's selection (the default), niri's
+/// ring, or nothing. Drawn with the tile preview, beneath the windows.
 fn focus_ring_elements(
     manager: &WindowManager,
     view: View,
-    tint: Option<crate::night_light::ColorGains>,
+    accent: [f32; 3],
+) -> Vec<smithay::backend::renderer::element::solid::SolidColorRenderElement> {
+    if manager.session_mode() != crate::windows::SessionMode::Scroll {
+        return Vec::new();
+    }
+    match manager.focus_indicator() {
+        crate::windows::FocusIndicator::PaperWm => {
+            selection_elements(manager, view, accent, manager.high_contrast())
+        }
+        crate::windows::FocusIndicator::Ring => niri_ring_elements(manager, view),
+        crate::windows::FocusIndicator::None => Vec::new(),
+    }
+}
+
+/// PaperWM's selection ([`crate::focus_selection`]): the accent, half
+/// opaque with a soft edge (opaque with a plain edge in high contrast),
+/// as a rounded rectangle 10px outside the focused window, concentric
+/// with its 15px corners.
+fn selection_elements(
+    manager: &WindowManager,
+    view: View,
+    accent: [f32; 3],
+    high_contrast: bool,
+) -> Vec<smithay::backend::renderer::element::solid::SolidColorRenderElement> {
+    use crate::focus_selection::{pieces, FEATHER, OPACITY, PROTRUSION, WINDOW_RADIUS};
+    use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+    use smithay::backend::renderer::element::Id;
+    let Some(rect) = manager.selection_rect() else {
+        return Vec::new();
+    };
+    let p = PROTRUSION;
+    let outer = Rectangle::from_extremities(
+        view.physical(f64::from(rect.loc.x - p), f64::from(rect.loc.y - p)),
+        view.physical(
+            f64::from(rect.loc.x + rect.size.w + p),
+            f64::from(rect.loc.y + rect.size.h + p),
+        ),
+    );
+    let radius = (WINDOW_RADIUS + f64::from(p)) * view.scale;
+    let (ramp, opacity) = if high_contrast {
+        (1.0, 1.0)
+    } else {
+        (1.0 + FEATHER * view.scale, OPACITY)
+    };
+    let [r, g, b] = accent;
+    // Stable ids per piece index keep damage tracking quiet at rest.
+    thread_local! {
+        static IDS: std::cell::RefCell<Vec<Id>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let pieces = pieces(outer, radius, ramp);
+    IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        while ids.len() < pieces.len() {
+            ids.push(Id::new());
+        }
+        pieces
+            .into_iter()
+            .zip(ids.iter())
+            .map(|((geo, coverage), id)| {
+                // Premultiplied.
+                let a = opacity * coverage;
+                SolidColorRenderElement::new(
+                    id.clone(),
+                    geo,
+                    0usize,
+                    Color32F::new(r * a, g * a, b * a, a),
+                    Kind::Unspecified,
+                )
+            })
+            .collect()
+    })
+}
+
+/// niri's focus ring in scroll mode (its default `focus-ring`): 4px of
+/// #7fc8ff around the focused column, outside its edges, where the
+/// strip's 16px gaps leave room.
+fn niri_ring_elements(
+    manager: &WindowManager,
+    view: View,
 ) -> Vec<smithay::backend::renderer::element::solid::SolidColorRenderElement> {
     use smithay::backend::renderer::element::solid::SolidColorRenderElement;
     use smithay::backend::renderer::element::Id;
     const WIDTH: i32 = 4;
-    if manager.session_mode() != crate::windows::SessionMode::Scroll {
-        return Vec::new();
-    }
     let Some(rect) = manager
         .model()
         .focused()
@@ -9398,12 +9779,7 @@ fn focus_ring_elements(
     if w <= 2 * b || h <= 2 * b {
         return Vec::new();
     }
-    let [fr, fg, fb] = tint
-        .map(|gains| {
-            crate::night_light::apply_gains([0x7f as f32 / 255.0, 0xc8 as f32 / 255.0, 1.0], gains)
-        })
-        .unwrap_or([0x7f as f32 / 255.0, 0xc8 as f32 / 255.0, 1.0]);
-    let color = Color32F::new(fr, fg, fb, 1.0);
+    let color = Color32F::new(0x7f as f32 / 255.0, 0xc8 as f32 / 255.0, 1.0, 1.0);
     let at = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, smithay::utils::Physical> {
         Rectangle::new((r.loc.x + x, r.loc.y + y).into(), (w, h).into())
     };
@@ -10249,6 +10625,7 @@ fn draw_slots(
                     &under,
                     blur.radius,
                     blur.alpha,
+                    blur.brightness,
                     output,
                 )?;
             }
@@ -10694,7 +11071,8 @@ fn run_loop(
         // they are served alone, and an idle tick follows.
         let waited = Instant::now();
         let (quiet, flips, wait) = if next.idle || next.flips {
-            match crate::wake::ready_within(&event_loop, next.after) {
+            let timeout = (next.after != FOREVER).then_some(next.after);
+            match crate::wake::ready_within(&event_loop, timeout) {
                 Ok(true) => (
                     false,
                     next.flips
@@ -10716,8 +11094,14 @@ fn run_loop(
             Ok(())
         } else {
             event_loop
-                .dispatch(Some(wait), &mut runtime)
+                .dispatch((wait != FOREVER).then_some(wait), &mut runtime)
                 .map_err(|e| RuntimeError::Loop(e.to_string()))
+        };
+        // Only a run of waits that nothing ended lengthens the fallback.
+        runtime.idle_streak = if quiet {
+            runtime.idle_streak.saturating_add(1)
+        } else {
+            0
         };
         #[cfg(feature = "drm")]
         if let Some(monitor) = &sleep_monitor {
@@ -10800,6 +11184,20 @@ fn input_time(input: &ManagerInput) -> u64 {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_quiet_fallback_backs_off_to_no_timeout() {
+        // #1542: after activity the idle ticks come at 0.5, 1, 2 … 32 s,
+        // then the loop waits for an event or a deadline only.
+        let waits: Vec<Duration> = (0..=IDLE_BACKOFF_STEPS).map(idle_fallback).collect();
+        assert_eq!(waits.first(), Some(&IDLE_WAKE));
+        assert_eq!(waits.last(), Some(&Duration::from_secs(32)));
+        assert!(waits.windows(2).all(|pair| pair[1] == pair[0] * 2));
+        assert_eq!(idle_fallback(IDLE_BACKOFF_STEPS + 1), FOREVER);
+        assert_eq!(idle_fallback(u32::MAX), FOREVER);
+        // Fewer than two minutes of idle ticks in all before it stops.
+        assert!(waits.iter().sum::<Duration>() < Duration::from_secs(64));
+    }
 
     #[test]
     fn unlock_outcome_reports_only_what_the_worker_returned() {
