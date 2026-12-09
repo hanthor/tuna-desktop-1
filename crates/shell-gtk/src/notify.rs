@@ -826,8 +826,18 @@ impl NotifyUi {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list.add_css_class("message-view");
-        let scroller = gtk::ScrolledWindow::builder()
+        // Every message keeps its natural height, as in GNOME's
+        // St.ScrollView, once the list outgrows the pane (#1561). A
+        // viewport's default MINIMUM policy hands the list only its
+        // minimum height, which squeezes each collapsed group (a scrolled
+        // window, its minimum near nothing) down to its top card's header
+        // and lets single cards spill over the next.
+        let viewport = gtk::Viewport::builder()
+            .vscroll_policy(gtk::ScrollablePolicy::Natural)
             .child(&list)
+            .build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&viewport)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
@@ -2830,6 +2840,119 @@ mod timer_tests {
             tray_step(Shown, Some(1), &[(2, n, false), (1, n, true)]),
             TrayStep::Stay
         );
+    }
+}
+
+#[cfg(test)]
+mod gtk_list_layout_tests {
+    use super::*;
+
+    /// Run the main loop for `ms`: mapping, layout and the zoom-ins land.
+    fn run_for(ms: u64) {
+        let done = Rc::new(Cell::new(false));
+        let flag = done.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || flag.set(true));
+        while !done.get() {
+            glib::MainContext::default().iteration(true);
+        }
+    }
+
+    /// Many notifications (#1561): once the list outgrows the calendar's
+    /// pane every message still gets its natural height, one under the
+    /// next, as in GNOME's scrolled MessageView. The list used to get only
+    /// its minimum height, squeezing collapsed groups to a header and
+    /// letting single cards draw over their neighbours.
+    #[test]
+    #[ignore = "requires an owned Xvfb/private D-Bus session and explicit admission"]
+    fn actual_gtk_many_notifications_stack_without_overlap() {
+        assert_eq!(std::env::var("TUNA_REQUIRE_NOTIFY_UI").as_deref(), Ok("1"));
+        assert!(std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+        gtk::init().expect("real GTK display required");
+        let app = gtk::Application::builder()
+            .application_id("org.tuna.NotifyStackProof")
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let center = Arc::new(Mutex::new(NotificationCenter::new()));
+        let ui = NotifyUi::build(&app, center.clone(), false);
+        // As with the date menu open: everything goes to the list.
+        ui.set_banner_blocked(true);
+        let body = "A body long enough to wrap onto a second line of the card in the list";
+        {
+            let mut center = center.lock().unwrap();
+            for i in 0..14 {
+                // Five apps' groups of two or three.
+                let app = format!("Stack App {}", i % 5);
+                center.notify(
+                    &app,
+                    &format!("Grouped {i}"),
+                    body,
+                    Vec::new(),
+                    Urgency::Normal,
+                    None,
+                );
+            }
+            for i in 0..4 {
+                let app = format!("Single App {i}");
+                center.notify(
+                    &app,
+                    &format!("Single {i}"),
+                    body,
+                    Vec::new(),
+                    Urgency::Normal,
+                    None,
+                );
+            }
+        }
+        ui.refresh();
+        let window = gtk::Window::builder()
+            .application(&app)
+            .default_width(380)
+            .default_height(420)
+            .child(&ui.pane)
+            .build();
+        window.present();
+        run_for(1500);
+        assert!(ui.list.is_mapped(), "the calendar's list is on screen");
+        let scroller = ui
+            .list
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .expect("the list scrolls");
+        let (_, wanted, _, _) = ui.list.measure(gtk::Orientation::Vertical, ui.list.width());
+        assert!(
+            wanted > scroller.height(),
+            "the list outgrows its pane ({wanted} in {})",
+            scroller.height()
+        );
+        let mut items = 0;
+        let mut bottom = 0.0_f32;
+        let mut child = ui.list.first_child();
+        while let Some(item) = child {
+            child = item.next_sibling();
+            if !item.is_visible() {
+                continue;
+            }
+            let (_, natural, _, _) = item.measure(gtk::Orientation::Vertical, item.width());
+            assert!(
+                item.height() >= natural,
+                "message {items} squeezed to {} of its {natural} px",
+                item.height()
+            );
+            let bounds = item.compute_bounds(&ui.list).expect("listed item bounds");
+            assert!(
+                bounds.y() + 0.5 >= bottom,
+                "message {items} at {} overlaps the one above ending at {bottom}",
+                bounds.y()
+            );
+            bottom = bounds.y() + bounds.height();
+            items += 1;
+        }
+        // Five groups and four single cards.
+        assert_eq!(items, 9);
+        window.close();
+        ui.banner_window.close();
+        println!("NOTIFY-STACK pass 18 notifications (5 collapsed groups, 4 singles) overflowing the calendar list each keep their natural height, stacked without overlap; actual GTK layout under Xvfb");
     }
 }
 
