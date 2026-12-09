@@ -12,8 +12,6 @@
 //! Blur, Caffeine…), gets a settings page bound to the keys the shell
 //! and the extension watch (`extension_settings.rs`).
 
-// Some accessors are for the GTK tests (tests/extension_settings.rs).
-#[allow(dead_code)]
 mod extension_settings;
 
 use std::cell::RefCell;

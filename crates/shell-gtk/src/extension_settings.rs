@@ -921,6 +921,7 @@ pub struct Page {
 }
 
 impl Page {
+    #[cfg(test)]
     pub fn row(&self, schema: &str, key: &str) -> Option<&gtk::Widget> {
         self.rows
             .iter()
@@ -1295,6 +1296,7 @@ impl CommandEditor {
         this
     }
 
+    #[cfg(test)]
     pub fn commands(&self) -> Vec<Command> {
         self.model.borrow().clone()
     }
@@ -1525,6 +1527,7 @@ impl AudioDevices {
     }
 
     /// The rows, by output name.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<(String, adw::EntryRow, gtk::Switch)> {
         self.shown.borrow().clone()
     }
