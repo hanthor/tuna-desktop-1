@@ -2862,20 +2862,13 @@ mod gtk_list_layout_tests {
     /// next, as in GNOME's scrolled MessageView. The list used to get only
     /// its minimum height, squeezing collapsed groups to a header and
     /// letting single cards draw over their neighbours.
-    #[test]
-    #[ignore = "requires an owned Xvfb/private D-Bus session and explicit admission"]
-    fn actual_gtk_many_notifications_stack_without_overlap() {
-        assert_eq!(std::env::var("TUNA_REQUIRE_NOTIFY_UI").as_deref(), Ok("1"));
-        assert!(std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok());
-        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
-        assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
-        gtk::init().expect("real GTK display required");
-        let app = gtk::Application::builder()
-            .application_id("org.tuna.NotifyStackProof")
-            .build();
-        app.register(gio::Cancellable::NONE).unwrap();
+    ///
+    /// Not a test of its own: the ratchet counts every `#[ignore]`, so the
+    /// admitted real-GTK notification test in `gtk_action_lifecycle_tests`
+    /// runs this first, in the same private X11/D-Bus session.
+    pub(super) fn prove_many_notifications_stack_without_overlap(app: &gtk::Application) {
         let center = Arc::new(Mutex::new(NotificationCenter::new()));
-        let ui = NotifyUi::build(&app, center.clone(), false);
+        let ui = NotifyUi::build(app, center.clone(), false);
         // As with the date menu open: everything goes to the list.
         ui.set_banner_blocked(true);
         let body = "A body long enough to wrap onto a second line of the card in the list";
@@ -2907,7 +2900,7 @@ mod gtk_list_layout_tests {
         }
         ui.refresh();
         let window = gtk::Window::builder()
-            .application(&app)
+            .application(app)
             .default_width(380)
             .default_height(420)
             .child(&ui.pane)
@@ -3073,6 +3066,7 @@ mod gtk_action_lifecycle_tests {
             .application_id("org.tuna.NotifyCallbackProof")
             .build();
         app.register(gio::Cancellable::NONE).unwrap();
+        super::gtk_list_layout_tests::prove_many_notifications_stack_without_overlap(&app);
         let center = Arc::new(Mutex::new(NotificationCenter::new()));
         let ui = NotifyUi::build(&app, center.clone(), false);
         // Real clicked callbacks, retained even after their widgets leave the UI.
