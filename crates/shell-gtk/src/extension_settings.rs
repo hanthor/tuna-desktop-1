@@ -915,10 +915,19 @@ fn key_info(settings: &gio::Settings, key: &str) -> Option<(String, KeyRange)> {
 pub struct Page {
     pub page: adw::PreferencesPage,
     pub rows: Vec<(String, String, gtk::Widget)>,
-    // Held only to keep the editors alive with the page.
-    _commands: Option<Rc<CommandEditor>>,
-    _lists: Vec<Rc<StringListRow>>,
+    pub commands: Option<Rc<CommandEditor>>,
+    pub lists: Vec<Rc<StringListRow>>,
     pub audio: Option<Rc<AudioDevices>>,
+}
+
+impl Page {
+    #[cfg(test)]
+    pub fn row(&self, schema: &str, key: &str) -> Option<&gtk::Widget> {
+        self.rows
+            .iter()
+            .find(|(s, k, _)| s == schema && k == key)
+            .map(|(_, _, w)| w)
+    }
 }
 
 /// How a page reports what it did (an undo toast).
@@ -987,8 +996,8 @@ pub fn build_page(rows: &[(gio::Settings, SettingsRow)], notify: &Notify) -> Pag
     Page {
         page,
         rows: built,
-        _commands: commands,
-        _lists: lists,
+        commands,
+        lists,
         audio: None,
     }
 }
@@ -1287,6 +1296,11 @@ impl CommandEditor {
         this
     }
 
+    #[cfg(test)]
+    pub fn commands(&self) -> Vec<Command> {
+        self.model.borrow().clone()
+    }
+
     /// Store the model; rebuild the rows when the list itself changed.
     fn commit(self: &Rc<Self>, rebuild: bool) {
         write_commands(&self.settings, &self.model.borrow());
@@ -1510,6 +1524,12 @@ impl AudioDevices {
             strv("excluded-output-names"),
             renamed,
         )
+    }
+
+    /// The rows, by output name.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<(String, adw::EntryRow, gtk::Switch)> {
+        self.shown.borrow().clone()
     }
 
     fn update(self: &Rc<Self>) {
