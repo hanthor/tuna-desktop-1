@@ -101,6 +101,7 @@ mod anim_clock;
 mod app_favorites;
 mod app_integration;
 mod app_menu;
+mod app_remove;
 mod audio_devices;
 mod audio_selection;
 mod audio_state;
@@ -193,6 +194,7 @@ mod search_nav;
 mod services;
 mod shell_dbus;
 mod shortcut_consent;
+mod shortcuts_overlay;
 mod sound_feedback;
 mod startup_animation;
 mod switcher;
@@ -203,6 +205,7 @@ mod thunderbolt;
 mod transient;
 mod tray;
 mod tray_switch;
+mod updates;
 mod user_switch;
 mod wall_clock;
 mod weather;
@@ -1479,6 +1482,8 @@ struct PanelIcons {
     dnd: gtk::Image,
     airplane: gtk::Image,
     caffeine: gtk::Image,
+    /// The update indicator (updates.rs).
+    updates: gtk::Image,
     volume: gtk::Image,
     power_profile: gtk::Image,
     battery: gtk::Box,
@@ -2035,6 +2040,19 @@ fn quick_settings_popover(
     // Tuna's own toggle after GNOME's.
     grid.add(&scrolling, None);
     grid.add(&caffeine_tile, Some(&caffeine_menu_ui));
+    // The update indicator's tile: present only while updates wait, and
+    // pressing it opens the store (updates.rs).
+    let updates_tile = qs_tile(updates::ICON, updates::TITLE, None);
+    updates_tile.present(false);
+    grid.add(&updates_tile, None);
+    let updates = {
+        let popover = popover.clone();
+        updates::Updates::start(
+            icons.updates,
+            updates_tile,
+            Rc::new(move || popover.popdown()),
+        )
+    };
     // Extension toggles follow the built-in ones, as GNOME's
     // `addExternalIndicator` items do.
     {
@@ -2250,6 +2268,7 @@ fn quick_settings_popover(
     airplane.attach();
     // The toggle and its settings live for the session.
     std::mem::forget(caffeine);
+    std::mem::forget(updates);
     // Do Not Disturb drives the shell's notification store (banners
     // held back) and mirrors GNOME's show-banners key.
     let notes_settings = settings(NOTIFICATIONS_SCHEMA).filter(|notes| {
@@ -2733,6 +2752,8 @@ fn build(app: &adw::Application) {
     let panel_airplane = status_icon(rfkill::ICON, false);
     panel_airplane.update_property(&[gtk::accessible::Property::Label(rfkill::TITLE)]);
     let panel_caffeine = status_icon(caffeine::ICON_ON, false);
+    // Tuna's update indicator (#1713): shown while updates wait.
+    let panel_updates = status_icon(updates::ICON, false);
     let panel_volume = status_icon("audio-volume-high-symbolic", false);
     let panel_power_profile = status_icon("power-profile-balanced-symbolic", false);
     let panel_battery = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -2971,6 +2992,7 @@ fn build(app: &adw::Application) {
             dnd: panel_dnd,
             airplane: panel_airplane,
             caffeine: panel_caffeine,
+            updates: panel_updates,
             volume: panel_volume,
             power_profile: panel_power_profile,
             battery: panel_battery,
@@ -3764,6 +3786,8 @@ fn build(app: &adw::Application) {
     let workspace_popup = ws_popup::WorkspacePopup::new(app.upcast_ref());
     // GNOME's Run a Command dialog (Alt+F2, #357 lockdown gate inside).
     let run_dialog = run_dialog::RunDialog::new(app.upcast_ref());
+    // Tuna's Super+? keyboard shortcuts overlay.
+    let shortcuts_overlay = shortcuts_overlay::ShortcutsOverlay::new(app.upcast_ref());
 
     // GNOME's input-source policy (#346): MRU switching with its popup,
     // per-window sources, saved order. It drives the compositor's keymap
@@ -3872,6 +3896,7 @@ fn build(app: &adw::Application) {
             let brightness_controller = brightness_controller.clone();
             let workspace_popup_keys = workspace_popup.clone();
             let run_dialog = run_dialog.clone();
+            let shortcuts_overlay = shortcuts_overlay.clone();
             let (panel_window_keys, panel_held_keys) = (window.clone(), panel_held.clone());
             let ctrl_alt_tab_keys = ctrl_alt_tab.clone();
             let clipboard_keys = clipboard_ui.clone();
@@ -4010,6 +4035,7 @@ fn build(app: &adw::Application) {
                     Action::RunDialog => {
                         run_dialog.open();
                     }
+                    Action::ShowKeyboardShortcuts => shortcuts_overlay.toggle(),
                     Action::SwitchMonitor => {
                         let accelerator = fired_accelerator.borrow().clone();
                         monitor_switch_popup.binding(&accelerator);
@@ -4257,6 +4283,7 @@ fn build(app: &adw::Application) {
         let wm_settings = keybindings::wm_settings();
         let mutter_settings = keybindings::mutter_settings();
         let media_settings = keybindings::media_settings();
+        let shortcuts_settings = shortcuts_overlay::settings();
         // gsd-media-keys owns the media-keys schema's bindings whenever it
         // runs (every hardware session, tuna-session.target). Until the
         // watch has answered the shell binds none of them, so a daemon
@@ -4271,6 +4298,7 @@ fn build(app: &adw::Application) {
                 media_settings.clone(),
                 gnome_shell.clone(),
             );
+            let shortcuts_settings = shortcuts_settings.clone();
             let shell = shell.clone();
             let gsd_media_keys = gsd_media_keys.clone();
             let clipboard_keys_settings = clipboard_settings.clone();
@@ -4294,6 +4322,8 @@ fn build(app: &adw::Application) {
                     gsd_media_keys.get().unwrap_or(true),
                     &clipboard::accelerators(clipboard_keys_settings.as_ref()),
                 );
+                let mut list = list;
+                list.extend(shortcuts_overlay::own_bindings(shortcuts_settings.as_ref()));
                 let accels: Vec<(String, u32, u32)> = list
                     .iter()
                     .map(|b| (b.accelerator.clone(), b.modes, b.flags))
@@ -4362,6 +4392,7 @@ fn build(app: &adw::Application) {
             // The clipboard history's shortcut is grabbed only while
             // the history is on (#1556).
             clipboard::settings(),
+            shortcuts_settings,
         ]
         .into_iter()
         .flatten()
