@@ -267,8 +267,8 @@ This matches Mutter 51's initial-focus path:
 and [drag focus sends the destination its offer while restricting source-less drags to the origin client](https://github.com/GNOME/mutter/blob/51.0/src/wayland/meta-wayland-data-device.c#L337-L397).
 
 `scripts/tuna-gtk-shell-proof --app-menu-only --artifacts DIR` runs
-G-FAVORITES-IMPORT, G-APP-MENU, G-DASH-PIN-DND and G-FAVORITES-LIVE (#1182,
-#1183): the old `tuna-shell/favorites.json` pins, seeded before the shell
+G-FAVORITES-IMPORT, G-APP-MENU, G-APP-MENU-FLATPAK, G-UPDATES, G-DASH-PIN-DND
+and G-FAVORITES-LIVE (#1182, #1183, #1708, #1713): the old `tuna-shell/favorites.json` pins, seeded before the shell
 starts with `favorite-apps` unset, imported once into the key and shown in the
 dash; the app-icon
 menu from a right click, a long press and Shift+F10 or Menu (rows pressed
@@ -1749,6 +1749,16 @@ samples them at 0, 50 and 100 ms of the thumbnails' fade in and 50 ms into
 the fade out (Alt+Escape, which cancels without moving focus), where GNOME's
 ease-out quad gives 0, 191/255 and 1, then 64/255. The grid-cancel comparison
 slice skips the sampling: its old binaries predate the published alphas.
+
+`scripts/tuna-startup-animation-proof` (`scripts/lib/startup_anim_proof.py`)
+launches `tuna-compositor --startup-overview` with `TUNA_ANIMATION_CLOCK`
+frozen from startup and `TUNA_GRID_TRACE=1`, verifying GNOME 51's
+`runStartupAnimation` (`crates/shell-gtk/src/startup_animation.rs`,
+`crates/shell-gtk/src/overview.rs`) by layer geometry and `scrot` pixels at 0,
+250, 500, 750 and 1000 ms (`G-STARTUP-ANIM-CLOCK`), one-shot behaviour across
+reopen and desktop-first sessions (`G-STARTUP-ANIM-ONESHOT`), and Reduced
+Motion, animations off, `GNOME_SHELL_SLOWDOWN_FACTOR=2` and Dash to Dock
+(`G-STARTUP-ANIM-POLICY`).
 
 The native grid cancellation proof admits its held drag only after the
 neighboring-page preview is showing **and** the normal page arrows have
