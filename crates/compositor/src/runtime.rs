@@ -2149,7 +2149,7 @@ impl Runtime {
             // gnome-session owns the name at the login screen.
             session_manager: if crate::login_services::Service::SessionManager.runs(session.greeter)
             {
-                crate::session_manager::start()
+                crate::session_manager::start(&session.socket_name)
             } else {
                 crate::session_manager::Share::default()
             },
@@ -2258,6 +2258,7 @@ impl Runtime {
         );
         if starts_in_overview {
             runtime.control.set_overview(true);
+            runtime.overview_motion.snap(true);
         }
         Ok((runtime, event_loop))
     }
