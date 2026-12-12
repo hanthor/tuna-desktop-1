@@ -172,6 +172,11 @@ CODE_OWNED = [
     # Window sessions: only session-restore-gtk drives them from a real GTK
     # app (#1631).
     ("crates/compositor/src/xdg_session.rs", ["session-restore-gtk"]),
+    # App relaunch (#1634): its store, the session manager serving it and
+    # the switch's schema run G-APP-RESTORE* there too.
+    ("crates/compositor/src/app_restore.rs", ["session-restore-gtk"]),
+    ("crates/compositor/src/session_manager.rs", ["session-restore-gtk"]),
+    ("share/glib-2.0/schemas/*", ["session-restore-gtk"]),
     # The Ctrl+Alt+Tab popup's speech (G-ORCA-SPEECH-CTRL-ALT-TAB) is
     # proven only in orca-speech.
     ("crates/shell-gtk/src/ctrl_alt_tab.rs", ["orca-speech"]),
@@ -307,6 +312,9 @@ OWNED = [
     ("scripts/tuna-magnifier-scroll-proof", ["gtk-shell"]),
     # G-BATGAUGE-* (#1724): the battery gauge in the top bar and the pill.
     ("scripts/tuna-battery-gauge-proof", ["gtk-shell"]),
+    # G-STARTUP-ANIM-* (#1452): GNOME 51 runStartupAnimation pixel proof.
+    ("scripts/tuna-startup-animation-proof", ["gtk-shell"]),
+    ("scripts/lib/startup_anim_proof.py", ["gtk-shell"]),
     ("scripts/tuna-overview-swipe-stack-proof", ["drm-smoke"]),
     ("scripts/lib/motion_pairing.py", ["gtk-shell"]),
     ("scripts/lib/tuna-window-lifecycle-client.py", ["gtk-shell"]),
@@ -362,7 +370,8 @@ OWNED = [
     # G-QS-KBD-BACKLIGHT, P-PN-05) and its gsd-rfkill/gsd-power stand-in.
     ("scripts/lib/tuna-airplane-kbd-proof.sh", ["gtk-shell", "journey"]),
     ("scripts/lib/tuna-gsd-rfkill-kbd-stub.py", ["gtk-shell"]),
-    ("scripts/lib/tuna-panel-dash-check.py", ["gtk-shell"]),
+    # Shared by G-PANEL-LAYOUT / G-DASH-FAVORITES-RUNNING and installed V-PANEL-LAYOUT (#1198, #1199).
+    ("scripts/lib/tuna-panel-dash-check.py", ["gtk-shell", "marlin-vm"]),
     ("docs/walkthrough*", ["gtk-shell"]),
     ("scripts/tuna-journey", ["journey"]),
     ("scripts/tuna-release", ["journey"]),
