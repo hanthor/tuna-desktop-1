@@ -1974,6 +1974,14 @@ fn apply_command(
                 );
             };
             if model.set_active_workspace(workspace) {
+                // Greppable end-to-end signal for the CI journey, as the
+                // compositor's built-in workspace keys emit: the GTK shell
+                // owns those keys in its own session, so its FocusWorkspace
+                // is the path that actually switches there.
+                eprintln!(
+                    "tuna-compositor: workspace now {}",
+                    model.active_workspace()
+                );
                 (CommandStatus::Applied, None)
             } else {
                 (
