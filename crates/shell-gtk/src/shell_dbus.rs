@@ -1768,8 +1768,21 @@ mod caller_grab_rule_tests {
     #[test]
     fn typing_keys_need_a_chord() {
         for typed in [
-            0x61, 0x41, 0x31, 0x20, 0x21, 0xff0d, 0xff08, 0xff09, 0xff1b, 0xffff, 0xff51, 0xffb1,
-            0xe9, 0x0100_20ac, 0xfe51,
+            0x61,
+            0x41,
+            0x31,
+            0x20,
+            0x21,
+            0xff0d,
+            0xff08,
+            0xff09,
+            0xff1b,
+            0xffff,
+            0xff51,
+            0xffb1,
+            0xe9,
+            0x0100_20ac,
+            0xfe51,
         ] {
             assert!(!caller_may_grab(typed, 0), "{typed:#x}");
             assert!(
@@ -1814,7 +1827,15 @@ mod caller_grab_rule_tests {
             | tuna_shell_control::MODE_UNLOCK_SCREEN;
         let mut grabs = Grabs::default();
         for typed in [
-            "a", "<Shift>a", "1", "<Shift>exclam", "space", "Return", "BackSpace", "Tab", "Left",
+            "a",
+            "<Shift>a",
+            "1",
+            "<Shift>exclam",
+            "space",
+            "Return",
+            "BackSpace",
+            "Tab",
+            "Left",
             "KP_1",
         ] {
             assert_eq!(grabs.grab(":1.5", typed, all), 0, "{typed} in every mode");
