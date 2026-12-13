@@ -187,8 +187,15 @@ def wait_log(log_path, needle, start_bytes=0, timeout=20):
     while time.monotonic() < end:
         try:
             text = log_path.read_text(errors="replace")[start_bytes:]
-            if needle in text:
-                return len(text) + start_bytes
+            idx = text.find(needle)
+            if idx >= 0:
+                # Mark just past the matched line, not end-of-file: the
+                # next waited line is often logged in the same 50 ms poll
+                # window (the startup animation logs "start" and its first
+                # frame back to back), and an EOF mark would skip it and
+                # time out waiting for a line already in the log.
+                nl = text.find("\n", idx)
+                return start_bytes + (len(text) if nl < 0 else nl + 1)
         except OSError:
             pass
         time.sleep(0.05)
