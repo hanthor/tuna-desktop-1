@@ -383,7 +383,10 @@ UI classification remain required for both legs.
 - **Name-based allowlists.** The `org.gnome.Shell` allowlist trusts
   whoever owns an allowlisted well-known name, as GNOME does. A same-user
   process that claims `org.gnome.Settings` first passes it. Those methods
-  only show OSDs and open search or the app grid.
+  show OSDs, open search or the app grid, and grab shortcuts: a key with
+  Ctrl, Alt or Super, or a media, function or similar key alone. A caller
+  cannot grab the keys people type with (`shell_dbus.rs`,
+  `caller_may_grab`).
 - **Tuna extensions are not OS-sandboxed.** v1 bounds what an extension
   can do to the shell (capabilities, sizes, rates, heartbeat, restart
   budget) and strips display and control variables from its environment.
