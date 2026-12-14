@@ -124,7 +124,7 @@ class Tests(unittest.TestCase):
 
     def test_inspector_hashes_actual_fixed_members_and_refuses_symlinks(self):
         members = ['/usr/bin/tuna-' + name for name in
-                   ('compositor', 'session', 'shell-host', 'shell-gtk', 'ibus-bridge')]
+                   ('compositor', 'session', 'shell-gtk', 'ibus-bridge')]
         members += ['/usr/libexec/tuna-vm-input', '/usr/libexec/tuna-vm-lifecycle',
                     '/usr/libexec/tuna-vm-shell-focus',
                     '/usr/libexec/tuna-core-apps-install', '/usr/libexec/tuna-geoclue-agent-policy',
