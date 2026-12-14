@@ -1317,7 +1317,7 @@ sleep 1
 [ ! -e "${XDG_RUNTIME_DIR:?}/tuna-screenshot-clip.png" ] ||
     fail G-LOCKDOWN-SAVE-TO-DISK "the private capture file was left behind"
 rm -f "$ARTIFACTS/portal-probe-lockdown.png"
-portal_probe lockdown-portal org.gnome.Shell.Screenshot.Screenshot "(false, false, '$ARTIFACTS/portal-probe-lockdown.png')"
+portal_probe lockdown org.gnome.Shell.Screenshot.Screenshot "(false, false, '$ARTIFACTS/portal-probe-lockdown.png')"
 grep -q '^error org\.freedesktop\.DBus\.Error\.AccessDenied .*Saving to disk is disabled' "$ARTIFACTS/portal-probe-lockdown.txt" ||
     fail G-LOCKDOWN-SAVE-TO-DISK "portal Screenshot was not refused under disable-save-to-disk: $(cat "$ARTIFACTS/portal-probe-lockdown.txt")"
 [ ! -e "$ARTIFACTS/portal-probe-lockdown.png" ] ||
@@ -1362,7 +1362,7 @@ fi
 gsettings reset org.gnome.desktop.lockdown disable-save-to-disk
 sleep 0.5
 rm -f "$ARTIFACTS/portal-probe-lockdown-restored.png"
-portal_probe lockdown-portal-restored org.gnome.Shell.Screenshot.Screenshot "(false, false, '$ARTIFACTS/portal-probe-lockdown-restored.png')"
+portal_probe lockdown-restored org.gnome.Shell.Screenshot.Screenshot "(false, false, '$ARTIFACTS/portal-probe-lockdown-restored.png')"
 if ! { grep -q '^accepted (true, ' "$ARTIFACTS/portal-probe-lockdown-restored.txt" && [ -s "$ARTIFACTS/portal-probe-lockdown-restored.png" ]; }; then
     fail G-LOCKDOWN-SAVE-TO-DISK "portal Screenshot did not recover after resetting disable-save-to-disk: $(cat "$ARTIFACTS/portal-probe-lockdown-restored.txt")"
 fi
