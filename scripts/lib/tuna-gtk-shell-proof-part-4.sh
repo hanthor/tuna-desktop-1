@@ -1248,7 +1248,11 @@ if [ -n "$PAM_ON" ]; then
 import json, sys
 nodes = json.load(open(sys.argv[1]))
 in_lock, lock_depth, pw_depth = False, None, None
-text_role, peek_showing, peek_bounds = "none", False, None
+# GtkPasswordEntry is itself the text node: it always reports role
+# "password text", revealed or not, and has no text descendant. The
+# entry node'"'"'s own role is the masked signal; the reveal is the peek
+# control'"'"'s label flipping "Show Text" -> "Hide Text" on click.
+text_role, peek_showing, peek_bounds, peek_label = "none", False, None, "none"
 for n in nodes:
     d, role, name, desc = n.get("depth", 0), n.get("role", ""), n.get("name", ""), n.get("description", "")
     if d == 1:
@@ -1261,37 +1265,45 @@ for n in nodes:
     if pw_depth is None:
         if name == "Password" and n.get("showing"):
             pw_depth = d
+            text_role = role
         continue
     if d <= pw_depth:
         pw_depth = None
         continue
-    if role in ("password text", "text") and n.get("showing"):
-        text_role = role
     label = f"{name} {desc}".lower()
     if ("show text" in label or "show password" in label or
+            "hide text" in label or "hide password" in label or
             (role in ("image", "icon", "toggle button", "push button") and "caps lock" not in label)):
         peek_showing = bool(n.get("showing"))
         peek_bounds = n.get("bounds")
+        peek_label = label.strip() or "none"
 cx, cy = (0, 0)
 if isinstance(peek_bounds, list) and len(peek_bounds) == 4 and peek_bounds[2] > 0 and peek_bounds[3] > 0:
     cx = peek_bounds[0] + peek_bounds[2] // 2
     cy = peek_bounds[1] + peek_bounds[3] // 2
-print(f"{text_role}|{1 if peek_showing else 0}|{cx}|{cy}")
+print(f"{text_role}|{1 if peek_showing else 0}|{cx}|{cy}|{peek_label}")
 ' "$ARTIFACTS/a11y-lockdown-peek-$1.json"
     }
     xdotool type --delay 30 "secret"
     sleep 0.3
     peek_before="$(peek_probe before)" || fail G-LOCKDOWN-SHOW-PASSWORD "accessibility dump of lock prompt failed"
-    IFS='|' read -r peek_role peek_vis peek_cx peek_cy <<EOF
+    IFS='|' read -r peek_role peek_vis peek_cx peek_cy peek_label <<EOF
 $peek_before
 EOF
+    case "$peek_label" in *"show text"*) ;; *) fail G-LOCKDOWN-SHOW-PASSWORD "lock prompt peek icon lacked its Show Text label: $peek_before" ;; esac
     if [ "$peek_role" != "password text" ] || [ "$peek_vis" != "1" ] || [ "$peek_cx" -le 0 ] || [ "$peek_cy" -le 0 ]; then
         fail G-LOCKDOWN-SHOW-PASSWORD "lock prompt Password entry lacked a showing peek icon: $peek_before"
     fi
     xdotool mousemove --window "$WID" "$peek_cx" "$peek_cy" click 1
     sleep 0.5
     peek_shown="$(peek_probe shown)" || fail G-LOCKDOWN-SHOW-PASSWORD "accessibility dump after peek click failed"
-    case "$peek_shown" in "text|1|"*) ;; *) fail G-LOCKDOWN-SHOW-PASSWORD "clicking the peek icon did not reveal the password: $peek_shown" ;; esac
+    IFS='|' read -r peek_role peek_vis peek_cx peek_cy peek_label <<EOF
+$peek_shown
+EOF
+    case "$peek_label" in *"hide text"*) ;; *) fail G-LOCKDOWN-SHOW-PASSWORD "clicking the peek icon did not reveal the password (peek label did not flip to Hide Text): $peek_shown" ;; esac
+    if [ "$peek_role" != "password text" ] || [ "$peek_vis" != "1" ] || [ "$peek_cx" -le 0 ] || [ "$peek_cy" -le 0 ]; then
+        fail G-LOCKDOWN-SHOW-PASSWORD "peek icon vanished after revealing the password: $peek_shown"
+    fi
     gsettings set org.gnome.desktop.lockdown disable-show-password true
     sleep 1
     peek_locked="$(peek_probe locked)" || fail G-LOCKDOWN-SHOW-PASSWORD "accessibility dump under disable-show-password failed"
@@ -1303,6 +1315,10 @@ EOF
     gsettings reset org.gnome.desktop.lockdown disable-show-password
     sleep 1
     peek_restored="$(peek_probe restored)" || fail G-LOCKDOWN-SHOW-PASSWORD "accessibility dump after reset failed"
+    IFS='|' read -r peek_role peek_vis peek_cx peek_cy peek_label <<EOF
+$peek_restored
+EOF
+    case "$peek_label" in *"show text"*) ;; *) fail G-LOCKDOWN-SHOW-PASSWORD "resetting disable-show-password did not restore the peek icon's Show Text label: $peek_restored" ;; esac
     case "$peek_restored" in "password text|1|"*) ;; *) fail G-LOCKDOWN-SHOW-PASSWORD "resetting disable-show-password did not restore masked peek icon: $peek_restored" ;; esac
     xdotool key ctrl+a BackSpace
     sleep 0.3
