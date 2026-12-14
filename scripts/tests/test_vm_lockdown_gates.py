@@ -43,16 +43,28 @@ def valid_probes():
 
 class Observations(unittest.TestCase):
     def test_password_entry_observations(self):
-        before = {"found": True, "text_role": "password text", "peek_showing": True, "peek_extents": [500, 400, 16, 16]}
-        revealed = {"found": True, "text_role": "text", "peek_showing": True, "peek_extents": [500, 400, 16, 16]}
-        locked = {"found": True, "text_role": "password text", "peek_showing": False, "peek_extents": [500, 400, 16, 16]}
-        blocked = {"found": True, "text_role": "password text", "peek_showing": False, "peek_extents": [500, 400, 16, 16]}
-        restored = {"found": True, "text_role": "password text", "peek_showing": True, "peek_extents": [500, 400, 16, 16]}
+        before = {"found": True, "text_role": "password text", "peek_showing": True, "peek_label": "Show Text", "peek_extents": [500, 400, 16, 16]}
+        revealed = {"found": True, "text_role": "password text", "peek_showing": True, "peek_label": "Hide Text", "peek_extents": [500, 400, 16, 16]}
+        locked = {"found": True, "text_role": "password text", "peek_showing": False, "peek_label": "Show Text", "peek_extents": [500, 400, 16, 16]}
+        blocked = {"found": True, "text_role": "password text", "peek_showing": False, "peek_label": "Show Text", "peek_extents": [500, 400, 16, 16]}
+        restored = {"found": True, "text_role": "password text", "peek_showing": True, "peek_label": "Show Text", "peek_extents": [500, 400, 16, 16]}
         self.assertEqual(lockdown.password_entry_problems(before, revealed, locked, blocked, restored), [])
         self.assertTrue(lockdown.password_entry_problems(before, before, locked, blocked, restored))
         self.assertTrue(lockdown.password_entry_problems(before, revealed, before, blocked, restored))
         self.assertTrue(lockdown.password_entry_problems(before, revealed, locked, revealed, restored))
         self.assertTrue(lockdown.password_entry_problems(before, revealed, locked, blocked, locked))
+        # The reveal signal is the peek label flip, not the entry role:
+        # GtkPasswordEntry always reports "password text", so a revealed
+        # state that kept the "Show Text" label has not revealed, and a
+        # "text" role must never be accepted as the reveal.
+        unflipped = dict(revealed, peek_label="Show Text")
+        self.assertTrue(lockdown.password_entry_problems(before, unflipped, locked, blocked, restored))
+        wrong_role = dict(revealed, text_role="text")
+        self.assertTrue(lockdown.password_entry_problems(before, wrong_role, locked, blocked, restored))
+        unmasked_before = dict(before, peek_label="Hide Text")
+        self.assertTrue(lockdown.password_entry_problems(unmasked_before, revealed, locked, blocked, restored))
+        unrestored_label = dict(restored, peek_label="Hide Text")
+        self.assertTrue(lockdown.password_entry_problems(before, revealed, locked, blocked, unrestored_label))
 
     def test_dconf_lock_problems(self):
         self.assertEqual(lockdown.dconf_lock_problems(valid_dconf()), [])
@@ -209,8 +221,9 @@ class SimulatedWorld:
         if action == "gates-password-entry":
             return {
                 "found": self.locked and self.curtain_up,
-                "text_role": "text" if self.revealed else "password text",
+                "text_role": "password text",
                 "peek_showing": not self.disable_show_password,
+                "peek_label": "Hide Text" if self.revealed else "Show Text",
                 "peek_extents": [708, 448, 24, 24],
                 "entry_extents": [500, 440, 260, 40],
                 "scene": {"locked": self.locked},

@@ -2,11 +2,16 @@
 
 Proves three installed-image requirements that nested/xvfb tests could not cover alone:
 
-  V-LOCKDOWN-SHOW-PASSWORD  live on the real lock screen's Password entry:
-                            clicking the peek icon reveals typed input (`text` role),
+  V-LOCKDOWN-SHOW-PASSWORD  live on the real lock screen's Password entry
+                            (GtkPasswordEntry always reports role `password text`,
+                            revealed or not, and has no text descendant, so the
+                            reveal is observed through the peek control's label
+                            flipping `Show Text` -> `Hide Text` on click):
+                            clicking the peek icon flips the label to `Hide Text`,
                             flipping `disable-show-password` true hides the icon and
                             re-masks text (`password text`) live, clicking the old
-                            spot keeps it masked, and resetting restores the icon.
+                            spot keeps it masked, and resetting restores the icon
+                            with its `Show Text` label.
   V-LOCKDOWN-USER-SWITCH    with a second account present (`tuna-zz-switch`) so
                             AccountsService reports HasMultipleUsers=true on seat0:
                             `Switch User…` shows in the power menu and `Log in as
@@ -52,21 +57,33 @@ LOCKDOWN_KEYS = (
 # ---- observations (scripts/tests/test_vm_lockdown_gates.py) ----------------
 
 def password_entry_problems(before, revealed, locked, blocked, restored):
-    """Validate the five observations of V-LOCKDOWN-SHOW-PASSWORD."""
+    """Validate the five observations of V-LOCKDOWN-SHOW-PASSWORD.
+
+    GtkPasswordEntry always reports role "password text" and has no text
+    descendant, so the entry's own role is the masked signal in every
+    state and the reveal is the peek control's label flipping
+    "Show Text" -> "Hide Text" on click.
+    """
     problems = []
     if not before.get("found") or before.get("text_role") != "password text" or not before.get("peek_showing"):
         problems.append(f"initial lock prompt lacked a masked entry with peek icon: {before}")
+    if "show text" not in (before.get("peek_label") or "").lower():
+        problems.append(f"initial peek icon lacked its Show Text label: {before}")
     ext = before.get("peek_extents")
     if not (isinstance(ext, list) and len(ext) == 4 and ext[2] > 0 and ext[3] > 0):
         problems.append(f"initial peek icon has invalid extents: {ext}")
-    if revealed.get("text_role") != "text":
-        problems.append(f"clicking peek icon did not reveal password: {revealed}")
+    if "hide text" not in (revealed.get("peek_label") or "").lower():
+        problems.append(f"clicking peek icon did not reveal password (peek label did not flip to Hide Text): {revealed}")
+    if revealed.get("text_role") != "password text" or not revealed.get("peek_showing"):
+        problems.append(f"revealed entry changed role or lost its peek icon: {revealed}")
     if locked.get("text_role") != "password text" or locked.get("peek_showing"):
         problems.append(f"disable-show-password did not hide icon and re-mask text: {locked}")
     if blocked.get("text_role") != "password text" or blocked.get("peek_showing"):
         problems.append(f"password revealed while disable-show-password was true: {blocked}")
     if not restored.get("peek_showing") or restored.get("text_role") != "password text":
         problems.append(f"resetting disable-show-password did not restore masked peek icon: {restored}")
+    if "show text" not in (restored.get("peek_label") or "").lower():
+        problems.append(f"resetting disable-show-password did not restore the peek icon's Show Text label: {restored}")
     return problems
 
 
@@ -228,7 +245,7 @@ def _run_show_password(gates):
             gates.qmp.click(ext[0] + ext[2] // 2, ext[1] + ext[3] // 2)
         revealed = _wait_password(
             gates,
-            lambda s: s.get("text_role") == "text",
+            lambda s: "hide text" in (s.get("peek_label") or "").lower(),
             10,
             "clicking peek icon did not reveal password",
         )
