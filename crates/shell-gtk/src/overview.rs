@@ -3645,6 +3645,12 @@ impl OverviewUi {
     fn play_startup(&self, docked: bool) {
         use crate::startup_animation as startup;
         self.stop_startup();
+        if docked {
+            // The dock's show-fade started on the desktop before this
+            // overview opened; stop it writing the dash opacity now
+            // that the startup animation owns it.
+            self.dock.cancel_fade();
+        }
         let natural = |window: &gtk::ApplicationWindow| {
             window
                 .child()
