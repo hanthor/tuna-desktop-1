@@ -2199,12 +2199,15 @@ impl WindowManager {
     }
 
     /// The windows `policy` blurs behind as a whole (Blur my Shell's
-    /// applications): each toplevel surface with its window frame,
-    /// surface-local, so client-side shadows stay unblurred.
+    /// applications): each toplevel surface with its window frame's
+    /// region, surface-local, so client-side shadows stay unblurred, and
+    /// rounded at the corners a floating or strip window's client draws
+    /// rounded (#1871; maximized, tiled and fullscreen ones are square,
+    /// [`edge_states`]).
     pub fn blurred_windows(
         &self,
         policy: &crate::background_effect::WindowBlurPolicy,
-    ) -> Vec<(WlSurface, Rectangle<i32, Logical>)> {
+    ) -> Vec<(WlSurface, Vec<Rectangle<i32, Logical>>)> {
         if *policy == crate::background_effect::WindowBlurPolicy::default() {
             return Vec::new();
         }
@@ -2218,7 +2221,19 @@ impl WindowManager {
                 let surface = window.surface.wl_surface()?.into_owned();
                 let origin = crate::popup::surface_origin(&surface, window.geometry.loc);
                 let loc = window.geometry.loc - origin;
-                Some((surface, Rectangle::new(loc, window.geometry.size)))
+                let frame = Rectangle::new(loc, window.geometry.size);
+                let radius = match window.layout {
+                    WindowLayout::Floating | WindowLayout::Strip => {
+                        crate::background_effect::WINDOW_CORNER_RADIUS
+                    }
+                    WindowLayout::Maximized | WindowLayout::Tiled(_) | WindowLayout::Fullscreen => {
+                        0
+                    }
+                };
+                Some((
+                    surface,
+                    crate::background_effect::frame_region(frame, radius),
+                ))
             })
             .collect()
     }
