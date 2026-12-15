@@ -6580,9 +6580,10 @@ impl WindowManager {
             ManagerInput::Motion { pos, time } => {
                 self.pointer_pos = pos;
                 if let Some(pointer) = self.pointer.clone() {
+                    let entering = pointer.current_focus().as_ref() != Some(surface);
                     pointer.motion(
                         state,
-                        Some((surface.clone(), (0.0, 0.0).into())),
+                        Some((surface.clone(), state.lock_surface_origin(surface))),
                         &MotionEvent {
                             location: pos,
                             serial: SERIAL_COUNTER.next_serial(),
@@ -6590,6 +6591,9 @@ impl WindowManager {
                         },
                     );
                     pointer.frame(state);
+                    if entering {
+                        Self::lock_cursor_entered(state, &pointer, surface);
+                    }
                 }
             }
             ManagerInput::Button {
@@ -6705,9 +6709,10 @@ impl WindowManager {
                 }
                 self.touch_swallowed.remove(&slot);
                 self.touch_points.insert(slot, pos);
+                let origin = state.lock_surface_origin(surface);
                 touch.down(
                     state,
-                    Some((surface.clone(), (0.0, 0.0).into())),
+                    Some((surface.clone(), origin)),
                     &smithay::input::touch::DownEvent {
                         slot: Some(slot).into(),
                         location: pos,
@@ -6750,7 +6755,7 @@ impl WindowManager {
         }
         pointer.motion(
             state,
-            Some((surface.clone(), (0.0, 0.0).into())),
+            Some((surface.clone(), state.lock_surface_origin(surface))),
             &MotionEvent {
                 location: self.pointer_pos,
                 serial: SERIAL_COUNTER.next_serial(),
@@ -6758,6 +6763,21 @@ impl WindowManager {
             },
         );
         pointer.frame(state);
+        Self::lock_cursor_entered(state, pointer, surface);
+    }
+
+    /// The pointer just entered the lock surface: whatever cursor the
+    /// surface it left asked for no longer applies, and the lock client
+    /// answers this enter with its own (#1879). A held button keeps the
+    /// old focus, and its cursor stays unshown ([`crate::cursor::Pointer::resolve_locked`]).
+    fn lock_cursor_entered(
+        state: &mut State,
+        pointer: &smithay::input::pointer::PointerHandle<State>,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            state.cursor_image = smithay::input::pointer::CursorImageStatus::default_named();
+        }
     }
 
     /// Deliver a key event to the focused window. Returns false when no
