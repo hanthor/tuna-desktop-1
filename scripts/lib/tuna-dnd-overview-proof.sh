@@ -120,6 +120,12 @@ dnd_touch_send() {
 }
 
 # Touch down at "X Y" and slide until GTK starts a real touch drag.
+# GTK starts a drag only once its 100 ms minimum press time has passed
+# (gtkdragsource.c MIN_TIME_TO_DND) and the drag threshold is crossed:
+# the five-step glide used to arrive inside that 100 ms whenever the
+# compositor read the synthetic touches fast, so the threshold was crossed
+# while the timer still ran and no later motion ever started the drag.
+# Glide on, a short pause per step, until the drag exists.
 dnd_touch_begin() {
     case "$1" in null*) fail G-DND-TOUCH "no point on the source's label is clear of the target" ;; esac
     read -r DND_TOUCH_X DND_TOUCH_Y <<EOF
@@ -127,12 +133,14 @@ $1
 EOF
     dnd_touch_send touch-down "$DND_TOUCH_X" "$DND_TOUCH_Y"
     dnd_i=1
-    while [ "$dnd_i" -le 5 ]; do
+    while [ "$dnd_i" -le 16 ]; do
         dnd_touch_send touch-motion $((DND_TOUCH_X + dnd_i * 8)) $((DND_TOUCH_Y + dnd_i * 4))
+        sleep 0.05
+        jq -e '.client_dnd_active' "$CSTATE" >/dev/null 2>&1 && break
         dnd_i=$((dnd_i + 1))
     done
-    DND_TOUCH_X=$((DND_TOUCH_X + 40))
-    DND_TOUCH_Y=$((DND_TOUCH_Y + 20))
+    DND_TOUCH_X=$((DND_TOUCH_X + dnd_i * 8))
+    DND_TOUCH_Y=$((DND_TOUCH_Y + dnd_i * 4))
     cstate '.client_dnd_active' "touch client drag" 10 ||
         fail G-DND-TOUCH "GTK never started a real touch drag from $1"
 }
