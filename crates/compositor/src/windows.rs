@@ -2136,6 +2136,58 @@ impl WindowManager {
         })
     }
 
+    /// Names of the outputs a fullscreen window covers, as Mutter marks a
+    /// monitor `in-fullscreen` (`check_fullscreen_func`) for GNOME Shell
+    /// to hide the top bar there (layout.js `trackFullscreen`, #1894): the
+    /// topmost visible window on the output is fullscreen, or is a
+    /// transient of a fullscreen window (a dialog over a fullscreen
+    /// video keeps the bar hidden). Any other window above it on that
+    /// output brings the bar back, as does un-fullscreening, minimizing
+    /// or leaving the workspace.
+    pub fn fullscreen_outputs(&self, outputs: &[(String, Rectangle<i32, Logical>)]) -> Vec<String> {
+        let entries = self.visible_entries();
+        let mut decided: Vec<&str> = Vec::new();
+        let mut fullscreen = Vec::new();
+        for (id, _, geometry) in entries.iter().rev() {
+            for (name, rect) in outputs {
+                if decided.contains(&name.as_str()) {
+                    continue;
+                }
+                let covers = rect
+                    .intersection(*geometry)
+                    .is_some_and(|overlap| overlap.size.w > 0 && overlap.size.h > 0);
+                if !covers {
+                    continue;
+                }
+                decided.push(name);
+                if self.fullscreen_or_over_fullscreen(*id) {
+                    fullscreen.push(name.clone());
+                }
+            }
+            if decided.len() == outputs.len() {
+                break;
+            }
+        }
+        fullscreen
+    }
+
+    /// Whether `id` is fullscreen or a transient (at any depth) of a
+    /// fullscreen window.
+    fn fullscreen_or_over_fullscreen(&self, id: u64) -> bool {
+        let mut current = Some(id);
+        // Bounded: a parent cycle must not hang the frame.
+        for _ in 0..16 {
+            let Some(window) = current else {
+                return false;
+            };
+            if self.is_fullscreen(window) {
+                return true;
+            }
+            current = self.transient_parent(window);
+        }
+        false
+    }
+
     /// Whether a normal window or dialog shown on the active workspace
     /// reaches the top bar placed at `panel` (Blur my Shell's
     /// `has_window_near_panel`, `window_proximity.js`): see

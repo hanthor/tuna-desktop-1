@@ -5192,6 +5192,7 @@ impl Runtime {
         if self.is_locked() {
             return None;
         }
+        self.sync_fullscreen_outputs();
         let hdr_requested = fourcc == crate::screencast::CaptureFormat::Hdr10.fourcc();
         #[cfg(not(feature = "drm"))]
         if hdr_requested {
@@ -6386,6 +6387,19 @@ impl Runtime {
 
     /// Whether a window reaches the GTK top bar (`WindowNearPanel`), for
     /// the shell's opt-in blur: false while no GTK bar is placed.
+    /// Hide the top bar on every output a fullscreen window covers, and
+    /// show it there again over the overview, as GNOME Shell's panel
+    /// tracks `in-fullscreen` but stays up in the overview (#1894).
+    fn sync_fullscreen_outputs(&mut self) {
+        let overview = self.control.overview_open() || self.overview_motion.progress() > 0.0;
+        let outputs = if overview {
+            Vec::new()
+        } else {
+            self.manager.fullscreen_outputs(&self.state.output_slices())
+        };
+        self.state.set_fullscreen_outputs(outputs);
+    }
+
     fn publish_panel_proximity(&mut self) {
         let near = crate::layer::layer_layout(&self.state)
             .into_iter()
@@ -7576,6 +7590,7 @@ impl Runtime {
             self.input_settings.motion,
         );
         crate::grid_trace::stage(&self.state, "dynamic_workspaces");
+        self.sync_fullscreen_outputs();
         self.publish_state();
         crate::grid_trace::stage(&self.state, "publish_state");
         self.publish_cast_outputs();
