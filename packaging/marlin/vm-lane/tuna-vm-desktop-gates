@@ -348,7 +348,7 @@ def password_entry_observe():
                 break
     if lock_frame is None:
         return {"found": False, "text_role": None, "peek_showing": False,
-                "peek_extents": None, "entry_extents": None}
+                "peek_label": None, "peek_extents": None, "entry_extents": None}
 
     def find_password(node, visited=0):
         pending = [node]
@@ -369,10 +369,15 @@ def password_entry_observe():
     pw = find_password(lock_frame)
     if pw is None:
         return {"found": False, "text_role": None, "peek_showing": False,
-                "peek_extents": None, "entry_extents": None}
+                "peek_label": None, "peek_extents": None, "entry_extents": None}
     pw_ext = pw.get_extents(Atspi.CoordType.WINDOW)
     entry_extents = [pw_ext.x, pw_ext.y, pw_ext.width, pw_ext.height]
-    text_role, peek_showing, peek_extents = None, False, None
+    # GtkPasswordEntry is itself the text node: it always reports role
+    # "password text", revealed or not, and has no text descendant. The
+    # entry's own role is the masked signal; the reveal is the peek
+    # control's label flipping "Show Text" -> "Hide Text" on click.
+    text_role = pw.get_role_name()
+    peek_showing, peek_extents, peek_label = False, None, None
     pending = [pw]
     visited = 0
     while pending:
@@ -386,22 +391,22 @@ def password_entry_observe():
             desc = cur.get_description() or ""
             states = cur.get_state_set()
             showing = states.contains(Atspi.StateType.SHOWING)
-            if cur is not pw and role in ("password text", "text") and showing:
-                text_role = role
             label = f"{name} {desc}".lower()
             is_peek = ("show text" in label or "show password" in label
+                       or "hide text" in label or "hide password" in label
                        or (cur is not pw and role in ("image", "icon", "toggle button", "push button")
                            and "caps lock" not in label))
             if is_peek:
                 peek_showing = showing
                 ext = cur.get_extents(Atspi.CoordType.WINDOW)
                 peek_extents = [ext.x, ext.y, ext.width, ext.height]
+                peek_label = label.strip() or None
             children = [cur.get_child_at_index(i) for i in range(min(cur.get_child_count(), 64))]
         except GLib.Error:
             continue
         pending.extend(c for c in reversed(children) if c is not None)
     return {"found": True, "text_role": text_role, "peek_showing": peek_showing,
-            "peek_extents": peek_extents, "entry_extents": entry_extents}
+            "peek_label": peek_label, "peek_extents": peek_extents, "entry_extents": entry_extents}
 
 
 def a11y_dump():

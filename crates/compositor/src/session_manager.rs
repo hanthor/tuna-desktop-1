@@ -67,13 +67,14 @@
 //! `DeletedInstanceIds` are served; while it is off they answer
 //! `UnknownMethod`, as before. The `org.gnome.SessionManager.Client`
 //! interface gnome-session 51 no longer exports stays for older callers.
+//! `CanShutdown` answers as gnome-session 51 does: false under
+//! `disable-log-out`, otherwise whether logind can stop the machine.
 //! The logout and suspend flags also hold gnome-session's weak logind
 //! inhibitor ([`crate::session_system_inhibitor`]). Not provided:
 //! presence, `Setenv`/`GetLocale`/
 //! `InitializationError` (only gnome-session's own leader and
-//! initialization helpers call them), `CanShutdown`/`CanReboot`/
-//! `CanSuspend`/`*RebootToFirmwareSetup` (the shell asks logind
-//! directly), the `SessionName`/`Renderer`/`SessionIsLocked`/
+//! initialization helpers call them), `*RebootToFirmwareSetup` (the
+//! shell asks logind directly), the `SessionName`/`Renderer`/`SessionIsLocked`/
 //! `SessionClass` properties.
 
 use std::collections::HashMap;
@@ -1007,6 +1008,20 @@ impl Manager {
         off_executor(move || perform(Act::Suspend)).await;
     }
 
+    /// gnome-session 51 `CanShutdown` (`gsm_manager_can_shutdown`): false
+    /// while `disable-log-out` is set, otherwise whether logind can power
+    /// off, reboot, suspend or hibernate. GNOME Shell's power menu and
+    /// administrators' scripts read it to learn that the policy refuses.
+    async fn can_shutdown(&self) -> bool {
+        let policy = self.policy.clone();
+        let locked_down = off_executor(move || policy().0).await.unwrap_or(false);
+        if locked_down {
+            return false;
+        }
+        let answers = off_executor(logind_can_answers).await.unwrap_or_default();
+        can_shutdown(false, &answers)
+    }
+
     #[zbus(property)]
     fn session_is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
@@ -1196,6 +1211,44 @@ impl EndSession {
             EndSession::Reboot => 2,
         }
     }
+}
+
+/// `gsm_manager_can_shutdown`: refused under `disable-log-out`, else
+/// true when any of logind's `CanPowerOff`, `CanReboot`, `CanSuspend` or
+/// `CanHibernate` answered "yes" or "challenge" (`gsm-systemd.c`
+/// `gsm_systemd_can_*`).
+pub fn can_shutdown(locked_down: bool, logind_answers: &[String]) -> bool {
+    !locked_down
+        && logind_answers
+            .iter()
+            .any(|a| a == "yes" || a == "challenge")
+}
+
+/// logind's answers to the four `Can*` questions gnome-session asks;
+/// an unreachable logind or a refused question answers nothing.
+fn logind_can_answers() -> Vec<String> {
+    zbus::block_on(async {
+        let Ok(system) = zbus::Connection::system().await else {
+            return Vec::new();
+        };
+        let Ok(logind) = zbus::Proxy::new(
+            &system,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        let mut answers = Vec::new();
+        for method in ["CanPowerOff", "CanReboot", "CanSuspend", "CanHibernate"] {
+            if let Ok(answer) = logind.call::<_, _, String>(method, &()).await {
+                answers.push(answer);
+            }
+        }
+        answers
+    })
 }
 
 /// How a request ends the session.
@@ -2357,6 +2410,18 @@ mod tests {
                     && message == "Unable to uninhibit: Invalid cookie"),
             "{invalid:?}"
         );
+    }
+
+    #[test]
+    fn can_shutdown_answers_like_gnome_session_51() {
+        let yes = |a: &str| vec!["no".to_owned(), a.to_owned()];
+        // disable-log-out answers false whatever logind can do.
+        assert!(!can_shutdown(true, &yes("yes")));
+        assert!(can_shutdown(false, &yes("yes")));
+        assert!(can_shutdown(false, &yes("challenge")));
+        assert!(!can_shutdown(false, &yes("na")));
+        // No logind answer: nothing can stop the machine.
+        assert!(!can_shutdown(false, &[]));
     }
 
     #[test]
