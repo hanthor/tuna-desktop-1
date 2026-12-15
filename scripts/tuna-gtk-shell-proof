@@ -3031,6 +3031,24 @@ portal_start() {
         fail G-PORTAL-CONSENT "frontend capabilities never became ready"
 }
 
+# Bring the genuine backend back after an identity probe took its bus
+# name. The probe (scripts/lib/tuna-service-identity-probe.c) owns
+# org.freedesktop.impl.portal.desktop.gnome with REPLACE_EXISTING, and the
+# backend portal_start launched exits on losing it. Left alone, the next
+# portal request D-Bus-activates a backend without this session's Wayland
+# environment ("exposing settings only"), which has no consent picker, so
+# G-PORTAL-LOCKED failed after the G-LOCKDOWN-SAVE-TO-DISK probes.
+portal_backend_restore() {
+    [ -n "${PORTAL_BACKEND_PID:-}" ] || return 0
+    end=$(($(date +%s) + 5))
+    while kill -0 "$PORTAL_BACKEND_PID" 2>/dev/null && [ "$(date +%s)" -le "$end" ]; do sleep 0.1; done
+    XDG_CURRENT_DESKTOP=GNOME WAYLAND_DISPLAY="$SOCKET_NAME" GDK_BACKEND=wayland GTK_A11Y=atspi XDG_SESSION_TYPE=wayland "$PORTAL_BACKEND" --replace >>"$ARTIFACTS/portal-gnome.log" 2>&1 &
+    PORTAL_BACKEND_PID=$!
+    PORTAL_PIDS="$PORTAL_PIDS $PORTAL_BACKEND_PID"
+    "$PY" "$ROOT/scripts/lib/tuna-portal-ready.py" org.freedesktop.impl.portal.desktop.gnome org.freedesktop.impl.portal.ScreenCast "$ARTIFACTS/portal-backend-restored-ready.json" --pid "$PORTAL_BACKEND_PID" ||
+        fail G-PORTAL-CONSENT "installed backend did not come back after an identity probe"
+}
+
 # G-REMOTE-ACCESS-INDICATOR (#1162 F2): a portal screen share the user
 # granted shows GNOME 51's orange "Stop Screen Sharing" panel button
 # (status/remoteAccess.js ScreenSharingIndicator); pressing it through

@@ -3667,7 +3667,7 @@ impl OverviewUi {
             if let Some(search) = search.upgrade() {
                 search.set_margin(Edge::Top, SEARCH_TOP_MARGIN + frame.search_y.round() as i32);
                 if let Some(child) = search.child() {
-                    child.set_opacity(frame.opacity);
+                    child.set_opacity(mapped_opacity(frame.opacity));
                 }
             }
             if let Some(dash) = dash.upgrade() {
@@ -3678,7 +3678,7 @@ impl OverviewUi {
                     );
                 }
                 if let Some(child) = dash.child() {
-                    child.set_opacity(frame.opacity);
+                    child.set_opacity(mapped_opacity(frame.opacity));
                 }
             }
         };
@@ -5661,3 +5661,19 @@ mod grid_search_tests {
         );
     }
 }
+
+/// The opacity the startup animation gives the search and dash content.
+/// GTK keeps a widget's opacity as an 8-bit alpha and draws nothing for a
+/// child whose alpha rounds to 0, so a window holding only that child
+/// produces no render node and never attaches a buffer: its layer surface
+/// stays unmapped at gtk4-layer-shell's 200x200 request and the startup
+/// animation never shows (the proof's `search not above monitor at 0 ms:
+/// [540, -40, 200, 200]`). Clutter still maps a transparent actor. The
+/// floor is one alpha step, reached only before the fade starts, while
+/// both surfaces are still off the monitor.
+fn mapped_opacity(opacity: f64) -> f64 {
+    opacity.max(MIN_MAPPED_OPACITY)
+}
+
+/// One 8-bit alpha step: the least opacity GTK still draws.
+const MIN_MAPPED_OPACITY: f64 = 1.0 / 255.0;
