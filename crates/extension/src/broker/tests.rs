@@ -571,14 +571,22 @@ fn decoration(key: &str, anchor: &str, tone: &str, badge: Option<serde_json::Val
 
 #[test]
 fn decorations_need_their_own_capability_and_hold_tone_and_badge() {
-    let r = decoration("d", "quick-settings-power", "warning", Some(serde_json::json!(12)));
+    let r = decoration(
+        "d",
+        "quick-settings-power",
+        "warning",
+        Some(serde_json::json!(12)),
+    );
     let (mut s, now) = session(&[Capability::AddIndicator]);
     assert_eq!(
         s.handle_frame(&frame(&r), now),
         Err(Fault::Undeclared(Capability::DecorateShell))
     );
     let (mut s, now) = session(&[Capability::DecorateShell]);
-    assert_eq!(s.handle_frame(&frame(&r), now), Ok(Outcome::Upsert("d".into())));
+    assert_eq!(
+        s.handle_frame(&frame(&r), now),
+        Ok(Outcome::Upsert("d".into()))
+    );
     assert_eq!(
         s.contribution("d"),
         Some(&Contribution::Decoration {
