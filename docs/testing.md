@@ -1470,7 +1470,11 @@ with no result is `not-run`, never `pass`
 session-restore harness, #1631–#1634) is not written, and it depends on a
 beta.4+ image, the FlatPark search-provider/thumbnailer files, and #1636
 (ScreenCast v5) for the screen-share leg. This change adds the leg contract
-and reporting only; no leg has run.
+and reporting only; no leg has run. The script exits 2 on malformed input and
+1 when no leg has a result. CI wiring (a proof-lane assertion in
+`.github/workflows/ci.yml` and a `scripts/ci-select-lanes` route) is still
+owed and needs a change a worker cannot make; until then this unit test is
+not run by CI.
 
 ## GNOME Core applications: installed-image evidence
 

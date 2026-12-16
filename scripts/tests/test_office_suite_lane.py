@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from io import StringIO
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 
 PATH = os.path.join(os.path.dirname(__file__), "..", "tuna-office-suite-lane")
 loader = importlib.machinery.SourceFileLoader("lane", PATH)
@@ -43,11 +43,24 @@ class OfficeSuiteLane(unittest.TestCase):
         legs["screencast"] = {"status": "blocked"}
         self.assertEqual(run({"legs": legs}, "--require-all")[0], 1)
 
-    def test_rejects_unknown_leg_and_status(self):
-        with self.assertRaises(ValueError):
-            run({"legs": {"nope": {"status": "pass"}}})
-        with self.assertRaises(ValueError):
-            run({"legs": {"preinstall": {"status": "ok"}}})
+    def test_rejects_malformed_input_cleanly(self):
+        bad = [
+            {"legs": {"nope": {"status": "pass"}}},
+            {"legs": {"preinstall": {"status": "ok"}}},
+            {"legs": {"preinstall": {"status": ["pass"]}}},
+            {"legs": {"preinstall": "pass"}},
+            {"legs": None},
+            {},
+            [],
+        ]
+        for data in bad:
+            with self.subTest(data=data):
+                with redirect_stderr(StringIO()):
+                    self.assertEqual(run(data)[0], 2)
+
+    def test_nothing_run_fails(self):
+        with redirect_stderr(StringIO()):
+            self.assertEqual(run({"legs": {}})[0], 1)
 
 
 if __name__ == "__main__":
