@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "lib"))
 import vm_lockdown_gates as lockdown  # noqa: E402
+import subprocess as lockdown_subprocess  # noqa: E402
 
 
 def valid_dconf():
@@ -83,6 +84,70 @@ class ExposedTextMasked(unittest.TestCase):
         # the states, so they fail closed instead of reading masked.
         self.assertFalse(masked([]))
         self.assertFalse(masked(["\u25CF"]))
+
+
+class FixtureCommandHang(unittest.TestCase):
+    """V-LOCKDOWN's owner-side gsettings queries run straight after
+    V-LOGOUT, while the owner's user manager tears the old session down
+    (one queue run had `gsettings writable` hang for its whole 15 s). A
+    hang is reported with what the processes were blocked on and retried
+    once after the manager is idle; the answer is still asserted, and a
+    second hang still fails."""
+
+    class Proc:
+        def __init__(self, script, argv):
+            self.pid = 4242
+            self.returncode = None
+            self._outcome = script.pop(0)
+            self.argv = argv
+
+        def communicate(self, timeout=None):
+            if self._outcome == "hang" and timeout is not None:
+                self._outcome = "killed"
+                raise lockdown_subprocess.TimeoutExpired(self.argv, timeout)
+            self.returncode = 0 if self._outcome not in ("killed", "fail") else 1
+            return ("false\n" if self.returncode == 0 else "", "")
+
+    def run_with(self, script):
+        gates = load_guest_gates()
+        idle_calls = []
+        with mock.patch.object(gates.subprocess, "Popen",
+                               side_effect=lambda argv, **_: self.Proc(script, argv)), \
+                mock.patch.object(gates, "process_tree", return_value="4242 runuser S do_wait; 4243 gsettings S futex"), \
+                mock.patch.object(gates.os, "killpg"), \
+                mock.patch.object(gates, "await_user_manager_idle",
+                                  side_effect=lambda: idle_calls.append(1) or []):
+            result = gates.call_user_dconf("gsettings", "writable", "org.gnome.desktop.lockdown",
+                                           "disable-command-line", timeout=1)
+        return result, idle_calls
+
+    def test_one_hang_is_retried_after_the_manager_is_idle(self):
+        result, idle_calls = self.run_with(["hang", "ok"])
+        self.assertEqual(result.stdout.strip(), "false")
+        self.assertEqual(idle_calls, [1])
+
+    def test_answer_without_hang_needs_no_wait(self):
+        result, idle_calls = self.run_with(["ok"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(idle_calls, [])
+
+    def test_two_hangs_fail_with_what_was_blocked(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_with(["hang", "hang"])
+        message = str(caught.exception)
+        self.assertIn("hung twice", message)
+        self.assertIn("gsettings S futex", message)
+
+    def test_a_refusal_is_not_retried(self):
+        gates = load_guest_gates()
+        script = ["fail"]
+        with mock.patch.object(gates.subprocess, "Popen",
+                               side_effect=lambda argv, **_: self.Proc(script, argv)):
+            with self.assertRaises(gates.subprocess.CalledProcessError):
+                gates.call_user_dconf("gsettings", "set", "x", "y", "false")
+            script.append("fail")
+            self.assertEqual(gates.call_user_dconf("gsettings", "set", "x", "y", "false",
+                                                   check=False).returncode, 1)
 
 
 class Observations(unittest.TestCase):

@@ -375,7 +375,7 @@ def run_locked_dconf(qmp, agent_path, out, serial_path, record, read_ppm, *,
     try:
         def body():
             nonlocal installed_dconf, created_user
-            verified = gates.guest("gates-dconf-lockdown", "install", timeout=40)
+            verified = gates.guest("gates-dconf-lockdown", "install", timeout=150)
             installed_dconf = True
             problems = dconf_lock_problems(verified)
             if problems:
@@ -412,7 +412,7 @@ def run_locked_dconf(qmp, agent_path, out, serial_path, record, read_ppm, *,
                 raise GateError(f"AccountsService did not report HasMultipleUsers under locked dconf: {fixture}")
 
             # 1. Verify dconf locks inside the live session.
-            session_verified = gates.guest("gates-dconf-lockdown", "verify", timeout=40)
+            session_verified = gates.guest("gates-dconf-lockdown", "verify", timeout=150)
             problems.extend(dconf_lock_problems(session_verified))
 
             # 2. disable-lock-screen: Lock Screen hidden in Quick Settings, Super+L refused,
