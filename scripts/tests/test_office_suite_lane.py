@@ -62,6 +62,12 @@ class OfficeSuiteLane(unittest.TestCase):
         with redirect_stderr(StringIO()):
             self.assertEqual(run({"legs": {}})[0], 1)
 
+    def test_detail_cannot_break_table(self):
+        _, out = run({"legs": {"preinstall": {"status": "fail", "detail": "a|b\nc"}}})
+        self.assertIn("a\\|b c", out)
+        row = [l for l in out.splitlines() if l.startswith("| `preinstall`")]
+        self.assertEqual(len(row), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,9 @@ def report(data):
             if not isinstance(status, str) or status not in STATUSES:
                 raise ValueError(f"leg {leg}: bad status {status!r}")
         outcome[leg] = status
+        if not isinstance(detail, str):
+            raise ValueError(f"leg {leg}: detail must be a string")
+        detail = " ".join(detail.split()).replace("|", "\\|")
         note = detail or (f"needs {', '.join(deps)}" if deps and status != "pass" else "")
         rows.append(f"| `{leg}` | {title} | {status} | {note} |")
     head = ["| leg | check | result | note |", "|---|---|---|---|"]
