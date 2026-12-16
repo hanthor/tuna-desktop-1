@@ -370,12 +370,21 @@ impl Session {
                 };
                 // One decoration per anchor, even within one extension.
                 let taken = self.contributions.iter().any(|(k, c)| {
-                    *k != key && matches!(c, Contribution::Decoration { anchor: a, .. } if *a == anchor)
+                    *k != key
+                        && matches!(c, Contribution::Decoration { anchor: a, .. } if *a == anchor)
                 });
                 if taken {
                     return Ok(deny(kind, "anchor already decorated by another key"));
                 }
-                self.upsert(kind, key, Contribution::Decoration { anchor, tone, badge })
+                self.upsert(
+                    kind,
+                    key,
+                    Contribution::Decoration {
+                        anchor,
+                        tone,
+                        badge,
+                    },
+                )
             }
         }
     }

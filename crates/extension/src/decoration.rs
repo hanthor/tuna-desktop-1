@@ -174,8 +174,17 @@ mod tests {
     #[test]
     fn the_allowlist_is_one_anchor_and_clock_is_not_on_it() {
         assert_eq!(Anchor::ALL, [Anchor::QuickSettingsPower]);
-        assert_eq!(Anchor::parse("quick-settings-power"), Some(Anchor::QuickSettingsPower));
-        for name in ["clock", "lock-screen", "greeter", "", "Quick-Settings-Power"] {
+        assert_eq!(
+            Anchor::parse("quick-settings-power"),
+            Some(Anchor::QuickSettingsPower)
+        );
+        for name in [
+            "clock",
+            "lock-screen",
+            "greeter",
+            "",
+            "Quick-Settings-Power",
+        ] {
             assert_eq!(Anchor::parse(name), None, "{name}");
         }
     }
@@ -195,7 +204,16 @@ mod tests {
         assert_eq!(Badge::from_wire(&json!("dot")), Ok(Badge::Dot));
         assert_eq!(Badge::from_wire(&json!(7)), Ok(Badge::Count(7)));
         assert_eq!(Badge::from_wire(&json!(99)), Ok(Badge::Count(99)));
-        for bad in [json!(0), json!(100), json!(-1), json!(1.5), json!("12"), json!("many"), json!(null), json!([1])] {
+        for bad in [
+            json!(0),
+            json!(100),
+            json!(-1),
+            json!(1.5),
+            json!("12"),
+            json!("many"),
+            json!(null),
+            json!([1]),
+        ] {
             assert!(Badge::from_wire(&bad).is_err(), "{bad}");
         }
     }

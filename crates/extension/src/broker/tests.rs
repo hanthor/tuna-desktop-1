@@ -168,6 +168,10 @@ fn tray_superseding_needs_welcome_and_grant() {
     let m = manifest(&[Capability::SupersedeTrayItems]);
     let mut s = Session::new(&m, &BTreeSet::new(), now);
     assert!(!s.supersedes_tray(), "not before hello");
+    assert!(matches!(
+        s.handle_frame(&hello(), now),
+        Ok(Outcome::Welcome(_))
+    ));
     assert!(s.supersedes_tray());
     s.revoke(Capability::SupersedeTrayItems);
     assert!(!s.supersedes_tray(), "revoked");
@@ -594,9 +598,24 @@ fn decorations_outside_the_allowlist_are_refused_not_fatal() {
         decoration("d", "clock", "accent", None),
         decoration("d", "lock-screen", "accent", None),
         decoration("d", "quick-settings-power", "red", None),
-        decoration("d", "quick-settings-power", "accent", Some(serde_json::json!(100))),
-        decoration("d", "quick-settings-power", "accent", Some(serde_json::json!(0))),
-        decoration("d", "quick-settings-power", "accent", Some(serde_json::json!("lots"))),
+        decoration(
+            "d",
+            "quick-settings-power",
+            "accent",
+            Some(serde_json::json!(100)),
+        ),
+        decoration(
+            "d",
+            "quick-settings-power",
+            "accent",
+            Some(serde_json::json!(0)),
+        ),
+        decoration(
+            "d",
+            "quick-settings-power",
+            "accent",
+            Some(serde_json::json!("lots")),
+        ),
         decoration("bad key!", "quick-settings-power", "accent", None),
     ];
     for r in cases {
@@ -604,21 +623,39 @@ fn decorations_outside_the_allowlist_are_refused_not_fatal() {
     }
     assert!(s.contributions().is_empty());
     // A dot is fine.
-    let ok = decoration("d", "quick-settings-power", "error", Some(serde_json::json!("dot")));
-    assert_eq!(s.handle_frame(&frame(&ok), now), Ok(Outcome::Upsert("d".into())));
+    let ok = decoration(
+        "d",
+        "quick-settings-power",
+        "error",
+        Some(serde_json::json!("dot")),
+    );
+    assert_eq!(
+        s.handle_frame(&frame(&ok), now),
+        Ok(Outcome::Upsert("d".into()))
+    );
 }
 
 #[test]
 fn one_decoration_per_anchor_within_a_session() {
     let (mut s, now) = session(&[Capability::DecorateShell]);
     let first = decoration("a", "quick-settings-power", "accent", None);
-    assert_eq!(s.handle_frame(&frame(&first), now), Ok(Outcome::Upsert("a".into())));
+    assert_eq!(
+        s.handle_frame(&frame(&first), now),
+        Ok(Outcome::Upsert("a".into()))
+    );
     let second = decoration("b", "quick-settings-power", "error", None);
     assert!(is_denied(&s.handle_frame(&frame(&second), now)));
     // Resending the same key updates in place.
     let update = decoration("a", "quick-settings-power", "error", None);
-    assert_eq!(s.handle_frame(&frame(&update), now), Ok(Outcome::Upsert("a".into())));
+    assert_eq!(
+        s.handle_frame(&frame(&update), now),
+        Ok(Outcome::Upsert("a".into()))
+    );
     // Removing frees the anchor.
-    s.handle_frame(&frame(&Request::Remove { key: "a".into() }), now).unwrap();
-    assert_eq!(s.handle_frame(&frame(&second), now), Ok(Outcome::Upsert("b".into())));
+    s.handle_frame(&frame(&Request::Remove { key: "a".into() }), now)
+        .unwrap();
+    assert_eq!(
+        s.handle_frame(&frame(&second), now),
+        Ok(Outcome::Upsert("b".into()))
+    );
 }
