@@ -39,6 +39,10 @@ use crate::State;
 /// `META_EXT_BACKGROUND_EFFECT_V1_VERSION` in meta-wayland-versions.h.
 pub const VERSION: u32 = 1;
 
+/// A window blurred behind as a whole: its toplevel surface and its
+/// frame's region, surface-local.
+type WindowRegion = (Weak<WlSurface>, Vec<Rectangle<i32, Logical>>);
+
 /// The global, and every surface that ever took an effect object.
 pub(crate) struct BackgroundEffects {
     _global: GlobalId,
@@ -48,7 +52,7 @@ pub(crate) struct BackgroundEffects {
     /// Windows blurred behind as a whole though their clients asked for
     /// nothing (Blur my Shell's applications, [`WindowBlurPolicy`]): each
     /// toplevel surface with its window frame's region, surface-local.
-    windows: Vec<(Weak<WlSurface>, Vec<Rectangle<i32, Logical>>)>,
+    windows: Vec<WindowRegion>,
     /// The shell's own surfaces, which take [`BlurStyle`] too.
     shell: Vec<Weak<WlSurface>>,
     style: BlurStyle,
