@@ -1210,8 +1210,6 @@ fn panel_content() -> (gtk::Box, gtk::Image, gtk::Label) {
     (content, image, label)
 }
 
-/// A Quick Settings indicator's icon. GNOME's system indicators carry
-/// no tooltip; the label (or else the tooltip) is its accessible name.
 /// Tone, badge and description for one anchor, or all cleared.
 fn apply_decoration(target: &DecorationTarget, claim: Option<&Claim>) {
     for tone in decoration::Tone::ALL {
@@ -1247,13 +1245,16 @@ fn apply_decoration(target: &DecorationTarget, claim: Option<&Claim>) {
         None => {
             target.control.remove_css_class("tuna-decorated");
             target.badge.set_visible(false);
+            // Back to the shell's own value (unset), not an empty string.
             target
                 .control
-                .update_property(&[gtk::accessible::Property::Description("")]);
+                .reset_property(gtk::AccessibleProperty::Description);
         }
     }
 }
 
+/// A Quick Settings indicator's icon. GNOME's system indicators carry
+/// no tooltip; the label (or else the tooltip) is its accessible name.
 fn set_status(image: &gtk::Image, icon: &str, label: &str, tooltip: &str) {
     image.set_icon_name(Some(icon));
     let name = if !label.is_empty() { label } else { tooltip };
