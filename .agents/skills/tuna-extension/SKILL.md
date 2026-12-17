@@ -101,7 +101,7 @@ Rules that bite:
   connection** and counts as a crash. Declare every capability you send.
 - `gnome-uuid` drives settings migration: the extension is enabled exactly
   when the user had that GNOME extension enabled. Ports must list it, and
-  `tests/manifests.rs` checks that.
+  `crates/extension-ports/tests/manifests.rs` checks that.
 - Settings rows need a key of an installed schema. Ports read upstream's
   GNOME schema in place (`share/tuna/extensions/schemas`), so existing
   users keep their settings.
