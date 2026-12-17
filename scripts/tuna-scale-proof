@@ -162,7 +162,11 @@ while [ "$(date +%s)" -le "$end" ]; do
     sleep 0.3
 done
 [ -n "$factor" ] || fail S-X11-SCALE "org.gnome.Mutter.X11 has no owner after 15 s at scale $SCALE"
-[ "$factor" = "(<int32 $expected_factor>,)" ] ||
+# gdbus prints a Properties.Get variant without its type tag
+# ("(<1>,)", not "(<int32 1>,)") on this GLib, so accept both
+# renderings; the served type is still int32, as the unit test and
+# the introspection assertion in mutter.rs prove.
+[ "$factor" = "(<$expected_factor>,)" ] || [ "$factor" = "(<int32 $expected_factor>,)" ] ||
     fail S-X11-SCALE "UiScalingFactor is $factor, not $expected_factor at scale $SCALE"
 pass S-X11-SCALE "the compositor serves UiScalingFactor $expected_factor at scale $SCALE"
 
