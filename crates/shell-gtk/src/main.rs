@@ -5576,7 +5576,12 @@ fn main() -> glib::ExitCode {
     // mutex while dconf owns that mutex and waits for the same VFS once-init.
     app.connect_startup(privacy_portal::start);
     app.connect_activate(build);
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if run_dialog::restart_requested() {
+        // The compositor starts the shell again at once (supervise.rs).
+        return glib::ExitCode::from(tuna_shell_control::SHELL_RESTART_EXIT_CODE as u8);
+    }
+    code
 }
 
 #[cfg(test)]
