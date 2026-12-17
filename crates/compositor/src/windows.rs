@@ -12270,13 +12270,19 @@ mod tests {
     fn lock_swallows_super_chords_but_not_modifiers_or_plain_keys() {
         use tuna_shell_control::{MOD_LOGO, MOD_SHIFT};
         let v = [0x56];
-        assert!(super::lock_super_chord_is_swallowed(MOD_LOGO | MOD_SHIFT, &v));
+        assert!(super::lock_super_chord_is_swallowed(
+            MOD_LOGO | MOD_SHIFT,
+            &v
+        ));
         assert!(super::lock_super_chord_is_swallowed(MOD_LOGO, &[0x76]));
         assert!(!super::lock_super_chord_is_swallowed(MOD_SHIFT, &v));
         assert!(!super::lock_super_chord_is_swallowed(0, &[0x76]));
         // Super_L / Shift_L press themselves still reach the client.
         assert!(!super::lock_super_chord_is_swallowed(MOD_LOGO, &[0xffeb]));
-        assert!(!super::lock_super_chord_is_swallowed(MOD_LOGO | MOD_SHIFT, &[0xffe1]));
+        assert!(!super::lock_super_chord_is_swallowed(
+            MOD_LOGO | MOD_SHIFT,
+            &[0xffe1]
+        ));
     }
 
     #[test]
