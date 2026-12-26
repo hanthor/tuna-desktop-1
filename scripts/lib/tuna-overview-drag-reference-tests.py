@@ -17,7 +17,7 @@ IMAGE = "image sha256:synthetic\ngnome-shell-synthetic\n"
 REFERENCE, RAW = "OVERVIEW-DRAG-REFERENCE ", "OVERVIEW-DRAG-RAW "
 TITLE = "GNOME 51 overview drag"
 TIMES = [0, 50, 100, 125, 150, 200, 250, 300]
-REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900]
+REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900, 950]
 
 
 def synthetic_capture():
@@ -183,7 +183,7 @@ class OverviewDragReference(unittest.TestCase):
                  lambda d: every(d[2], "drag_actor", opacity=255)),
                 ("drag-revert: the dash never fades", lambda d: every(d[2], "dash", opacity=128)),
                 ("drag-revert: the opacity transition ends after the last sample",
-                 lambda d: d[2]["transitions"][1].update(since_ms=200)),
+                 lambda d: d[2]["transitions"][1].update(since_ms=201)),
                 ("drag-cancel: missing settled", lambda d: d[1].update(settled=None)),
                 ("drag-cancel: the scale-x transition ends after the last sample",
                  lambda d: d[1]["transitions"][0].update(since_ms=250)),
