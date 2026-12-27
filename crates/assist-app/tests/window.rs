@@ -1,6 +1,7 @@
 //! The window's widgets on a real display: what Enter, the focus, Escape and
 //! closing do. Without `TUNA_REQUIRE_DISPLAY` there is no display to need.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -49,8 +50,24 @@ fn settle() {
     while glib::MainContext::default().iteration(false) {}
 }
 
+/// GTK initialisation and the main context belong to one thread at a time,
+/// and the tests in this file run in parallel by default. Each test calls
+/// `libadwaita::init`, so a second test initialising while the first still
+/// holds the context fails with "Failed to acquire default main context"
+/// (measured-test-coverage on main, two heads running). Hold this for the
+/// whole test so only one display test runs at a time.
+static DISPLAY: Mutex<()> = Mutex::new(());
+
+fn take_display() -> std::sync::MutexGuard<'static, ()> {
+    match DISPLAY.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 #[test]
 fn only_an_explicit_press_of_view_only_allows() {
+    let _display = take_display();
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
@@ -150,6 +167,7 @@ fn host(id: &str, label: &str, contested: bool) -> Host {
 
 #[test]
 fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
+    let _display = take_display();
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
@@ -227,6 +245,7 @@ fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
 
 #[test]
 fn the_picture_is_drawn_and_cleared_with_the_screen() {
+    let _display = take_display();
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
