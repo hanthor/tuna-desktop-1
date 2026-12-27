@@ -276,8 +276,13 @@ class Proof:
             out, err = process.communicate()
             raise Failure(f"{arguments[0]} never finished: {out}{err}") from None
         except Exception:
+            # The chooser's wait raises here, and the app's own answer is the
+            # evidence of whether it reached the portal at all: keep it even
+            # though the run did not finish.
             process.kill()
-            process.communicate()
+            out, err = process.communicate()
+            with open(self.artifacts / "app.log", "a") as log:
+                log.write(f"$ {' '.join(map(str, arguments))} (chooser failed)\n{out}{err}\n")
             raise
         with open(self.artifacts / "app.log", "a") as log:
             log.write(f"$ {' '.join(map(str, arguments))}\n{out}{err}\n")
@@ -296,7 +301,13 @@ class Proof:
 
     def type_into_dialog(self, name, path, saving):
         """As `answer_dialog`, and does not wait for the dialog to close."""
-        require(wait_for(self.dialog, 40, 0.2), "no file chooser appeared")
+        if not wait_for(self.dialog, 40, 0.2):
+            # A dialog that opened under another app id is the same failure,
+            # but the list says which id the compositor actually saw.
+            seen = [w["app_id"] for w in self.desktop.windows()]
+            with open(self.artifacts / "app.log", "a") as log:
+                log.write(f"no file chooser appeared; windows present: {seen}\n")
+            raise Failure("no file chooser appeared")
         self.desktop.settle()  # it fades in
         self.shot(f"{name}-dialog")
         # Open: the location bar. Save: the name field, which has the focus.
