@@ -1,7 +1,6 @@
 //! The window's widgets on a real display: what Enter, the focus, Escape and
 //! closing do. Without `TUNA_REQUIRE_DISPLAY` there is no display to need.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -50,38 +49,27 @@ fn settle() {
     while glib::MainContext::default().iteration(false) {}
 }
 
-/// GTK initialisation and the main context belong to one thread at a time,
-/// and the tests in this file run in parallel by default. Each test calls
-/// `libadwaita::init`, so racing inits fail three ways, all seen in
-/// measured-test-coverage: "Failed to acquire default main context", a
-/// `gdk_display_open_default() was called before gtk_init()` abort of the
-/// whole test binary (main fbda2c63a2ec), and, once a mutex serialised the
-/// tests, "Attempted to initialize GTK from two different threads" — GTK
-/// remembers the thread that initialised it, so a second test initialising
-/// from its own thread panics even after the first test finished (#3475).
-/// Initialise exactly once, and hold the mutex for the whole test so only
-/// one display test uses the main context at a time.
-static DISPLAY: Mutex<()> = Mutex::new(());
-static INIT: std::sync::Once = std::sync::Once::new();
-
-fn take_display() -> std::sync::MutexGuard<'static, ()> {
-    match DISPLAY.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn init_display() {
-    INIT.call_once(|| libadwaita::init().expect("a display"));
-}
-
+/// The three display scenarios below run as one test, not three: GTK may
+/// only be used from the thread that initialised it, so a second test
+/// creating widgets from its own libtest thread panics with "GTK may only
+/// be used from the main thread" (measured-test-coverage on #3475), and
+/// racing inits fail three other ways — "Failed to acquire default main
+/// context", a `gdk_display_open_default() was called before gtk_init()`
+/// abort of the whole test binary (main fbda2c63a2ec), and "Attempted to
+/// initialize GTK from two different threads". One test, one thread,
+/// one `libadwaita::init`.
 #[test]
-fn only_an_explicit_press_of_view_only_allows() {
-    let _display = take_display();
+fn window_widgets_on_a_real_display() {
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
-    init_display();
+    libadwaita::init().expect("a display");
+    only_an_explicit_press_of_view_only_allows();
+    the_helper_chooses_a_host_and_types_a_code_before_connecting();
+    the_picture_is_drawn_and_cleared_with_the_screen();
+}
+
+fn only_an_explicit_press_of_view_only_allows() {
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -175,13 +163,7 @@ fn host(id: &str, label: &str, contested: bool) -> Host {
     }
 }
 
-#[test]
 fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
-    let _display = take_display();
-    if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
-        return;
-    }
-    init_display();
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -253,13 +235,7 @@ fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
     assert_eq!(presses.try_recv(), Ok(Press::Cancel));
 }
 
-#[test]
 fn the_picture_is_drawn_and_cleared_with_the_screen() {
-    let _display = take_display();
-    if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
-        return;
-    }
-    init_display();
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
