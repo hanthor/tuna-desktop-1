@@ -834,9 +834,15 @@ fn mount_of_a_new_account_folder_survives_a_restart() {
 }
 
 /// Whether `path` is a mount, which is on another file system than its parent.
+/// A path that is gone is no mount: the folder is removed when its mount is
+/// detached, and the tests ask about it after that (the old `unwrap` panicked
+/// on the missing path instead of answering).
 fn is_mount(path: &Path) -> bool {
     let parent = path.parent().unwrap();
-    fs::metadata(path).unwrap().dev() != fs::metadata(parent).unwrap().dev()
+    match (fs::metadata(path), fs::metadata(parent)) {
+        (Ok(meta), Ok(parent)) => meta.dev() != parent.dev(),
+        _ => false,
+    }
 }
 
 #[test]
