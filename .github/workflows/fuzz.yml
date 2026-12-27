@@ -2,7 +2,7 @@ name: control decoder fuzz
 
 on:
   schedule:
-    - cron: '23 3 * * *'
+    - cron: '23 10 * * *'
   workflow_dispatch:
   # Pull requests: ci.yml calls this workflow behind ci-gate when the
   # change touches the paths scripts/ci-select-workflows lists for it.
@@ -23,27 +23,30 @@ jobs:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    # The sanitizers need nightly; this overrides rust-toolchain.toml.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-17
     strategy:
       fail-fast: false
       matrix:
-        target: [control_frame, control_body]
+        target: [control_frame, control_body, extension_sequence, ipp_response]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: nightly-2026-12-05
+      - run: rustup toolchain install --no-self-update "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Identify native cache platform
         id: cache-platform
         run: |
           . /etc/os-release
           echo "distro=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
+      # Its own key: nightly, sanitizer-instrumented builds of the fuzz workspace.
+      # Every target has the same dependencies, so one leg saves them.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: fuzz -> target
           shared-key: control-fuzz-${{ steps.cache-platform.outputs.distro }}
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ matrix.target == 'control_frame' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Fuzz with address sanitizer and fixed limits
         env:
@@ -53,7 +56,14 @@ jobs:
           mkdir -p "fuzz/corpus/$TARGET"
           cp "fuzz/seeds/$TARGET/"* "fuzz/corpus/$TARGET/"
           set -o pipefail
-          cargo fuzz run "$TARGET" -- -max_total_time="$BUDGET" -max_len=1048580 -timeout=5 -rss_limit_mb=2048 2>&1 | tee "fuzz/$TARGET.log"
+          # Structured request sequences are small; decoder inputs may
+          # still use the large frame bound.
+          if [ "$TARGET" = extension_sequence ]; then
+            max_len=65536
+          else
+            max_len=1048580
+          fi
+          cargo fuzz run "$TARGET" -- -max_total_time="$BUDGET" -max_len="$max_len" -timeout=5 -rss_limit_mb=2048 2>&1 | tee "fuzz/$TARGET.log"
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

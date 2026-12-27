@@ -229,6 +229,8 @@ pub fn lock_notifications_layout(
     ((stack_top - top).max(0), shown)
 }
 
+use tuna_shell_agents::account::{account, display_name};
+
 /// The user's display name for the unlock prompt: the GECOS real name,
 /// else the login name (GNOME's user widget, without AccountsService).
 pub fn real_name() -> String {
@@ -236,62 +238,6 @@ pub fn real_name() -> String {
     account(unsafe { libc::getuid() })
         .map(|(login, gecos)| display_name(&gecos, &login))
         .unwrap_or_default()
-}
-
-/// (login name, GECOS) of `uid`, read with the reentrant `getpwuid_r`:
-/// `getpwuid` shares one static record per process, which a lookup on
-/// another thread rewrites while it is read.
-pub fn account(uid: libc::uid_t) -> Option<(String, String)> {
-    let mut stack = [0u8; 4096];
-    match account_into(uid, &mut stack) {
-        Err(libc::ERANGE) => account_into(uid, &mut vec![0u8; 1 << 16]).ok().flatten(),
-        result => result.ok().flatten(),
-    }
-}
-
-/// `getpwuid_r` for `uid` into `buffer`; `Err(ERANGE)` when it is too small.
-fn account_into(
-    uid: libc::uid_t,
-    buffer: &mut [u8],
-) -> Result<Option<(String, String)>, libc::c_int> {
-    // SAFETY: getpwuid_r writes only `record`, `buffer` (its length passed)
-    // and `found`; the record's strings point into `buffer`, read before it
-    // is reused.
-    unsafe {
-        let mut record: libc::passwd = std::mem::zeroed();
-        let mut found: *mut libc::passwd = std::ptr::null_mut();
-        let code = libc::getpwuid_r(
-            uid,
-            &mut record,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut found,
-        );
-        if code != 0 {
-            return Err(code);
-        }
-        if found.is_null() {
-            return Ok(None);
-        }
-        let text = |field: *const libc::c_char| {
-            if field.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(field)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        Ok(Some((text(record.pw_name), text(record.pw_gecos))))
-    }
-}
-
-/// GECOS's first field when it has one, else the login name.
-pub fn display_name(gecos: &str, login: &str) -> String {
-    match gecos.split(',').next().map(str::trim) {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => login.to_owned(),
-    }
 }
 
 pub fn month_label(shown: jiff::civil::Date, today: jiff::civil::Date) -> String {
@@ -380,38 +326,6 @@ pub fn is_dark(color_scheme: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The unlock prompt's and polkit dialog's account names are read
-    /// reentrantly: another thread's `getpwuid` never changes them.
-    #[test]
-    fn accounts_survive_concurrent_passwd_lookups() {
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        let own = account(uid).expect("kernel session account");
-        let other = if uid == 0 { 65534 } else { 0 };
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let wrong: usize = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    // SAFETY: the returned record is never read.
-                    unsafe { libc::getpwuid(other) };
-                }
-            });
-            let readers: Vec<_> = (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        (0..25_000)
-                            .filter(|_| account(uid).as_ref() != Some(&own))
-                            .count()
-                    })
-                })
-                .collect();
-            let wrong = readers.into_iter().map(|r| r.join().unwrap()).sum();
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            wrong
-        });
-        assert_eq!(wrong, 0);
-    }
-
     fn at(h: i8, m: i8) -> jiff::civil::DateTime {
         jiff::civil::date(2026, 10, 1).at(h, m, 0, 0)
     }
@@ -423,9 +337,6 @@ mod tests {
         assert_eq!(lock_clock_text(&t, ClockFormat::TwelveHour), "10:38 PM");
         assert_eq!(lock_date_text(t.date()), "Thursday October 1");
         assert_eq!(lock_offsets(800), (275, 205));
-        assert_eq!(display_name("Ada Lovelace,,,", "ada"), "Ada Lovelace");
-        assert_eq!(display_name("", "ada"), "ada");
-        assert_eq!(display_name(",,,", "ada"), "ada");
     }
 
     #[test]
@@ -809,6 +720,7 @@ mod search_tests {
             categories: Vec::new(),
             new_window: Default::default(),
             terminal: false,
+            startup_wm_class: None,
         }
     }
 
@@ -1027,11 +939,6 @@ pub fn power_mode_label(profile: &str) -> &'static str {
     }
 }
 
-/// `wpctl set-volume` argument for a 0..=100 slider value.
-pub fn wpctl_volume_arg(percent: f64) -> String {
-    wpctl_volume_arg_with_limit(percent, 100.0)
-}
-
 /// GNOME Gvc's PA_VOLUME_UI_MAX: +11dB on PulseAudio's cubic scale,
 /// rounded to an integer PA volume (99957 / PA_VOLUME_NORM=65536).
 pub fn volume_limit(amplified: bool) -> f64 {
@@ -1042,6 +949,7 @@ pub fn volume_limit(amplified: bool) -> f64 {
     }
 }
 
+/// `wpctl set-volume` argument for a 0..=`limit` slider value.
 pub fn wpctl_volume_arg_with_limit(percent: f64, limit: f64) -> String {
     let percent = percent.clamp(0.0, limit);
     if percent <= 100.0 {
@@ -1052,8 +960,9 @@ pub fn wpctl_volume_arg_with_limit(percent: f64, limit: f64) -> String {
     }
 }
 
-/// When the output slider sounds the volume-change feedback, as gnome-shell
-/// 51's `StreamSlider` does (js/ui/status/volume.js `_sliderChanged`,
+/// When a volume slider sounds the volume-change feedback, as gnome-shell
+/// 51's `StreamSlider`, the base of its output and microphone sliders, does
+/// (js/ui/status/volume.js `_sliderChanged`,
 /// `drag-begin`/`drag-end`; js/ui/slider.js `_onPanBegin` emits
 /// `drag-begin` before the press moves the handle): never during a drag,
 /// once when the drag ends whether or not it moved, and after any other
@@ -1218,8 +1127,8 @@ mod service_tests {
 
     #[test]
     fn wpctl_volume_argument_is_bounded() {
-        assert_eq!(wpctl_volume_arg(40.0), "0.40");
-        assert_eq!(wpctl_volume_arg(250.0), "1.00");
+        assert_eq!(wpctl_volume_arg_with_limit(40.0, 100.0), "0.40");
+        assert_eq!(wpctl_volume_arg_with_limit(250.0, 100.0), "1.00");
     }
 
     #[test]
@@ -1338,6 +1247,75 @@ pub fn accent_hex(name: &str) -> &'static str {
         "slate" => "#6f8396",
         _ => "#3584e4",
     }
+}
+
+/// The red, green and blue of `#rrggbb`, each 0 to 1 (0 for a channel
+/// that does not parse).
+pub fn hex_rgb(color: &str) -> [f64; 3] {
+    let hex = color.trim_start_matches('#');
+    [0, 2, 4].map(|i| {
+        hex.get(i..i + 2)
+            .and_then(|c| u8::from_str_radix(c, 16).ok())
+            .map_or(0.0, |c| f64::from(c) / 255.0)
+    })
+}
+
+/// `st-lighten(color, amount)` as St resolves it
+/// (`get_color_from_lighten_term`: HSL luminance plus `amount`, 0 to 1).
+/// `color` is `#rrggbb`.
+pub fn lighten(color: &str, amount: f64) -> String {
+    let [r, g, b] = hex_rgb(color);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let (h, s) = if max == min {
+        (0.0, 0.0)
+    } else {
+        let d = max - min;
+        let s = if l > 0.5 {
+            d / (2.0 - max - min)
+        } else {
+            d / (max + min)
+        };
+        let h = if max == r {
+            (g - b) / d + if g < b { 6.0 } else { 0.0 }
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        (h / 6.0, s)
+    };
+    let l = (l + amount).clamp(0.0, 1.0);
+    let (r, g, b) = if s == 0.0 {
+        (l, l, l)
+    } else {
+        let q = if l < 0.5 {
+            l * (1.0 + s)
+        } else {
+            l + s - l * s
+        };
+        let p = 2.0 * l - q;
+        let hue = |mut t: f64| {
+            if t < 0.0 {
+                t += 1.0;
+            }
+            if t > 1.0 {
+                t -= 1.0;
+            }
+            if t < 1.0 / 6.0 {
+                p + (q - p) * 6.0 * t
+            } else if t < 0.5 {
+                q
+            } else if t < 2.0 / 3.0 {
+                p + (q - p) * (2.0 / 3.0 - t) * 6.0
+            } else {
+                p
+            }
+        };
+        (hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0))
+    };
+    let byte = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
 #[cfg(test)]

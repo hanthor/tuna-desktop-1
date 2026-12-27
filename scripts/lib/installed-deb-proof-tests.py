@@ -234,7 +234,7 @@ class PackagePolicy(unittest.TestCase):
         self.tools.mkdir()
         self.stage = self.dir / 'stage'
         self.stage.mkdir()
-        for name in M.BINS:
+        for name in (*M.BINS, 'tuna-identityd', 'tuna-clouddrive', 'tuna-assisted', 'tuna-assist-app'):
             p = self.stage / 'usr/bin' / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text('#!/bin/sh\nprintf "%s\\n" "' + name + ' 0.1.0"\n')
@@ -251,10 +251,31 @@ class PackagePolicy(unittest.TestCase):
                 ('usr/lib/systemd/user/tuna-initial-setup.service', 'share/systemd/user/tuna-initial-setup.service'),
                 ('usr/share/tuna-desktop/initial-setup/gnome-initial-setup.conf',
                  'share/initial-setup/gnome-initial-setup.conf'),
+                ('usr/lib/systemd/user/tuna-identityd.service', 'share/systemd/user/tuna-identityd.service'),
+                ('usr/share/dbus-1/services/org.tunaos.Identity1.service',
+                 'share/dbus-1/services/org.tunaos.Identity1.service'),
+                ('usr/lib/systemd/user/tuna-assisted.service', 'share/systemd/user/tuna-assisted.service'),
+                ('usr/share/dbus-1/services/org.tunaos.Assist1.service',
+                 'share/dbus-1/services/org.tunaos.Assist1.service'),
+                ('usr/share/applications/org.tunaos.AssistApp.desktop', 'share/applications/org.tunaos.AssistApp.desktop'),
+                ('usr/lib/systemd/user/tuna-clouddrive.service', 'share/systemd/user/tuna-clouddrive.service'),
+                ('usr/share/applications/org.tuna.CloudDrive.desktop', 'share/applications/org.tuna.CloudDrive.desktop'),
+                ('usr/share/applications/org.tuna.CloudDrive.Open.desktop',
+                 'share/applications/org.tuna.CloudDrive.Open.desktop'),
+                ('usr/share/mime/packages/org.tuna.CloudDrive.xml', 'share/mime/packages/org.tuna.CloudDrive.xml'),
+                ('usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini',
+                 'share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini'),
                 ('usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml',
                  'share/glib-2.0/schemas/org.tuna.shell.gschema.xml'),
                 ('usr/share/gnome-control-center/keybindings/50-tuna-shell.xml',
                  'share/gnome-control-center/keybindings/50-tuna-shell.xml'),
+                ('usr/share/nautilus-python/extensions/tuna-tailscale.py',
+                 'share/nautilus-python/extensions/tuna-tailscale.py'),
+                ('usr/share/nautilus-python/extensions/tuna-clouddrive.py',
+                 'share/nautilus-python/extensions/tuna-clouddrive.py'),
+                ('usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml',
+                 'share/glib-2.0/schemas/org.tuna.dictation.gschema.xml'),
+                ('usr/share/ibus/component/tuna-dictation.xml', 'share/ibus/component/tuna-dictation.xml'),
                 ('etc/pam.d/tuna-lock', 'share/pam.d/tuna-lock'),
                 ('etc/pam.d/tuna-lock-fingerprint', 'share/pam.d/tuna-lock-fingerprint'),
                 ('etc/pam.d/roost-lock', 'share/compat/pam.d/roost-lock')):
@@ -267,6 +288,10 @@ class PackagePolicy(unittest.TestCase):
         helper.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / 'packaging/marlin/tuna-geoclue-agent-policy', helper)
         helper.chmod(0o755)
+        # The opt-in dictation engine (#1915) that the IBus component execs.
+        engine = self.stage / 'usr/libexec/tuna-dictation-engine'
+        engine.write_text('#!/bin/sh\nexit 0\n')
+        engine.chmod(0o755)
         # Use the real shipped private theme and its integrity manifest rather
         # than bypassing asset admission in these controlled package fixtures.
         copy_shipped_icons(self.stage / 'usr/share/tuna-desktop/icons')
@@ -276,7 +301,7 @@ class PackagePolicy(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.tools) + ':' + os.environ['PATH'], FIXTURE=str(self.stage))
         self.tool('dpkg-deb', '''case "$1" in
 -c) find "$FIXTURE" -type f | while read -r path; do echo "-rwxr-xr-x $path"; done ;;
--f) case "$3" in Version) echo 0.1.0 ;; Depends) echo 'libgtk4-layer-shell0 (>= 1.1), libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.0), libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4), libpam0g, gsettings-desktop-schemas, gnome-settings-daemon-common, python3, colord, gnome-color-manager' ;; Recommends) echo 'geoclue-2.0, ibus' ;; Replaces|Conflicts|Provides) echo roost ;; esac ;;  # tuna-rename: keep
+-f) case "$3" in Version) echo 0.1.0 ;; Depends) echo 'libgtk4-layer-shell0 (>= 1.1), libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.4), libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4), libpam0g, gsettings-desktop-schemas, gnome-settings-daemon-common, python3, colord, gnome-color-manager' ;; Recommends) echo 'geoclue-2.0, ibus' ;; Replaces|Conflicts|Provides) echo roost ;; esac ;;  # tuna-rename: keep
 -x) cp -pR "$FIXTURE/." "$3/" ;;
 --ctrl-tarfile) tar --owner=0 --group=0 -C "$FIXTURE" -cf - ./conffiles ;;
 --fsys-tarfile) tar --owner=0 --group=0 -C "$FIXTURE" -cf - ./usr ./etc ;;
@@ -341,6 +366,184 @@ esac''')
                 path.chmod(0o644)
         # tuna-rename: keep-end
         self.assertEqual(self.check(), 0)
+
+    def test_missing_or_invalid_dictation_payload_rejected(self):
+        # The package must carry everything the dictation input method needs.
+        for shipped in ('usr/libexec/tuna-dictation-engine', 'usr/share/ibus/component/tuna-dictation.xml',
+                        'usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml'):
+            with self.subTest(missing=shipped):
+                path = self.stage / shipped
+                original, mode = path.read_bytes(), path.stat().st_mode
+                path.unlink()
+                self.assertNotEqual(self.check(), 0)
+                path.write_bytes(original)
+                path.chmod(mode)
+        engine = self.stage / 'usr/libexec/tuna-dictation-engine'
+        engine.chmod(0o644)
+        self.assertNotEqual(self.check(), 0)
+        engine.chmod(0o755)
+        component = self.stage / 'usr/share/ibus/component/tuna-dictation.xml'
+        original = component.read_text()
+        component.write_text(original.replace('/usr/libexec/tuna-dictation-engine', '/usr/bin/tuna-dictation-engine'))
+        self.assertNotEqual(self.check(), 0)
+        component.write_text(original)
+        self.assertEqual(self.check(), 0)
+
+    def test_missing_or_invalid_identity_daemon_rejected(self):
+        daemon = self.stage / 'usr/bin/tuna-identityd'
+        original = daemon.read_bytes()
+        daemon.unlink()
+        self.assertNotEqual(self.check(), 0)
+        daemon.write_text('#!/bin/sh\necho "tuna-identityd 0.0.9"\n')
+        daemon.chmod(0o755)
+        self.assertNotEqual(self.check(), 0)
+        daemon.write_bytes(original)
+        daemon.chmod(0o644)
+        self.assertNotEqual(self.check(), 0)
+        daemon.chmod(0o755)
+        self.assertEqual(self.check(), 0)
+
+    def test_missing_or_invalid_cloud_drive_service_rejected(self):
+        daemon = self.stage / 'usr/bin/tuna-clouddrive'
+        unit = self.stage / 'usr/lib/systemd/user/tuna-clouddrive.service'
+        for path in (daemon, unit):
+            with self.subTest(missing=path.name):
+                original, mode = path.read_bytes(), path.stat().st_mode
+                path.unlink()
+                self.assertNotEqual(self.check(), 0)
+                path.write_bytes(original)
+                path.chmod(mode)
+        daemon.chmod(0o644)
+        self.assertNotEqual(self.check(), 0)
+        daemon.chmod(0o755)
+        for name in ('usr/share/applications/org.tuna.CloudDrive.desktop',
+                     'usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini'):
+            with self.subTest(missing=name):
+                path = self.stage / name
+                original = path.read_bytes()
+                path.unlink()
+                self.assertNotEqual(self.check(), 0)
+                path.write_bytes(original)
+                path.chmod(0o644)
+        text = unit.read_text()
+        for line in ('ExecStart=/usr/bin/tuna-clouddrive', 'BusName=org.tuna.CloudDrive'):
+            with self.subTest(wrong=line):
+                unit.write_text(text.replace(line + '\n', line + '2\n'))
+                self.assertNotEqual(self.check(), 0)
+        unit.write_text(text)
+        self.assertEqual(self.check(), 0)
+
+    def test_package_that_starts_or_enables_the_cloud_drive_service_rejected(self):
+        for name, body in (
+                ('usr/share/dbus-1/services/org.tuna.CloudDrive.service',
+                 '[D-BUS Service]\nName=org.tuna.CloudDrive\nExec=/usr/bin/tuna-clouddrive\n'),
+                ('usr/share/dbus-1/services/other.service',
+                 '[D-BUS Service]\nName=org.example.Other\nSystemdService=tuna-clouddrive.service\n'),
+                ('usr/lib/systemd/user/graphical-session.target.wants/tuna-clouddrive.service', ''),
+                ('usr/lib/systemd/user/tuna-session.target.requires/tuna-clouddrive.service', '')):
+            with self.subTest(added=name):
+                path = self.stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+                self.assertNotEqual(self.check(), 0)
+                path.unlink()
+        alias = self.stage / 'usr/lib/systemd/user/tuna-drive.service'
+        alias.symlink_to('tuna-clouddrive.service')
+        self.assertNotEqual(self.check(), 0)
+        alias.unlink()
+        # A dependency or trigger written inside a unit or drop-in.
+        for name in ('usr/lib/systemd/user/tuna-session.target',
+                     'usr/lib/systemd/user/tuna-greeter.service',
+                     'usr/share/tuna-desktop/greeter/gnome-login.session.conf',
+                     'usr/lib/systemd/user/tuna-clouddrive.service'):
+            path = self.stage / name
+            saved = path.read_text()
+            added = ('\n[Install]\nWantedBy=default.target\n',) if name.endswith('clouddrive.service') else (
+                '\nWants=tuna-clouddrive.service\n', '\nRequires=tuna-clouddrive.service\n',
+                '\nBindsTo=tuna-clouddrive.service\n', '\nUpholds=tuna-clouddrive.service\n',
+                '\n Wants = a.service tuna-clouddrive.service b.service\n',
+                '\nOnFailure=tuna-clouddrive.service\n', '\nOnSuccess=tuna-clouddrive.service\n')
+            for line in added:
+                with self.subTest(file=name, line=line):
+                    path.write_text(saved + line)
+                    self.assertNotEqual(self.check(), 0)
+            path.write_text(saved + '\n# Wants=tuna-clouddrive.service\nAfter=tuna-clouddrive.service\n')
+            self.assertEqual(self.check(), 0, name)
+            path.write_text(saved)
+        for name, body in (
+                ('usr/lib/systemd/user/x.service.d/drive.conf', '[Unit]\nWants=tuna-clouddrive.service\n'),
+                ('usr/lib/systemd/user/x.timer', '[Timer]\nUnit=tuna-clouddrive.service\n'),
+                ('usr/lib/systemd/user/tuna-clouddrive.timer', '[Timer]\nOnStartupSec=1\n'),
+                ('usr/lib/systemd/user/tuna-clouddrive.socket', '[Socket]\nListenStream=%t/x\n'),
+                ('usr/lib/systemd/user/tuna-clouddrive.path', '[Path]\nPathExists=%h\n')):
+            with self.subTest(added=name):
+                path = self.stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+                self.assertNotEqual(self.check(), 0)
+                path.unlink()
+        self.assertEqual(self.check(), 0)
+
+    def test_the_cloud_drive_files_plugin_must_be_plain_python_data(self):
+        # #1979: nautilus-python loads it, so a missing, executable, linked
+        # or unparsable copy leaves Files without the cloud file actions.
+        plugin = self.stage / 'usr/share/nautilus-python/extensions/tuna-clouddrive.py'
+        source = plugin.read_text()
+        self.assertEqual(self.check(), 0)
+        plugin.chmod(0o755)
+        self.assertNotEqual(self.check(), 0)
+        plugin.chmod(0o644)
+        plugin.write_text('def broken(:\n')
+        self.assertNotEqual(self.check(), 0)
+        plugin.unlink()
+        self.assertNotEqual(self.check(), 0)
+        plugin.symlink_to('tuna-tailscale.py')
+        self.assertNotEqual(self.check(), 0)
+        plugin.unlink()
+        plugin.write_text(source)
+        plugin.chmod(0o644)
+        self.assertEqual(self.check(), 0)
+
+    def test_every_package_recipe_ships_the_cloud_drive_files_plugin(self):
+        source = 'share/nautilus-python/extensions/tuna-clouddrive.py'
+        installed = '/nautilus-python/extensions/tuna-clouddrive.py'
+        for recipe, lines in (
+                ('scripts/tuna-release', (f'install -Dm0644 {source} \\\n    "$STAGE/usr/share{installed}"',)),
+                ('packaging/arch/PKGBUILD', (f'install -Dm0644 "$root/{source}" \\\n        "$pkgdir/usr/share{installed}"',)),
+                ('packaging/copr/tuna-desktop.spec',
+                 (f'install -Dpm0644 {source} %{{buildroot}}%{{_datadir}}{installed}\n',
+                  f'\n%{{_datadir}}{installed}\n'))):
+            text = (ROOT / recipe).read_text()
+            for line in lines:
+                with self.subTest(recipe=recipe, line=line):
+                    self.assertIn(line, text)
+
+    def test_every_package_recipe_ships_the_cloud_drive_service(self):
+        for recipe, lines in (
+                ('packaging/arch/PKGBUILD', ('-p tuna-clouddrive', '"$pkgdir/usr/bin/tuna-clouddrive"',
+                                             '"$pkgdir/usr/lib/systemd/user/tuna-clouddrive.service"',
+                                             '"$pkgdir/usr/share/applications/org.tuna.CloudDrive.desktop"',
+                                             '"$pkgdir/usr/share/applications/org.tuna.CloudDrive.Open.desktop"',
+                                             '"$pkgdir/usr/share/mime/packages/org.tuna.CloudDrive.xml"',
+                                             '"$pkgdir/usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini"')),
+                ('packaging/copr/tuna-desktop.spec', ('-p tuna-clouddrive',
+                                                      '%{buildroot}%{_userunitdir}/tuna-clouddrive.service',
+                                                      '\n%{_userunitdir}/tuna-clouddrive.service\n',
+                                                      '\n%{_datadir}/applications/org.tuna.CloudDrive.desktop\n',
+                                                      '\n%{_datadir}/applications/org.tuna.CloudDrive.Open.desktop\n',
+                                                      '\n%{_datadir}/mime/packages/org.tuna.CloudDrive.xml\n',
+                                                      '\n%{_datadir}/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini\n')),
+                ('flake.nix', ('"-p" "tuna-clouddrive"',))):
+            text = (ROOT / recipe).read_text()
+            for line in lines:
+                with self.subTest(recipe=recipe, line=line):
+                    self.assertIn(line, text)
+        for recipe in ('packaging/arch/PKGBUILD', 'packaging/copr/tuna-desktop.spec'):
+            loops = [line for line in (ROOT / recipe).read_text().splitlines()
+                     if line.strip().startswith('for bin in') and 'tuna-identityd' in line]
+            self.assertTrue(loops)
+            for line in loops:
+                self.assertIn(' tuna-clouddrive', line, recipe)
 
     def test_missing_preferred_gtk(self):
         (self.stage / 'usr/bin/tuna-shell-gtk').unlink()
@@ -436,7 +639,7 @@ class ReleaseDelegatePolicy(unittest.TestCase):
                 path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
                 path.chmod(0o755)
             tool('git', 'echo v0.1.0')
-            tool('cargo', 'test "$*" = "build --locked --release -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames -p tuna-greeter -p tuna-extension-ports"')
+            tool('cargo', 'test "$*" = "build --locked --release -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-gtk -p tuna-shell-host -p tuna-x11-frames -p tuna-greeter -p tuna-extension-ports -p tuna-dictation -p tuna-identityd -p tuna-clouddrive -p tuna-assisted -p tuna-assist-app"')
             tool('dpkg-shlibdeps', 'exit 9' if failure == 'shlibs' else ('echo unknown' if failure == 'malformed' else 'echo "shlibs:Depends=libc6 (>= 2.36)"'))
             # tuna-rename: keep-begin
             tool('dpkg-deb', '''test "$1" = --root-owner-group
@@ -453,6 +656,27 @@ for path in usr usr/libexec usr/share usr/share/wayland-sessions etc etc/pam.d; 
     assert_mode 755 "$3/$path"
 done
 assert_mode 755 "$3/usr/libexec/tuna-geoclue-agent-policy"
+assert_mode 755 "$3/usr/libexec/tuna-dictation-engine"
+for path in usr/share/ibus/component/tuna-dictation.xml usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml; do
+    test -f "$3/$path"; test ! -L "$3/$path"; assert_mode 644 "$3/$path"
+done
+assert_mode 755 "$3/usr/bin/tuna-identityd"
+assert_mode 755 "$3/usr/bin/tuna-clouddrive"
+assert_mode 755 "$3/usr/bin/tuna-assisted"
+assert_mode 755 "$3/usr/bin/tuna-assist-app"
+assert_mode 644 "$3/usr/share/applications/org.tunaos.AssistApp.desktop"
+for path in usr/lib/systemd/user/tuna-assisted.service usr/share/dbus-1/services/org.tunaos.Assist1.service; do
+    test -f "$3/$path"; test ! -L "$3/$path"; assert_mode 644 "$3/$path"
+done
+assert_mode 644 "$3/usr/lib/systemd/user/tuna-clouddrive.service"
+# The example drop-in is documentation: it is not in a unit directory.
+test -f "$3/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+assert_mode 644 "$3/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+test ! -e "$3/usr/lib/systemd/user/tuna-clouddrive.service.d"
+assert_mode 644 "$3/usr/share/nautilus-python/extensions/tuna-clouddrive.py"
+for path in usr/lib/systemd/user/tuna-identityd.service usr/share/dbus-1/services/org.tunaos.Identity1.service; do
+    test -f "$3/$path"; test ! -L "$3/$path"; assert_mode 644 "$3/$path"
+done
 for path in DEBIAN/control DEBIAN/conffiles; do assert_mode 644 "$3/$path"; done
 printf '%s\\n' /etc/pam.d/tuna-lock /etc/pam.d/tuna-lock-fingerprint /etc/pam.d/roost-lock >"$EXPECTED_CONFFILES"
 cmp "$EXPECTED_CONFFILES" "$3/DEBIAN/conffiles"
@@ -464,12 +688,12 @@ cp "$3/DEBIAN/control" "$OUTPUT"''')
             # tuna-rename: keep-end
             # tuna-extensions (the Extensions window) is built with
             # tuna-shell-gtk and reports no version of its own.
-            for name in (*M.BINS, 'tuna-extensions'):
+            for name in (*M.BINS, 'tuna-identityd', 'tuna-clouddrive', 'tuna-assisted', 'tuna-assist-app', 'tuna-extensions', 'tuna-dictation-engine'):
                 path = root / 'target/release' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('#!/bin/sh\necho "' + name + ' 0.1.0"\nexit ' + str(version_exit if name == 'tuna-shell-gtk' else 0) + '\n')
                 path.chmod(0o755)
-            for name in ('share/wayland-sessions/tuna.desktop', 'share/systemd/user/tuna-session.target', 'share/systemd/user/tuna-greeter.service', 'share/greeter/gnome-login.session.conf', 'share/systemd/user/tuna-initial-setup.service', 'share/initial-setup/gnome-initial-setup.conf', 'share/pam.d/tuna-lock', 'share/pam.d/tuna-lock-fingerprint', 'share/xdg-desktop-portal/portals/tuna.portal', 'share/dbus-1/services/org.kde.StatusNotifierWatcher.service', 'packaging/marlin/tuna-portals.conf', 'share/glib-2.0/schemas/org.tuna.shell.gschema.xml', 'packaging/marlin/tuna-geoclue-agent-policy', 'share/compat/wayland-sessions/roost.desktop', 'share/compat/pam.d/roost-lock', 'share/applications/org.tuna.Extensions.desktop', 'share/gnome-control-center/keybindings/50-tuna-shell.xml'):  # tuna-rename: keep
+            for name in ('share/wayland-sessions/tuna.desktop', 'share/systemd/user/tuna-session.target', 'share/systemd/user/tuna-greeter.service', 'share/greeter/gnome-login.session.conf', 'share/systemd/user/tuna-initial-setup.service', 'share/initial-setup/gnome-initial-setup.conf', 'share/pam.d/tuna-lock', 'share/pam.d/tuna-lock-fingerprint', 'share/xdg-desktop-portal/portals/tuna.portal', 'share/dbus-1/services/org.kde.StatusNotifierWatcher.service', 'packaging/marlin/tuna-portals.conf', 'share/glib-2.0/schemas/org.tuna.shell.gschema.xml', 'packaging/marlin/tuna-geoclue-agent-policy', 'share/compat/wayland-sessions/roost.desktop', 'share/compat/pam.d/roost-lock', 'share/applications/org.tuna.Extensions.desktop', 'share/gnome-shell/search-providers/org.tuna.Extensions.search-provider.ini', 'share/dbus-1/services/org.tuna.Extensions.service', 'share/gnome-control-center/keybindings/50-tuna-shell.xml', 'share/nautilus-python/extensions/tuna-tailscale.py', 'share/nautilus-python/extensions/tuna-clouddrive.py', 'share/ibus/component/tuna-dictation.xml', 'share/glib-2.0/schemas/org.tuna.dictation.gschema.xml', 'share/systemd/user/tuna-identityd.service', 'share/dbus-1/services/org.tunaos.Identity1.service', 'share/systemd/user/tuna-assisted.service', 'share/dbus-1/services/org.tunaos.Assist1.service', 'share/applications/org.tunaos.AssistApp.desktop', 'share/systemd/user/tuna-clouddrive.service', 'share/applications/org.tuna.CloudDrive.desktop', 'share/applications/org.tuna.CloudDrive.Open.desktop', 'share/mime/packages/org.tuna.CloudDrive.xml', 'share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini', 'share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf'):  # tuna-rename: keep
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, path)
@@ -495,7 +719,7 @@ cp "$3/DEBIAN/control" "$OUTPUT"''')
                                         f"stderr:\n{result.stderr.decode(errors='replace')}")
             return result.returncode, output.read_text() if output.exists() else None
 
-    def test_real_release_delegates_locked_all_seven_and_abi_closure(self):
+    def test_real_release_delegates_locked_build_and_abi_closure(self):
         status, control = self.run_release()
         self.assertEqual(status, 0, self.release_diagnostics)
         self.assertIn('libc6 (>= 2.36)', control)
@@ -507,14 +731,23 @@ cp "$3/DEBIAN/control" "$OUTPUT"''')
         self.assertIn('gsettings-desktop-schemas', depends)
         self.assertIn('gnome-settings-daemon-common', depends)
         self.assertNotIn('libpam0', depends)
-        # One versioned floor per GTK-stack library; GTK matches gtk4-sys v4_14.
-        for name, floor in [('libgtk-4-1', '(>= 4.14)'), ('libadwaita-1-0', '(>= 1.0)'), ('libgtk4-layer-shell0', '(>= 1.1)')]:
+        # tuna-assisted's encoder: videoconvert, vp8enc and vp8dec are required.
+        self.assertIn('gstreamer1.0-plugins-base', depends)
+        self.assertIn('gstreamer1.0-plugins-good', depends)
+        # Its video source, pipewiresrc.
+        self.assertIn('gstreamer1.0-pipewire', depends)
+        # One versioned floor per GTK-stack library; GTK matches gtk4-sys v4_14,
+        # and libadwaita matches libadwaita v1_4.
+        for name, floor in [('libgtk-4-1', '(>= 4.14)'), ('libadwaita-1-0', '(>= 1.4)'), ('libgtk4-layer-shell0', '(>= 1.1)')]:
             self.assertEqual([field for field in depends if field.split()[0] == name], [name + ' ' + floor])
-        for name in ('gnome-session-canberra', 'libcanberra-pulse', 'sound-theme-freedesktop', 'python3'):
+        for name in ('gnome-session-canberra', 'libcanberra-gtk3-module', 'libcanberra-pulse', 'sound-theme-freedesktop', 'python3', 'xdg-dbus-proxy'):
             self.assertEqual(depends.count(name), 1, name)
         # GeoClue is recommended, never required: the session runs without it.
         recommends = next(line.removeprefix('Recommends: ') for line in control.splitlines() if line.startswith('Recommends: ')).split(', ')
         self.assertIn('geoclue-2.0', recommends)
+        # So is FUSE, which only the cloud drive's opt-in placeholders need.
+        self.assertIn('fuse3', recommends)
+        self.assertFalse([field for field in depends if field.split()[0] == 'fuse3'])
         self.assertFalse([field for field in depends if field.split()[0].startswith('geoclue')])
 
     def test_release_stages_protected_ancestors_under_group_writable_umask(self):

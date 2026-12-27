@@ -15,8 +15,10 @@
 #                        screen, or disabled, is absent from the tree
 #   G-NOTIFY-LOCK-PIXELS a redacted source's pixels do not depend on its
 #                        text (a replaced title and body change nothing);
-#                        allowing details changes them, and taking them
-#                        back restores the redacted frame exactly
+#                        allowing details changes them; taking them back
+#                        builds the box anew, with the critical fill it
+#                        did not have, and a second round restores that
+#                        frame exactly
 #   G-NOTIFY-LOCK-PUSH   a list taller than the room under the clock
 #                        raises the clock (UnlockDialogLayout stackY), at
 #                        most to a tenth of the height from the top, and
@@ -26,10 +28,11 @@
 #                        list away and the queued banners, with their
 #                        sound, follow
 #   G-NOTIFY-WAKE        a notification reaching the lock screen's list
-#                        wakes the blanked locked screen and sends
-#                        org.gnome.ScreenSaver WakeUpScreen, unless
-#                        show-banners is off; it never unlocks
-#                        (unlockDialog.js _wakeUpScreenForSource)
+#                        wakes the blanked locked screen, keeps the
+#                        lightbox off past idle-delay without faking
+#                        input, and sends org.gnome.ScreenSaver
+#                        WakeUpScreen, unless show-banners is off; it
+#                        never unlocks (unlockDialog.js _wakeUpScreenForSource)
 #   G-NOTIFY-LOCK-MEDIA  an MPRIS player that can play lists above the
 #                        sources with its app name, track and artists
 #                        (MediaMessage); Play reaches it while locked and
@@ -51,6 +54,17 @@
 #                        force-expanded is on, read as it shows; the
 #                        pointer coming onto it expands and holds it
 #                        (messageTray.js _expandBanner)
+#   G-NOTIFY-HOVER-FOCUS that pointer also gives the banner the keyboard
+#                        (messageTray.js _ensureBannerFocused), and the
+#                        session's shortcuts still work
+#   G-NOTIFY-LIST-EXPANDED a date-menu card opens on one body line with no
+#                        actions; its expand button shows the rest and the
+#                        actions, one of which reaches the sender and takes
+#                        the card away (messageList.js Message.expand)
+#   G-NOTIFY-LIST-ACTIVATE a pointer click on a date-menu card runs its
+#                        default action and takes it away, a click on its
+#                        expand button does not; what was acted on from
+#                        its banner is not listed (messageTray.js activate)
 
 NL_SCHEMA=org.gnome.desktop.notifications
 NL_APP_SCHEMA=org.gnome.desktop.notifications.application
@@ -129,6 +143,92 @@ nl_shot() {
     scrot "$ARTIFACTS/notify-lock-$1.png" >/dev/null
 }
 
+# nl_click STEP "X Y": click the window point, the pointer moved there first
+# so the press does not arrive with the motion. CI's click on the drawn
+# Expand button dismissed the date menu (#2840), so record the point, the
+# pointer and what follows; the compositor logs what the press met
+# (TUNA_POINTER_TRACE).
+nl_click() {
+    xdotool mousemove --window "$WID" "${2% *}" "${2#* }"
+    sleep 0.5
+    {
+        echo "window point $2"
+        xdotool getmouselocation
+    } >"$ARTIFACTS/notify-lock-$1-pointer.txt"
+    xdotool click 1
+    sleep 0.5
+    scrot -o "$ARTIFACTS/notify-lock-$1-after.png" >/dev/null
+    nl_dump "$1-after" G-NOTIFY-LIST-ACTIVATE
+}
+# nl_card_point STEP TITLE [BUTTON]: "X Y" on screen of the title, or the
+# button named BUTTON, of the date menu's card TITLE. GTK reports a
+# popover's bounds in its own frame, so the card is found on screen by its
+# fill (style.css .message): the first row with a run of it as wide as the
+# card is the card's top edge. The title is placed from there by its reported
+# offset. That offset is off by the paddings GTK leaves out, which is more
+# than the round expand button's radius, so that button (BUTTON "Expand") is
+# found by its own fill in the header: the second round button from the right.
+nl_card_point() {
+    # stdout is the point alone: the dump's node count on it moved the click
+    # off the menu (#2840).
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-notify-$1.json" 20 >&2 || return 1
+    scrot -o "$ARTIFACTS/notify-lock-$1.png" >/dev/null || return 1
+    "$PY" - "$ARTIFACTS/notify-lock-$1.png" "$ARTIFACTS/a11y-notify-$1.json" "$2" "${3:-}" <<'PY'
+import json, sys
+from PIL import Image
+image = Image.open(sys.argv[1]).convert("RGB")
+title, button = sys.argv[3:5]
+nodes = [n for n in json.load(open(sys.argv[2])) if n.get("showing") and n.get("bounds") and n["bounds"][2] > 0]
+cards = [n["bounds"] for n in nodes if n["role"] == "alert" and n["name"] == title]
+wanted = ("push button", "button") if button else ("label",)
+targets = [n["bounds"] for n in nodes if n["role"] in wanted and n["name"] == (button or title)]
+if len(cards) != 1 or len(targets) != 1:
+    sys.exit(f"{len(cards)} cards named {title!r}, {len(targets)} targets in it")
+(cx, cy, cw, _), (tx, ty, tw, th) = cards[0], targets[0]
+px, (width, height) = image.load(), image.size
+fill = lambda p: all(abs(a - b) <= 3 for a, b in zip(p, (0x54, 0x54, 0x5A)))
+def header_button(left, top):
+    # White at 15% over the card (style.css .message-expand-button). Only
+    # runs of 10px count: text has no flat runs of this colour.
+    chip = lambda p: all(abs(a - b) <= 4 for a, b in zip(p, (0x6E, 0x6E, 0x73)))
+    buttons = []  # [x0, x1, y0, y1]
+    for y in range(top, min(top + 48, height)):
+        start = None
+        for x in range(max(left, 0), min(left + cw, width) + 1):
+            if x < min(left + cw, width) and chip(px[x, y]):
+                start = x if start is None else start
+                continue
+            if start is not None and x - start >= 10:
+                for b in buttons:
+                    if start <= b[1] and x - 1 >= b[0]:
+                        b[:] = [min(b[0], start), max(b[1], x - 1), b[2], y]
+                        break
+                else:
+                    buttons.append([start, x - 1, y, y])
+            start = None
+    if len(buttons) != 2:
+        sys.exit(f"{len(buttons)} round buttons in the card's header, not two")
+    x0, x1, y0, y1 = min(buttons)
+    print((x0 + x1) // 2, (y0 + y1) // 2)
+for y in range(32, height):
+    start = None
+    for x in range(width + 1):
+        if x < width and fill(px[x, y]):
+            start = x if start is None else start
+            continue
+        # The corners round the top row off by their radius at most.
+        if start is not None and cw - 40 <= x - start <= cw + 2:
+            left = (start + x) / 2 - cw / 2
+            if button:
+                header_button(round(left), y)
+            else:
+                print(round(left + tx - cx + tw / 2), round(y + ty - cy + th / 2))
+            sys.exit()
+        start = None
+sys.exit(f"no {cw} px wide card on screen")
+PY
+}
+
 notify_lock_proof() {
     nl_desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     mkdir -p "$nl_desktop_dir"
@@ -140,13 +240,13 @@ notify_lock_proof() {
     nl_children_before=$(gsettings get "$NL_SCHEMA" application-children)
     nl_banners_before=$(gsettings get "$NL_SCHEMA" show-banners)
     nl_event_sounds_before=$(gsettings get org.gnome.desktop.sound event-sounds)
-    gsettings set "$NL_SCHEMA" show-banners true
-    gsettings set "$NL_SCHEMA" show-in-lock-screen true
-    gsettings set org.gnome.desktop.sound event-sounds true
-    gsettings set "$(nl_app tuna-lock-detailed)" details-in-lock-screen true
-    gsettings set "$(nl_app tuna-lock-hidden)" show-in-lock-screen false
-    gsettings set "$(nl_app tuna-lock-off)" enable false
-    gsettings set "$(nl_app tuna-sound-muted)" enable-sound-alerts false
+    tuna_gsettings_set "$NL_SCHEMA" show-banners true
+    tuna_gsettings_set "$NL_SCHEMA" show-in-lock-screen true
+    tuna_gsettings_set org.gnome.desktop.sound event-sounds true
+    tuna_gsettings_set "$(nl_app tuna-lock-detailed)" details-in-lock-screen true
+    tuna_gsettings_set "$(nl_app tuna-lock-hidden)" show-in-lock-screen false
+    tuna_gsettings_set "$(nl_app tuna-lock-off)" enable false
+    tuna_gsettings_set "$(nl_app tuna-sound-muted)" enable-sound-alerts false
     sleep 1
     nl_ids=""
 
@@ -173,6 +273,9 @@ notify_lock_proof() {
     showing "$nl_locked" "Tuna Lock Detailed" || fail G-NOTIFY-LOCK "the detailed source is not named"
     # Two unseen, one of them critical: a count, nothing more.
     showing "$nl_locked" "2" || fail G-NOTIFY-LOCK "the redacted source does not count its two notifications"
+    # GNOME's 433px box, less its padding and icon (docs/parity/P-NT-03.md).
+    jq -e 'any(.[]; .showing and .name == "Detailed Summary Detailed body text" and .bounds[2] == 369)' \
+        "$nl_locked" >/dev/null || fail G-NOTIFY-LOCK "a source box is not as wide as GNOME's"
     # No title or body of a redacted, hidden or disabled source anywhere
     # in the tree, shown or not.
     for nl_secret in "Private Summary" "Private Critical" "PRIVATE-BODY" \
@@ -207,20 +310,32 @@ notify_lock_proof() {
     nl_shot replaced
     nl_band_same "$ARTIFACTS/notify-lock-redacted.png" "$ARTIFACTS/notify-lock-replaced.png" "$nl_top" ||
         fail G-NOTIFY-LOCK-PIXELS "the redacted source's pixels changed with its text"
-    gsettings set "$(nl_app tuna-lock-private)" details-in-lock-screen true
+    tuna_gsettings_set "$(nl_app tuna-lock-private)" details-in-lock-screen true
     nl_until detailed 'any(.[]; .showing and .name == "Replaced With A Much Longer Title WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW MMMMMMMMMMMMMMMMMMMMMMMMMM")' G-NOTIFY-LOCK-PIXELS ||
         fail G-NOTIFY-LOCK-PIXELS "details-in-lock-screen on did not show the details at once"
     nl_shot detailed
     if nl_band_same "$ARTIFACTS/notify-lock-replaced.png" "$ARTIFACTS/notify-lock-detailed.png" "$nl_top"; then
         fail G-NOTIFY-LOCK-PIXELS "allowing details did not change the lock screen's pixels"
     fi
-    gsettings set "$(nl_app tuna-lock-private)" details-in-lock-screen false
+    tuna_gsettings_set "$(nl_app tuna-lock-private)" details-in-lock-screen false
     nl_until redacted-again '(any(.[]; .showing and .name == "Tuna Lock Private")) and (any(.[]; (.name // "") | contains("Much Longer")) | not)' G-NOTIFY-LOCK-PIXELS ||
         fail G-NOTIFY-LOCK-PIXELS "details-in-lock-screen off did not take the details back"
     nl_shot redacted-again
-    nl_band_same "$ARTIFACTS/notify-lock-replaced.png" "$ARTIFACTS/notify-lock-redacted-again.png" "$nl_top" ||
+    # As GNOME, a redacted box built before its critical notification
+    # keeps the faint fill; taking details back builds it anew.
+    if nl_band_same "$ARTIFACTS/notify-lock-replaced.png" "$ARTIFACTS/notify-lock-redacted-again.png" "$nl_top"; then
+        fail G-NOTIFY-LOCK-PIXELS "a rebuilt redacted box did not take the critical fill"
+    fi
+    tuna_gsettings_set "$(nl_app tuna-lock-private)" details-in-lock-screen true
+    nl_until detailed-again 'any(.[]; .showing and (.name // "" | contains("Much Longer")))' G-NOTIFY-LOCK-PIXELS ||
+        fail G-NOTIFY-LOCK-PIXELS "details-in-lock-screen on did not show the details again"
+    tuna_gsettings_set "$(nl_app tuna-lock-private)" details-in-lock-screen false
+    nl_until redacted-third '(any(.[]; .showing and .name == "Tuna Lock Private")) and (any(.[]; (.name // "") | contains("Much Longer")) | not)' G-NOTIFY-LOCK-PIXELS ||
+        fail G-NOTIFY-LOCK-PIXELS "details-in-lock-screen off did not take the details back again"
+    nl_shot redacted-third
+    nl_band_same "$ARTIFACTS/notify-lock-redacted-again.png" "$ARTIFACTS/notify-lock-redacted-third.png" "$nl_top" ||
         fail G-NOTIFY-LOCK-PIXELS "taking details back did not restore the redacted frame"
-    pass G-NOTIFY-LOCK-PIXELS "a redacted source's pixels are the same whatever its text; details change them and taking them back restores the frame exactly"
+    pass G-NOTIFY-LOCK-PIXELS "a redacted source's pixels are the same whatever its text; details change them and taking them back restores the rebuilt box's frame exactly"
 
     # A list taller than the room under the clock raises the clock, up to
     # a tenth of the height from the top; only the rest scrolls.
@@ -231,7 +346,7 @@ notify_lock_proof() {
     nl_hint0=$(nl_hint "$nl_tree" '.[1]')
     [ -n "$nl_hint0" ] || fail G-NOTIFY-LOCK-PUSH "no clock hint on the lock screen"
     nl_shot push-before
-    gsettings set "$(nl_app tuna-lock-push)" details-in-lock-screen true
+    tuna_gsettings_set "$(nl_app tuna-lock-push)" details-in-lock-screen true
     for nl_n in $(seq 1 16); do
         nl_notify tuna-lock-push "Push Note $nl_n" "Push body $nl_n" 1 >/dev/null ||
             fail G-NOTIFY-LOCK-PUSH "Notify failed"
@@ -252,7 +367,7 @@ notify_lock_proof() {
         fail G-NOTIFY-LOCK-PUSH "the list (top $nl_list_top) reaches over the clock (bottom $nl_hint_bottom)"
     nl_shot push-after
     # Off the lock screen, the clock goes back down.
-    gsettings set "$(nl_app tuna-lock-push)" show-in-lock-screen false
+    tuna_gsettings_set "$(nl_app tuna-lock-push)" show-in-lock-screen false
     nl_until push-back "[.[] | select(.showing and .name == \"Click or press a key\" and .bounds != null) | .bounds[1]][0] == $nl_hint0" G-NOTIFY-LOCK-PUSH ||
         fail G-NOTIFY-LOCK-PUSH "the clock did not come back down with the list"
     pass G-NOTIFY-LOCK-PUSH "a list taller than the room under the clock raises it, at most to a tenth of the height from the top, never overlapping it; it settles back when the list shrinks"
@@ -263,10 +378,10 @@ notify_lock_proof() {
     nl_ids="$nl_ids $nl_second"
     nl_until arrival 'any(.[]; .showing and .name == "Detailed Second Second body")' G-NOTIFY-LOCK-LIVE ||
         fail G-NOTIFY-LOCK-LIVE "a notification arriving while locked did not reach the lock screen"
-    gsettings set "$NL_SCHEMA" show-in-lock-screen false
+    tuna_gsettings_set "$NL_SCHEMA" show-in-lock-screen false
     nl_until global-off '(any(.[]; .showing and ((.name // "") | startswith("Tuna Lock") or startswith("Detailed")))) | not' G-NOTIFY-LOCK-LIVE ||
         fail G-NOTIFY-LOCK-LIVE "the global show-in-lock-screen off left sources on the lock screen"
-    gsettings set "$NL_SCHEMA" show-in-lock-screen true
+    tuna_gsettings_set "$NL_SCHEMA" show-in-lock-screen true
     nl_until global-on 'any(.[]; .showing and .name == "Tuna Lock Private")' G-NOTIFY-LOCK-LIVE ||
         fail G-NOTIFY-LOCK-LIVE "the global show-in-lock-screen on did not bring the sources back"
     [ "$(nl_sounds)" = "$nl_sounds_locked" ] ||
@@ -275,15 +390,15 @@ notify_lock_proof() {
     # Wake: let the locked screen blank, then notify without input.
     nl_idle_before=$(gsettings get org.gnome.desktop.session idle-delay)
     nl_animations_before=$(gsettings get org.gnome.desktop.interface enable-animations)
-    gsettings set org.gnome.desktop.interface enable-animations true
+    tuna_gsettings_set org.gnome.desktop.interface enable-animations true
     gdbus monitor --session --dest org.gnome.ScreenSaver >"$ARTIFACTS/notify-wake-dbus.log" 2>&1 &
     nl_monitor=$!
-    gsettings set org.gnome.desktop.session idle-delay 3
+    tuna_gsettings_set org.gnome.desktop.session idle-delay 3
     cstate '.locked and .idle_blank_alpha == 1' "locked screen blanked" 30 ||
         fail G-NOTIFY-WAKE "the locked screen did not blank"
     # Banners off (GNOME's NotificationsBox reads show-banners): the
     # list follows, the screen stays dark.
-    gsettings set "$NL_SCHEMA" show-banners false
+    tuna_gsettings_set "$NL_SCHEMA" show-banners false
     sleep 1
     nl_wake_quiet=$(nl_notify tuna-lock-private "Private Quiet" "PRIVATE-BODY-QUIET" 1) ||
         fail G-NOTIFY-WAKE "Notify failed"
@@ -294,7 +409,7 @@ notify_lock_proof() {
         fail G-NOTIFY-WAKE "a notification woke the screen with show-banners off"
     grep -q 'WakeUpScreen' "$ARTIFACTS/notify-wake-dbus.log" &&
         fail G-NOTIFY-WAKE "WakeUpScreen was sent with show-banners off"
-    gsettings set "$NL_SCHEMA" show-banners true
+    tuna_gsettings_set "$NL_SCHEMA" show-banners true
     sleep 1
     nl_wake=$(nl_notify tuna-lock-private "Private Wake" "PRIVATE-BODY-WAKE" 1) ||
         fail G-NOTIFY-WAKE "Notify failed"
@@ -311,9 +426,12 @@ notify_lock_proof() {
     wait "$nl_monitor" 2>/dev/null || true
     showing "$nl_tree" "Private Wake" && fail G-NOTIFY-WAKE "waking revealed a redacted title"
     cstate '.locked' "still locked after waking" 2 || fail G-NOTIFY-WAKE "waking unlocked the session"
-    gsettings set org.gnome.desktop.session idle-delay "$nl_idle_before"
-    gsettings set org.gnome.desktop.interface enable-animations "$nl_animations_before"
-    pass G-NOTIFY-WAKE "a notification reaching the lock screen's list wakes the blanked screen and sends WakeUpScreen, not with show-banners off, and never unlocks"
+    sleep 4
+    cstate '.locked and .idle_blank_alpha == 0' "lightbox stayed off past idle-delay" 2 ||
+        fail G-NOTIFY-WAKE "idle fade restarted past idle-delay after notification wake"
+    tuna_gsettings_set org.gnome.desktop.session idle-delay "$nl_idle_before"
+    tuna_gsettings_set org.gnome.desktop.interface enable-animations "$nl_animations_before"
+    pass G-NOTIFY-WAKE "a notification reaching the lock screen's list wakes the blanked screen, keeps the lightbox off past idle-delay, and sends WakeUpScreen, not with show-banners off, and never unlocks"
 
     # Media players list above the sources (mpris.js, MediaMessage).
     printf '[Desktop Entry]\nName=Tuna Proof Music\nExec=true\nType=Application\n' \
@@ -338,10 +456,10 @@ notify_lock_proof() {
         fail G-NOTIFY-LOCK-MEDIA "the control did not turn to Pause once the player played"
     gsettings get "$NL_SCHEMA" application-children | grep -q "'tuna-proof-player'" ||
         fail G-NOTIFY-LOCK-MEDIA "the player's app was not registered in application-children"
-    gsettings set "$(nl_app tuna-proof-player)" show-in-lock-screen false
+    tuna_gsettings_set "$(nl_app tuna-proof-player)" show-in-lock-screen false
     nl_until media-off '(any(.[]; .showing and .name == "Tuna Proof Track")) | not' G-NOTIFY-LOCK-MEDIA ||
         fail G-NOTIFY-LOCK-MEDIA "the app's show-in-lock-screen off left the player on the lock screen"
-    gsettings set "$(nl_app tuna-proof-player)" show-in-lock-screen true
+    tuna_gsettings_set "$(nl_app tuna-proof-player)" show-in-lock-screen true
     nl_until media-on 'any(.[]; .showing and .name == "Tuna Proof Track")' G-NOTIFY-LOCK-MEDIA ||
         fail G-NOTIFY-LOCK-MEDIA "the app's show-in-lock-screen on did not bring the player back"
     kill "$nl_player" 2>/dev/null || true
@@ -351,7 +469,7 @@ notify_lock_proof() {
     cstate '.locked' "still locked after the media controls" 2 ||
         fail G-NOTIFY-LOCK-MEDIA "the media controls unlocked the session"
     for nl_key in show-in-lock-screen application-id; do
-        gsettings reset "$(nl_app tuna-proof-player)" "$nl_key"
+        tuna_gsettings_reset "$(nl_app tuna-proof-player)" "$nl_key"
     done
     rm -f "$nl_desktop_dir/tuna-proof-player.desktop"
     pass G-NOTIFY-LOCK-MEDIA "a player that can play lists above the sources with its app, track and artist; its controls drive it while locked; its app's show-in-lock-screen and leaving the bus take it away"
@@ -399,11 +517,11 @@ notify_lock_proof() {
         "a banner with sound-file played nothing"
     tail -1 "$ARTIFACTS/canberra-calls" | grep -q -- '--file /usr/share/sounds/tuna-proof.oga --description Notification sound' ||
         fail G-NOTIFY-SOUND "sound-file did not play the file"
-    gsettings set org.gnome.desktop.sound event-sounds false
+    tuna_gsettings_set org.gnome.desktop.sound event-sounds false
     sleep 1
     nl_sound_step tuna-sound-on "Quiet Sound" "'sound-name': <'dialog-information'>" 0 \
         "event-sounds off still played a notification sound"
-    gsettings set org.gnome.desktop.sound event-sounds true
+    tuna_gsettings_set org.gnome.desktop.sound event-sounds true
     pass G-NOTIFY-SOUND "a banner plays its sound-name, else its sound-file, through the event-sound player as it shows; enable-sound-alerts or event-sounds off keeps it silent"
 
     # CloseNotification dismissed the earlier banners but retained history,
@@ -423,7 +541,7 @@ notify_lock_proof() {
         fail G-NOTIFY-RESTORE "the date menu does not list the history"
     nl_mentions "$nl_tree" "Off Again" &&
         fail G-NOTIFY-RESTORE "a disabled app's notification reached the list"
-    gsettings set "$(nl_app tuna-lock-off)" enable true
+    tuna_gsettings_set "$(nl_app tuna-lock-off)" enable true
     nl_until restored '[.[] | select(.showing)] | (any(.name == "Clear") and any(.name == "Off Again"))' G-NOTIFY-RESTORE ||
         fail G-NOTIFY-RESTORE "enabling the app did not bring its notification back to the list"
     nl_shot restored
@@ -437,7 +555,7 @@ notify_lock_proof() {
     nl_close "$nl_off_again"
     pass G-NOTIFY-RESTORE "a disabled app's notification stays out of the list; enabling the app brings it back at once, with no banner"
     # Expanded banners: collapsed is one body line and no actions.
-    gsettings set "$(nl_app tuna-expand-forced)" force-expanded true
+    tuna_gsettings_set "$(nl_app tuna-expand-forced)" force-expanded true
     nl_long="A long body that runs on well past the single line a collapsed banner keeps, so only an expanded banner shows the rest of it."
     nl_body_h() { # tree: the body label's height
         jq -r --arg b "$nl_long" '[.[] | select(.showing and .name == $b and .role == "label" and .bounds != null) | .bounds[3]][0] // empty' "$1"
@@ -463,6 +581,11 @@ notify_lock_proof() {
         nl_shot "expand-$1-$3"
     }
     nl_expand_step tuna-expand-plain "Plain Banner" 1 collapsed "a plain banner opened expanded"
+    nl_focused() { # name: a jq filter, the focused message of that name
+        printf 'any(.[]; .showing and .focused and .name == "%s")' "$1"
+    }
+    jq -e "$(nl_focused "Plain Banner")" "$nl_tree" >/dev/null &&
+        fail G-NOTIFY-HOVER-FOCUS "the banner took the keyboard before the pointer came onto it"
     # The pointer onto the banner expands it, and holds it there.
     xdotool mousemove --window "$WID" $((WIDTH / 2)) 60
     nl_until expand-hover 'any(.[]; .showing and .name == "Reply" and (.role == "push button" or .role == "button"))' G-NOTIFY-EXPANDED ||
@@ -471,6 +594,8 @@ notify_lock_proof() {
     [ "${nl_hover_h:-0}" -gt $((nl_line_h * 3 / 2)) ] ||
         fail G-NOTIFY-EXPANDED "hover showed the actions but the body stayed ${nl_hover_h:-0} px"
     nl_shot expand-hover
+    nl_until hover-focus "$(nl_focused "Plain Banner")" G-NOTIFY-HOVER-FOCUS ||
+        fail G-NOTIFY-HOVER-FOCUS "the banner under the pointer has no keyboard focus"
     sleep 5
     nl_dump expand-held G-NOTIFY-EXPANDED
     showing "$nl_tree" "Plain Banner" || fail G-NOTIFY-EXPANDED "the banner under the pointer timed out"
@@ -488,12 +613,122 @@ notify_lock_proof() {
     nl_close "$nl_id"
     sleep 1
     # The key is read as each banner shows.
-    gsettings set "$(nl_app tuna-expand-forced)" force-expanded false
+    tuna_gsettings_set "$(nl_app tuna-expand-forced)" force-expanded false
     sleep 1
     nl_expand_step tuna-expand-forced "Unforced Banner" 1 collapsed "force-expanded off still opened expanded"
     nl_close "$nl_id"
     sleep 1
     pass G-NOTIFY-EXPANDED "banners open collapsed (one body line, no actions) unless critical or force-expanded, read as each shows; the pointer expands a banner and holds it until it leaves"
+
+    # Date-menu cards, opened with Super+V while a hovered banner holds the
+    # keyboard: that focus is not modal. Every earlier notification is
+    # closed, so the list holds this one alone.
+    nl_expand_step tuna-expand-plain "Listed Banner" 1 collapsed "a plain banner opened expanded"
+    nl_card=$nl_id
+    xdotool mousemove --window "$WID" $((WIDTH / 2)) 60
+    nl_until hover-again "$(nl_focused "Listed Banner")" G-NOTIFY-HOVER-FOCUS ||
+        fail G-NOTIFY-HOVER-FOCUS "the second banner under the pointer has no keyboard focus"
+    xdotool key super+v
+    nl_until hover-menu 'any(.[]; .showing and .name == "Clear")' G-NOTIFY-HOVER-FOCUS ||
+        fail G-NOTIFY-HOVER-FOCUS "Super+V did nothing while a hovered banner had the keyboard"
+    pass G-NOTIFY-HOVER-FOCUS "the pointer coming onto a shown banner gives it the keyboard focus, which it did not have before, and Super+V still opens the date menu"
+    # The open menu hides the banner, so what shows is the card.
+    nl_until list-collapsed 'any(.[]; .showing and .name == "Expand")' G-NOTIFY-LIST-EXPANDED ||
+        fail G-NOTIFY-LIST-EXPANDED "the card has no expand button"
+    button_showing "$nl_tree" "Reply" &&
+        fail G-NOTIFY-LIST-EXPANDED "the collapsed card shows its action"
+    nl_card_h=$(nl_body_h "$nl_tree")
+    [ -n "$nl_card_h" ] && [ "$nl_card_h" -le $((nl_line_h * 3 / 2)) ] ||
+        fail G-NOTIFY-LIST-EXPANDED "the collapsed card's body is ${nl_card_h:-0} px, one line is $nl_line_h px"
+    nl_shot list-collapsed
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-notify-list-expand.json" 20 \
+        --press "Expand" || fail G-NOTIFY-LIST-EXPANDED "could not press Expand"
+    nl_until list-expanded 'any(.[]; .showing and .name == "Reply" and (.role == "push button" or .role == "button"))' G-NOTIFY-LIST-EXPANDED ||
+        fail G-NOTIFY-LIST-EXPANDED "expanding the card did not show its action"
+    nl_card_h=$(nl_body_h "$nl_tree")
+    [ "${nl_card_h:-0}" -gt $((nl_line_h * 3 / 2)) ] ||
+        fail G-NOTIFY-LIST-EXPANDED "the expanded card's body stayed ${nl_card_h:-0} px"
+    nl_shot list-expanded
+    gdbus monitor --session --dest org.freedesktop.Notifications \
+        --object-path /org/freedesktop/Notifications >"$ARTIFACTS/notify-list-signals.log" 2>&1 &
+    nl_monitor=$!
+    sleep 1
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-notify-list-reply.json" 20 \
+        --press "Reply" || fail G-NOTIFY-LIST-EXPANDED "could not press the card's action"
+    nl_until list-acted '(any(.[]; .showing and .name == "Listed Banner")) | not' G-NOTIFY-LIST-EXPANDED ||
+        fail G-NOTIFY-LIST-EXPANDED "the card stayed after its action"
+    kill "$nl_monitor" 2>/dev/null || true
+    wait "$nl_monitor" 2>/dev/null || true
+    grep -q "ActionInvoked (uint32 $nl_card, 'reply')" "$ARTIFACTS/notify-list-signals.log" ||
+        fail G-NOTIFY-LIST-EXPANDED "the card's action did not reach the sender"
+    xdotool key Escape
+    xdotool mousemove --window "$WID" $((WIDTH / 3)) $((HEIGHT / 2))
+    sleep 1
+    pass G-NOTIFY-LIST-EXPANDED "a date-menu card opens on one body line with no actions; its expand button shows the rest and the action, which reaches the sender and takes the card away"
+
+    # Activating a card (messageTray.js activate): the notification has a
+    # default action, and is alone in the list again. The menu opens on
+    # its banner, which it hides.
+    gdbus monitor --session --dest org.freedesktop.Notifications \
+        --object-path /org/freedesktop/Notifications >"$ARTIFACTS/notify-activate-signals.log" 2>&1 &
+    nl_monitor=$!
+    sleep 1
+    nl_card=$(nl_notify tuna-expand-plain "Default Card" "$nl_long" 1 "" 0 "['default', '', 'reply', 'Reply']") ||
+        fail G-NOTIFY-LIST-ACTIVATE "Notify failed"
+    sleep 1
+    xdotool key super+v
+    nl_until activate-listed 'any(.[]; .showing and .name == "Clear") and any(.[]; .showing and .name == "Default Card")' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "the date menu does not list the notification"
+    sleep 1
+    # Control: a click on the expand button expands the card only.
+    nl_at=$(nl_card_point activate-expand "Default Card" Expand) ||
+        fail G-NOTIFY-LIST-ACTIVATE "the card's expand button has no place on screen"
+    nl_click activate-expand "$nl_at"
+    nl_until activate-expanded 'any(.[]; .showing and .name == "Reply" and (.role == "push button" or .role == "button"))' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "a click on the expand button did not expand the card"
+    sleep 1
+    nl_dump activate-expanded G-NOTIFY-LIST-ACTIVATE
+    showing "$nl_tree" "Default Card" ||
+        fail G-NOTIFY-LIST-ACTIVATE "a click on the expand button took the card away"
+    grep -q "ActionInvoked (uint32 $nl_card," "$ARTIFACTS/notify-activate-signals.log" &&
+        fail G-NOTIFY-LIST-ACTIVATE "a click on the expand button activated the notification"
+    nl_at=$(nl_card_point activate-body "Default Card") ||
+        fail G-NOTIFY-LIST-ACTIVATE "the card has no place on screen"
+    nl_click activate-body "$nl_at"
+    nl_until activate-gone '(any(.[]; .showing and .name == "Default Card")) | not' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "the card stayed after a click on it"
+    sleep 1
+    [ "$(grep -c "ActionInvoked (uint32 $nl_card, 'default')" "$ARTIFACTS/notify-activate-signals.log")" = 1 ] ||
+        fail G-NOTIFY-LIST-ACTIVATE "the click did not reach the sender as one default action"
+    xdotool key Escape
+    xdotool mousemove --window "$WID" $((WIDTH / 3)) $((HEIGHT / 2))
+    sleep 1
+    # Acted on from its banner (critical: it opens expanded), it is not in
+    # the list, which still holds the low-urgency one filed before it.
+    nl_kept=$(nl_notify tuna-lock-private "Kept Card" "kept body" 0) ||
+        fail G-NOTIFY-LIST-ACTIVATE "Notify failed"
+    nl_card=$(nl_notify tuna-expand-plain "Acted Banner" "acted body" 2 "" 0 "['reply', 'Reply']") ||
+        fail G-NOTIFY-LIST-ACTIVATE "Notify failed"
+    nl_until activate-banner 'any(.[]; .showing and .name == "Reply" and (.role == "push button" or .role == "button"))' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "the banner shows no action"
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-notify-activate-reply.json" 20 \
+        --press "Reply" || fail G-NOTIFY-LIST-ACTIVATE "could not press the banner's action"
+    nl_until activate-banner-gone '(any(.[]; .showing and .name == "Acted Banner")) | not' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "the banner stayed after its action"
+    xdotool key super+v
+    nl_until activate-kept 'any(.[]; .showing and .name == "Kept Card")' G-NOTIFY-LIST-ACTIVATE ||
+        fail G-NOTIFY-LIST-ACTIVATE "the date menu does not list the notification not acted on"
+    showing "$nl_tree" "Acted Banner" &&
+        fail G-NOTIFY-LIST-ACTIVATE "the date menu lists the notification acted on from its banner"
+    nl_shot activate-kept
+    kill "$nl_monitor" 2>/dev/null || true
+    wait "$nl_monitor" 2>/dev/null || true
+    grep -q "ActionInvoked (uint32 $nl_card, 'reply')" "$ARTIFACTS/notify-activate-signals.log" ||
+        fail G-NOTIFY-LIST-ACTIVATE "the banner's action did not reach the sender"
+    xdotool key Escape
+    sleep 1
+    nl_close "$nl_kept"
+    pass G-NOTIFY-LIST-ACTIVATE "a pointer click on a date-menu card sends its default action once and takes the card away, a click on its expand button only expands it; a notification acted on from its banner is not listed"
 
     # The date menu's media section (messageList.js MessageView
     # _setupMpris, #1037): the player above the notifications, live.
@@ -525,10 +760,10 @@ notify_lock_proof() {
     done
     nl_until calendar-media-playing 'any(.[]; .showing and .name == "Pause" and (.role == "push button" or .role == "button"))' G-NOTIFY-CALENDAR-MEDIA ||
         fail G-NOTIFY-CALENDAR-MEDIA "the control did not turn to Pause once the player played"
-    gsettings set "$(nl_app tuna-proof-player)" enable false
+    tuna_gsettings_set "$(nl_app tuna-proof-player)" enable false
     nl_until calendar-media-off '(any(.[]; .showing and .name == "Tuna Proof Track")) | not' G-NOTIFY-CALENDAR-MEDIA ||
         fail G-NOTIFY-CALENDAR-MEDIA "the app's enable off left the player in the date menu"
-    gsettings set "$(nl_app tuna-proof-player)" enable true
+    tuna_gsettings_set "$(nl_app tuna-proof-player)" enable true
     nl_until calendar-media-on 'any(.[]; .showing and .name == "Tuna Proof Track")' G-NOTIFY-CALENDAR-MEDIA ||
         fail G-NOTIFY-CALENDAR-MEDIA "the app's enable on did not bring the player back"
     kill "$nl_player" 2>/dev/null || true
@@ -539,7 +774,7 @@ notify_lock_proof() {
     sleep 1
     nl_close "$nl_below"
     for nl_key in enable application-id; do
-        gsettings reset "$(nl_app tuna-proof-player)" "$nl_key"
+        tuna_gsettings_reset "$(nl_app tuna-proof-player)" "$nl_key"
     done
     rm -f "$nl_desktop_dir/tuna-proof-player.desktop"
     pass G-NOTIFY-CALENDAR-MEDIA "a player that can play lists in the date menu above the notifications with its app, track and artist; its controls drive it; its app's enable and leaving the bus take it away"
@@ -547,12 +782,12 @@ notify_lock_proof() {
     # As found for the gates after.
     for nl_id in $NL_APPS; do
         for nl_key in enable enable-sound-alerts show-in-lock-screen details-in-lock-screen force-expanded application-id; do
-            gsettings reset "$(nl_app "$nl_id")" "$nl_key"
+            tuna_gsettings_reset "$(nl_app "$nl_id")" "$nl_key"
         done
         rm -f "$nl_desktop_dir/$nl_id.desktop"
     done
-    gsettings set "$NL_SCHEMA" application-children "$nl_children_before"
-    gsettings reset "$NL_SCHEMA" show-in-lock-screen
-    gsettings set "$NL_SCHEMA" show-banners "$nl_banners_before"
-    gsettings set org.gnome.desktop.sound event-sounds "$nl_event_sounds_before"
+    tuna_gsettings_set "$NL_SCHEMA" application-children "$nl_children_before"
+    tuna_gsettings_reset "$NL_SCHEMA" show-in-lock-screen
+    tuna_gsettings_set "$NL_SCHEMA" show-banners "$nl_banners_before"
+    tuna_gsettings_set org.gnome.desktop.sound event-sounds "$nl_event_sounds_before"
 }

@@ -7,9 +7,11 @@
 //! violation; one for a declared but revoked capability is refused
 //! with [`crate::protocol::Event::Denied`].
 //!
-//! No capability reaches input, the clipboard, pixels, window
-//! contents, the compositor, the shell control socket or capture.
-//! Those are not in this list, so no manifest can name them.
+//! No capability reaches raw input, reads the clipboard, or reaches
+//! pixels, window contents, the compositor, the shell control socket or
+//! capture. Those are not in this list, so no manifest can name them.
+//! [`Capability::AddSearchProvider`] receives search terms, only after the
+//! prefix its manifest declares, and is [sensitive](Capability::sensitive).
 
 use std::fmt;
 use std::str::FromStr;
@@ -32,15 +34,31 @@ pub enum Capability {
     /// Hide StatusNotifier tray items the manifest names while the
     /// extension runs (it replaces them with a better control).
     SupersedeTrayItems,
+    /// Put a menu row's text on the clipboard when the user chooses it.
+    /// Write only: nothing reads the clipboard.
+    SetClipboard,
+    /// Add a tone and a badge to an allowlisted shell-owned control
+    /// ([`crate::decoration`]). Never changes what the control says or
+    /// does.
+    DecorateShell,
+    /// Subscribe to the read-only topics of [`crate::system_status`].
+    ReadSystemStatus,
+    /// Answer overview searches that start with the manifest's
+    /// `search-prefix`. Without a prefix no manifest may declare it.
+    AddSearchProvider,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 9] = [
         Capability::AddIndicator,
         Capability::AddPanelMenu,
         Capability::AddQuickSettingsToggle,
         Capability::SendNotification,
         Capability::SupersedeTrayItems,
+        Capability::SetClipboard,
+        Capability::DecorateShell,
+        Capability::ReadSystemStatus,
+        Capability::AddSearchProvider,
     ];
 
     /// The manifest and settings spelling.
@@ -51,6 +69,10 @@ impl Capability {
             Capability::AddQuickSettingsToggle => "add-quick-settings-toggle",
             Capability::SendNotification => "send-notification",
             Capability::SupersedeTrayItems => "supersede-tray-items",
+            Capability::SetClipboard => "set-clipboard",
+            Capability::DecorateShell => "decorate-shell",
+            Capability::ReadSystemStatus => "read-system-status",
+            Capability::AddSearchProvider => "add-search-provider",
         }
     }
 
@@ -63,7 +85,22 @@ impl Capability {
             Capability::AddQuickSettingsToggle => "Add a toggle to Quick Settings",
             Capability::SendNotification => "Send notifications",
             Capability::SupersedeTrayItems => "Hide the tray icons it replaces",
+            Capability::SetClipboard => "Copy to the clipboard when you choose a menu row",
+            Capability::DecorateShell => {
+                "Mark the Quick Settings power button with a colour and a badge"
+            }
+            Capability::ReadSystemStatus => {
+                "See how long the system has been on and whether an update is waiting for a restart"
+            }
+            Capability::AddSearchProvider => "See what you type in search after its prefix",
         }
+    }
+
+    /// Whether it hands the extension something the user types. The
+    /// Extensions window marks it and asks before turning the extension
+    /// on.
+    pub fn sensitive(self) -> bool {
+        self == Capability::AddSearchProvider
     }
 }
 
@@ -95,6 +132,19 @@ mod tests {
             let json = serde_json::to_string(&cap).unwrap();
             assert_eq!(json, format!("\"{}\"", cap.as_str()));
             assert_eq!(serde_json::from_str::<Capability>(&json).unwrap(), cap);
+        }
+    }
+
+    #[test]
+    fn the_decorate_prompt_names_every_anchor() {
+        for anchor in crate::decoration::Anchor::ALL {
+            assert!(
+                Capability::DecorateShell
+                    .describe()
+                    .to_lowercase()
+                    .contains(&anchor.label().to_lowercase()),
+                "{anchor}"
+            );
         }
     }
 

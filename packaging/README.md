@@ -4,8 +4,9 @@
 |---|---|---|
 | Debian / Ubuntu `.deb` (Ubuntu 26.04) | `scripts/tuna-release` | CI `journey` job |
 | Arch Linux package (TunaOS Marlin) | `packaging/arch/PKGBUILD` | CI `arch-package` job |
-| Fedora COPR spec | `packaging/copr/tuna-desktop.spec` | not in CI yet (#1365) |
-| Nix flake (`nix run .#nested`) | `flake.nix` | not in CI yet (#1365) |
+| AUR recipe `tuna-desktop-git` (not published yet) | `scripts/tuna-aur-recipe OUTDIR`, which derives it from `packaging/arch/PKGBUILD` | CI `aur-package` job, which builds it with `makepkg` and runs the nested smoke proof on the installed package (#1365) |
+| Fedora COPR package (not published yet) | `packaging/copr/tuna-desktop.spec`; `.copr/Makefile` has COPR's `srpm` target, where `scripts/tuna-copr-srpm OUTDIR` writes the release tag's version into the source RPM's spec | CI `fedora-package` job, which builds the source RPM through that Makefile, rebuilds it and runs the nested smoke proof on the installed package (#1365) |
+| Nix flake (`nix run .#nested`) | `flake.nix`, `flake.lock` | CI `nix-package` job, which runs the nested smoke proof on it |
 | Marlin preview image | `packaging/marlin/Containerfile` | CI `marlin-image` job (main) |
 
 All three stamp the version from the git tag, and every binary's
@@ -28,11 +29,9 @@ also opens Tuna Desktop in a window inside GNOME. Upstreaming a `marlin:tuna`
 flavor to `tuna-os/tunaOS` (#69) follows once hardware runs in the VM
 lane (#68) are green.
 
-The Arch package and `.deb` ship both shells. The compositor runs the
-GTK4/libadwaita shell (`tuna-shell-gtk`, ADR 0006) when it is installed
-beside it and falls back to the legacy `tuna-shell-host`; set
-`TUNA_SHELL_BIN=tuna-shell-host` to choose the legacy shell. The
-`.deb` targets Ubuntu 26.04; Debian 13 requires a separate packaged
+The Arch package, `.deb`, and RPM ship `tuna-shell-gtk` (ADR 0006) as the
+sole desktop shell; the legacy `tuna-shell-host` painter has been retired.
+The `.deb` targets Ubuntu 26.04; Debian 13 requires a separate packaged
 backport and installed-session qualification (see `docs/install.md`).
 
 The `.deb` requires `libgtk-4-1 (>= 4.14)` (`tuna-shell-gtk` builds with

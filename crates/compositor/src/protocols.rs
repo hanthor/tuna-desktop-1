@@ -43,7 +43,10 @@
 //!   get every key while focused; Super+Escape (Mutter's
 //!   restore-shortcuts) hands the shortcuts back until the window is
 //!   focused again. A trusted shell consent response is required first;
-//!   unapproved requests remain inactive, even after refocusing.
+//!   unapproved requests remain inactive, even after refocusing. The
+//!   consent belongs to the window, not to one inhibitor object: as in
+//!   Mutter, a client replacing its inhibitor while asked keeps the
+//!   prompt up, and the answer applies to the window's current one.
 //! - Xwayland keyboard grab v1 (Xwayland only): a granted X11 keyboard
 //!   grab inhibits shortcuts the same way, without consent; see
 //!   [`crate::xwayland_grab`].
@@ -101,6 +104,7 @@ use smithay::{
         wayland_protocols::{
             wp::{
                 content_type::v1::server::wp_content_type_v1,
+                linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
                 pointer_warp::v1::server::wp_pointer_warp_v1::{self, WpPointerWarpV1},
             },
             xdg::shell::server::xdg_toplevel::XdgToplevel,
@@ -120,7 +124,10 @@ use smithay::{
         compositor::with_states,
         content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
         cursor_shape::CursorShapeManagerState,
-        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        dmabuf::{
+            DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState,
+            ImportNotifier, SurfaceDmabufFeedbackState,
+        },
         foreign_toplevel_list::{
             ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
         },
@@ -160,6 +167,23 @@ use crate::{State, WindowRequest};
 /// seconds between the launching click and the new window's request).
 pub const ACTIVATION_TOKEN_TTL: Duration = Duration::from_secs(10);
 
+/// The dmabuf global's default feedback and what it was built from.
+struct DefaultFeedback {
+    main_device: libc::dev_t,
+    formats: Vec<Format>,
+    feedback: DmabufFeedback,
+}
+
+/// A surface told which buffers its output's primary plane can read.
+struct ScanoutFeedback {
+    surface: WlSurface,
+    formats: Vec<Format>,
+    feedback: DmabufFeedback,
+}
+
+/// Answers whether the renderer can import a dmabuf.
+pub type DmabufImportCheck = Box<dyn Fn(&Dmabuf) -> bool>;
+
 /// Protocol states held for the lifetime of the display.
 pub(crate) struct Protocols {
     #[cfg(feature = "xwayland")]
@@ -168,16 +192,32 @@ pub(crate) struct Protocols {
     pub(crate) xwayland_grabs: crate::xwayland_grab::XwaylandGrabs,
     pub(crate) dmabuf_state: DmabufState,
     pub(crate) dmabuf_global: Option<DmabufGlobal>,
+    /// What a surface without a scanout tranche hears; `None` while the
+    /// global is absent or stays at version 3.
+    default_feedback: Option<DefaultFeedback>,
+    /// The surfaces whose feedback has a scanout tranche
+    /// ([`State::set_scanout_feedback`]).
+    scanout_feedback: Vec<ScanoutFeedback>,
+    /// Whether the renderer can import a client's buffer
+    /// ([`State::set_dmabuf_import_check`]).
+    pub(crate) dmabuf_import_check: Option<DmabufImportCheck>,
     /// wp_linux_drm_syncobj_manager_v1, once the renderer passes Mutter's
     /// checks ([`crate::explicit_sync`]).
     #[cfg(feature = "drm")]
     pub(crate) syncobj: Option<smithay::wayland::drm_syncobj::DrmSyncobjState>,
+    /// wp_tearing_control_manager_v1, opt-in and only with a device that
+    /// flips async ([`crate::tearing_control`]).
+    pub(crate) tearing_control: Option<GlobalId>,
     /// Acquire points held commits wait on, until the event loop watches them.
     #[cfg(feature = "drm")]
     pub(crate) acquire_waits: Vec<(
         smithay::wayland::drm_syncobj::DrmSyncPointSource,
         smithay::reexports::wayland_server::Weak<WlSurface>,
     )>,
+    /// How long this tick has waited for the GPU to finish the shell's own
+    /// frames ([`crate::explicit_sync::SHELL_WAIT`]).
+    #[cfg(feature = "drm")]
+    pub(crate) shell_waited: std::time::Duration,
     pub(crate) activation_state: XdgActivationState,
     /// Tokens committed without the right to activate (a client without
     /// keyboard focus, or no input serial): kept like the rest, so an
@@ -206,7 +246,9 @@ pub(crate) struct Protocols {
     pub(crate) foreign: XdgForeignState,
     pub(crate) shortcuts_inhibit: KeyboardShortcutsInhibitState,
     shortcut_approved: Vec<KeyboardShortcutsInhibitor>,
-    shortcut_pending: Option<(u64, KeyboardShortcutsInhibitor, String, Instant)>,
+    /// The request on screen: its id, the window surface it asks for,
+    /// that window's app id and when it was asked.
+    shortcut_pending: Option<(u64, WlSurface, String, Instant)>,
     shortcut_next: u64,
     shortcut_changed: bool,
     pub(crate) shortcut_locked: bool,
@@ -263,10 +305,16 @@ impl Protocols {
             dmabuf_state: DmabufState::new(),
             osk_ime: crate::osk_ime::OskIme::new(dh),
             dmabuf_global: None,
+            default_feedback: None,
+            scanout_feedback: Vec::new(),
+            dmabuf_import_check: None,
             #[cfg(feature = "drm")]
             syncobj: None,
+            tearing_control: None,
             #[cfg(feature = "drm")]
             acquire_waits: Vec::new(),
+            #[cfg(feature = "drm")]
+            shell_waited: std::time::Duration::ZERO,
             activation_state: XdgActivationState::new::<State>(dh),
             refused_tokens: Default::default(),
             _viewporter: ViewporterState::new::<State>(dh),
@@ -406,16 +454,54 @@ pub fn renderer_main_device(
     std::fs::metadata(path).ok().map(|meta| meta.rdev())
 }
 
+/// Whether the kernel's dma-buf filesystem backs `fd` (`DMA_BUF_MAGIC` in
+/// linux/magic.h).
+fn is_dmabuf_fd(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    rustix::fs::fstatfs(fd).is_ok_and(|stat| stat.f_type == 0x444d_4142)
+}
+
+/// A check that every plane is a dma-buf, then imports the buffer as an EGL
+/// image on `renderer`'s display and drops the image again. Mesa's software
+/// EGL also imports a regular file, so EGL alone does not refuse one. It
+/// needs no current context, so it can answer while the request is
+/// dispatched, before any later reply.
+pub fn renderer_import_check(
+    renderer: &smithay::backend::renderer::gles::GlesRenderer,
+) -> DmabufImportCheck {
+    use smithay::backend::egl::ffi;
+    let display = renderer.egl_context().display().clone();
+    Box::new(move |dmabuf| {
+        if !dmabuf.handles().all(is_dmabuf_fd) {
+            return false;
+        }
+        match display.create_image_from_dmabuf(dmabuf) {
+            Ok(image) => {
+                // SAFETY: the image was just created on this display, which the
+                // closure keeps alive, and nothing else holds it.
+                unsafe { ffi::egl::DestroyImageKHR(**display.get_display_handle(), image) };
+                true
+            }
+            Err(_) => false,
+        }
+    })
+}
+
 impl State {
+    /// Refuse client dmabufs `check` turns down. Without a check every
+    /// buffer is accepted.
+    pub fn set_dmabuf_import_check(&mut self, check: DmabufImportCheck) {
+        self.protocols.dmabuf_import_check = Some(check);
+    }
+
     /// Advertise linux-dmabuf with the renderer's importable formats.
     /// No formats (software rendering) means no global: clients then
     /// use shm, exactly as before.
     ///
     /// With the renderer's `main_device` the global is version 5, as
     /// Mutter's: its default feedback names that device and one tranche
-    /// of the same formats, and surface feedback is the default (Tuna
-    /// Desktop composites every surface, so it offers no scanout
-    /// tranche). Without one it stays version 3, as Mutter does.
+    /// of the same formats. Surface feedback is the default too, except
+    /// for direct scanout's candidates ([`Self::set_scanout_feedback`]).
+    /// Without a device it stays version 3, as Mutter does.
     pub fn enable_dmabuf(&mut self, formats: Vec<Format>, main_device: Option<libc::dev_t>) {
         if formats.is_empty() || self.protocols.dmabuf_global.is_some() {
             if formats.is_empty() {
@@ -424,14 +510,19 @@ impl State {
             return;
         }
         let feedback = main_device.and_then(|device| {
-            smithay::wayland::dmabuf::DmabufFeedbackBuilder::new(device, formats.iter().copied())
+            let feedback = DmabufFeedbackBuilder::new(device, formats.iter().copied())
                 .build()
                 .map_err(|e| eprintln!("tuna-compositor: dmabuf feedback: {e}"))
-                .ok()
+                .ok()?;
+            Some(DefaultFeedback {
+                main_device: device,
+                formats: formats.clone(),
+                feedback,
+            })
         });
         let dh = self.dh.clone();
-        let global = match feedback {
-            Some(feedback) => {
+        let global = match &feedback {
+            Some(DefaultFeedback { feedback, .. }) => {
                 eprintln!(
                     "tuna-compositor: linux-dmabuf v5 with {} formats on device {:#x}",
                     formats.len(),
@@ -439,7 +530,7 @@ impl State {
                 );
                 self.protocols
                     .dmabuf_state
-                    .create_global_with_default_feedback::<State>(&dh, &feedback)
+                    .create_global_with_default_feedback::<State>(&dh, feedback)
             }
             None => {
                 eprintln!(
@@ -452,6 +543,74 @@ impl State {
             }
         };
         self.protocols.dmabuf_global = Some(global);
+        self.protocols.default_feedback = feedback;
+    }
+
+    /// Whether clients can ask for dmabuf feedback (version 4 or later).
+    pub fn offers_dmabuf_feedback(&self) -> bool {
+        self.protocols.default_feedback.is_some()
+    }
+
+    /// Give each of `surfaces` dmabuf feedback with a scanout tranche of its
+    /// formats ahead of the renderer's, as Mutter's
+    /// `meta_wayland_dma_buf_surface_feedback` does for a scanout candidate,
+    /// and every other surface the default feedback again. An unchanged list
+    /// sends nothing; no formats give no tranche. A surface listed twice
+    /// keeps its first formats.
+    pub fn set_scanout_feedback(&mut self, surfaces: &[(WlSurface, &[Format])]) {
+        let Some(default) = &self.protocols.default_feedback else {
+            return;
+        };
+        let send = |surface: &WlSurface, feedback: &DmabufFeedback| {
+            smithay::wayland::compositor::with_states(surface, |states| {
+                if let Some(state) = SurfaceDmabufFeedbackState::from_states(states) {
+                    state.set_feedback(feedback);
+                }
+            });
+        };
+        let mut before = std::mem::take(&mut self.protocols.scanout_feedback);
+        let mut given: Vec<ScanoutFeedback> = Vec::new();
+        for (surface, formats) in surfaces {
+            if formats.is_empty()
+                || !surface.is_alive()
+                || given.iter().any(|given| given.surface == *surface)
+            {
+                continue;
+            }
+            let known = before.iter().position(|old| old.surface == *surface);
+            if let Some(old) = known.map(|index| before.swap_remove(index)) {
+                if old.formats == *formats {
+                    given.push(old);
+                    continue;
+                }
+            }
+            let built =
+                DmabufFeedbackBuilder::new(default.main_device, default.formats.iter().copied())
+                    .add_preference_tranche(
+                        default.main_device,
+                        Some(TrancheFlags::Scanout),
+                        formats.iter().copied(),
+                    )
+                    .build();
+            match built {
+                Ok(feedback) => {
+                    send(surface, &feedback);
+                    given.push(ScanoutFeedback {
+                        surface: surface.clone(),
+                        formats: formats.to_vec(),
+                        feedback,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("tuna-compositor: dmabuf scanout feedback: {e}");
+                    send(surface, &default.feedback);
+                }
+            }
+        }
+        for old in before.iter().filter(|old| old.surface.is_alive()) {
+            send(&old.surface, &default.feedback);
+        }
+        self.protocols.scanout_feedback = given;
     }
 
     /// Scale for fractional-scale clients (the output scale, #59).
@@ -584,7 +743,7 @@ impl State {
                 .protocols
                 .shortcut_pending
                 .as_ref()
-                .is_some_and(|(_, i, _, _)| i.wl_surface() != surface)
+                .is_some_and(|(_, asked, _, _)| asked != surface)
         {
             self.cancel_shortcut_consent();
         }
@@ -651,45 +810,46 @@ impl State {
         {
             return;
         }
-        let (_, inhibitor, _, since) = self.protocols.shortcut_pending.take().unwrap();
+        let (_, surface, _, since) = self.protocols.shortcut_pending.take().unwrap();
         self.protocols.shortcut_changed = true;
-        if since.elapsed() > Duration::from_secs(30) {
+        if since.elapsed() > Duration::from_secs(30) || !allow {
             return;
         }
-        if allow
-            && self.window_origins.contains_key(inhibitor.wl_surface())
-            && self
-                .seat
-                .keyboard_shortcuts_inhibitor_for_surface(inhibitor.wl_surface())
-                .as_ref()
-                == Some(&inhibitor)
-        {
-            if self
-                .seat
-                .get_keyboard()
-                .and_then(|k| k.current_focus())
-                .as_ref()
-                == Some(inhibitor.wl_surface())
-            {
-                inhibitor.activate();
-            }
-            self.protocols.shortcut_approved.push(inhibitor);
+        // The client may have replaced its inhibitor while the prompt
+        // was up (gtk-vnc drops it on every pointer leave and asks
+        // again on enter): Mutter applies the answer to the surface
+        // (meta-wayland-inhibit-shortcuts-dialog.c
+        // inhibit_shortcuts_dialog_response_apply), so its live one
+        // is granted.
+        if !self.window_origins.contains_key(&surface) {
+            return;
         }
+        let Some(inhibitor) = self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface) else {
+            return;
+        };
+        if self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .as_ref()
+            == Some(&surface)
+        {
+            inhibitor.activate();
+        }
+        self.protocols.shortcut_approved.push(inhibitor);
     }
 
-    pub(crate) fn take_shortcut_consent_update(&mut self) -> Option<Option<(u64, String)>> {
+    /// The request to show the shell now, when it changed since the last
+    /// call (`Some(None)`: none is pending any more). Expired requests
+    /// and those whose window went away are withdrawn first.
+    pub fn take_shortcut_consent_update(&mut self) -> Option<Option<(u64, String)>> {
         if self
             .protocols
             .shortcut_pending
             .as_ref()
-            .is_some_and(|(_, i, _, since)| {
+            .is_some_and(|(_, surface, _, since)| {
                 since.elapsed() > Duration::from_secs(30)
-                    || !self.window_origins.contains_key(i.wl_surface())
-                    || self
-                        .seat
-                        .keyboard_shortcuts_inhibitor_for_surface(i.wl_surface())
-                        .as_ref()
-                        != Some(i)
+                    || !self.window_origins.contains_key(surface)
             })
         {
             self.cancel_shortcut_consent();
@@ -719,13 +879,35 @@ impl DmabufHandler for State {
     fn dmabuf_imported(
         &mut self,
         _global: &DmabufGlobal,
-        _dmabuf: Dmabuf,
+        dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
-        // The renderer lives with the backend: buffers import when a
-        // frame first draws them, and a failed import only skips that
-        // surface. The global only lists formats the renderer imports.
-        let _ = notifier.successful::<State>();
+        // The renderer lives with the backend and imports a buffer when a
+        // frame first draws it, but the client hears now whether it can:
+        // `create` answers `failed`, `create_immed` is a protocol error.
+        let importable = self
+            .protocols
+            .dmabuf_import_check
+            .as_ref()
+            .is_none_or(|check| check(&dmabuf));
+        if importable {
+            let _ = notifier.successful::<State>();
+        } else {
+            notifier.failed();
+        }
+    }
+
+    /// A scanout candidate that asks only now gets its tranche at once.
+    fn new_surface_feedback(
+        &mut self,
+        surface: &WlSurface,
+        _global: &DmabufGlobal,
+    ) -> Option<DmabufFeedback> {
+        self.protocols
+            .scanout_feedback
+            .iter()
+            .find(|given| given.surface == *surface)
+            .map(|given| given.feedback.clone())
     }
 }
 delegate_dmabuf!(State);
@@ -735,18 +917,32 @@ impl XdgActivationHandler for State {
         &mut self.protocols.activation_state
     }
 
-    /// Only the client holding keyboard focus, with an input serial, gets
+    /// Only the client holding keyboard focus, with an input serial, or
+    /// the supervised shell itself (e.g. for GlobalShortcuts
+    /// `AcceleratorActivated`, notifications and tray activations), gets
     /// a token that activates: a background app cannot mint its way to
     /// focus. Mutter (`token_commit`) keeps every committed token and
     /// asks `token_can_activate` only at activation, where a refused one
     /// demands attention; the refused ones are kept too, until they
-    /// expire as the rest do. A token that activates starts a startup
-    /// sequence, as mutter's `token_commit` does: the busy cursor until
-    /// a window activates with it or it times out (#1193).
+    /// expire as the rest do. A token the focused client mints starts a
+    /// startup sequence, as mutter's `token_commit` does: the busy cursor
+    /// until a window activates with it or it times out (#1193).
+    ///
+    /// A token only the shell's supervision lets activate starts none.
+    /// GTK mints one for every `gtk_window_present` of the shell's own
+    /// surfaces (`gdk_wayland_toplevel_focus`): the workspace switcher
+    /// popup, OSDs, menus. A sequence there flashes the busy cursor for
+    /// the few milliseconds until the surface activates with it, redrawing
+    /// whichever output holds the pointer; GNOME Shell's own actors never
+    /// make startup sequences.
     fn token_created(&mut self, token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        let minted = data.serial.is_some()
+        let focus_minted = data.serial.is_some()
             && data.client_id.is_some()
             && data.client_id == self.keyboard_client();
+        let shell_minted = !focus_minted
+            && data.client_id.clone().is_some_and(|id| {
+                crate::ClientState::privileged_id(&self.dh, id, |s| s.supervised_shell)
+            });
         let protocols = &mut self.protocols;
         protocols
             .activation_state
@@ -755,13 +951,13 @@ impl XdgActivationHandler for State {
         protocols
             .refused_tokens
             .retain(|token| known.data_for_token(token).is_some());
-        if minted {
+        if focus_minted {
             self.startup.add_token(
                 token.to_string(),
                 data.app_id.clone(),
                 std::time::Instant::now(),
             );
-        } else {
+        } else if !shell_minted {
             protocols.refused_tokens.insert(token);
         }
         true
@@ -787,7 +983,7 @@ impl XdgActivationHandler for State {
             // `token_can_activate` failed: `meta_window_set_demands_attention`.
             WindowRequest::DemandAttention
         } else {
-            WindowRequest::Activate
+            WindowRequest::Activate(token_data.timestamp)
         };
         self.window_requests.push((surface, request));
     }
@@ -929,6 +1125,9 @@ impl State {
         protocols.foreign_revision = Some(revision);
         let mut live = HashSet::new();
         for window in windows {
+            if window.skip_taskbar {
+                continue;
+            }
             live.insert(window.id);
             let app_id = window.app_id.as_deref().unwrap_or_default();
             match protocols.foreign_handles.get(&window.id) {
@@ -1355,8 +1554,12 @@ impl KeyboardShortcutsInhibitHandler for State {
                 .unwrap_or_default()
         });
         self.protocols.shortcut_next += 1;
-        self.protocols.shortcut_pending =
-            Some((self.protocols.shortcut_next, inhibitor, app, Instant::now()));
+        self.protocols.shortcut_pending = Some((
+            self.protocols.shortcut_next,
+            inhibitor.wl_surface().clone(),
+            app,
+            Instant::now(),
+        ));
         self.protocols.shortcut_changed = true;
     }
 }

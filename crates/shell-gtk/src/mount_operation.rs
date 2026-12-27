@@ -1,84 +1,33 @@
-//! The shell's mount operation: GNOME Shell 51 `js/ui/shellMountOperation.js`
-//! `ShellMountOperation` with its `ShellMountPasswordDialog` (LUKS and
-//! VeraCrypt passphrases, PIM, hidden/system volume, keyfiles, remember
-//! password) and `ShellMountQuestionDialog`. The automount component
-//! mounts hotplugged volumes with it ([`crate::removable_media`]).
-//!
-//! `GMountOperation`'s own class handlers answer every request
-//! `G_MOUNT_OPERATION_UNHANDLED` from an idle, so each handler here stops
-//! the emission first, as `Shell.MountOperation` replaces them in C.
+//! The dialogs of GNOME Shell 51's `js/ui/shellMountOperation.js`:
+//! `ShellMountPasswordDialog` (LUKS and VeraCrypt passphrases, PIM,
+//! hidden/system volume, keyfiles, remember password),
+//! `ShellMountQuestionDialog` and `ShellProcessesDialog`. The shell's own
+//! mount operation ([`crate::mount_rules`]) and other apps'
+//! ([`crate::mount_handler`]) show the same ones.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use tuna_auth_prompt::secret_buffer;
+use tuna_shell_agents::Secret;
 
-/// `REMEMBER_MOUNT_PASSWORD_KEY` in `org.gnome.shell`.
-const REMEMBER_KEY: &str = "remember-mount-password";
-/// GNOME's Disks, offered for keyfile volumes.
-const DISKS_APP: &str = "org.gnome.DiskUtility.desktop";
-const RETRY: &str = "Sorry, that didn’t work. Please try again.";
-const BAD_PIM: &str = "The PIM must be a number or empty";
+pub use crate::mount_rules::ShellMountOperation;
+use crate::mount_rules::{
+    self as rules, choice_buttons, parse_pim, password_labels, question_labels, OnPassword,
+    PasswordResponse, BAD_PIM, DISMISSED, RETRY,
+};
 
-/// `_setLabelsForMessage` (question): the first line is the title, the
-/// rest the description.
-pub fn question_labels(message: &str) -> (String, String) {
-    let mut lines = message.split('\n');
-    let title = lines.next().unwrap_or_default().to_owned();
-    (title, lines.collect::<Vec<_>>().join("\n"))
-}
+/// `LIST_ITEM_ICON_SIZE`.
+const LIST_ITEM_ICON_SIZE: i32 = 48;
 
-/// `ShellMountPasswordDialog._init`: line one the title, line two the
-/// description, each absent when empty.
-pub fn password_labels(message: &str) -> (Option<String>, Option<String>) {
-    let mut lines = message.split('\n');
-    let mut next = || lines.next().filter(|l| !l.is_empty()).map(str::to_owned);
-    let title = next();
-    (title, next())
-}
-
-/// `_setButtonsForChoices`: GNOME unshifts each choice, so the buttons
-/// run last choice first; each answers its own index.
-pub fn choice_buttons(choices: &[String]) -> Vec<(i32, String)> {
-    choices
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(i, label)| (i as i32, label.clone()))
-        .collect()
-}
-
-/// `_onEntryActivate`'s PIM: empty is 0, otherwise a decimal number
-/// (VeraCrypt's PIM is a non-negative decimal integer); anything else
-/// is refused with "The PIM must be a number or empty".
-pub fn parse_pim(text: &str) -> Option<u32> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Some(0);
-    }
-    if !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// The password dialog's answer (`response` signal).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PasswordResponse {
-    Cancel,
-    Unlock {
-        password: String,
-        remember: bool,
-        hidden_volume: bool,
-        system_volume: bool,
-        pim: u32,
-    },
-}
+/// What the dialogs belong to.
+pub type Host = gtk::Application;
 
 /// A layer-shell modal like the polkit dialog's.
-fn modal_window(app: &gtk::Application, title: &str) -> gtk::Window {
+pub(crate) fn modal_window(app: &gtk::Application, title: &str) -> gtk::Window {
     let window = gtk::Window::new();
     window.set_application(Some(app));
     window.add_css_class("tuna-end-session");
@@ -96,7 +45,7 @@ fn modal_window(app: &gtk::Application, title: &str) -> gtk::Window {
     window
 }
 
-fn card() -> (gtk::Box, gtk::Box) {
+pub(crate) fn card() -> (gtk::Box, gtk::Box) {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 18);
     card.add_css_class("modal-dialog");
     card.add_css_class("prompt-dialog");
@@ -130,21 +79,21 @@ fn message_content(content: &gtk::Box, title: Option<&str>, description: Option<
     content.append(&header);
 }
 
-fn button_box() -> gtk::Box {
+pub(crate) fn button_box() -> gtk::Box {
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     buttons.add_css_class("modal-dialog-button-box");
     buttons.set_homogeneous(true);
     buttons
 }
 
-fn dialog_button(label: &str) -> gtk::Button {
+pub(crate) fn dialog_button(label: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("modal-dialog-button");
     button
 }
 
 /// The window fades out, then goes.
-fn close_window(window: &gtk::Window, fade: &crate::transient::ModalFade) {
+pub(crate) fn close_window(window: &gtk::Window, fade: &crate::transient::ModalFade) {
     if !window.is_visible() {
         window.destroy();
         return;
@@ -156,18 +105,6 @@ fn close_window(window: &gtk::Window, fade: &crate::transient::ModalFade) {
     });
     fade.hide();
 }
-
-/// `org.gnome.shell` when installed with the remember key.
-fn shell_settings() -> Option<gio::Settings> {
-    let source = gio::SettingsSchemaSource::default()?;
-    let schema = source.lookup("org.gnome.shell", true)?;
-    schema
-        .has_key(REMEMBER_KEY)
-        .then(|| gio::Settings::new("org.gnome.shell"))
-}
-
-/// Where the password dialog's answer goes (its `response` signal).
-pub(crate) type OnPassword = Rc<dyn Fn(PasswordResponse)>;
 
 /// `ShellMountPasswordDialog`.
 pub struct PasswordDialog {
@@ -188,10 +125,7 @@ impl PasswordDialog {
     pub fn new(app: &gtk::Application, message: &str, flags: gio::AskPasswordFlags) -> Rc<Self> {
         let (title, description) = password_labels(message);
         let window = modal_window(app, title.as_deref().unwrap_or("Unlock"));
-        // `lookup_app` (gio 0.22 has no `DesktopAppInfo`).
-        let disks = gio::AppInfo::all()
-            .into_iter()
-            .find(|app| app.id().as_deref() == Some(DISKS_APP));
+        let disks = rules::disks_app();
         let (card, content) = card();
         message_content(&content, title.as_deref(), description.as_deref());
 
@@ -213,15 +147,14 @@ impl PasswordDialog {
         let keyfiles_label = gtk::Label::new(None);
         keyfiles_label.set_wrap(true);
         keyfiles_label.set_visible(false);
-        match &disks {
-            Some(disks) => keyfiles_label.set_markup(&format!(
-                "To unlock a volume that uses keyfiles, use the <i>{}</i> utility instead",
-                glib::markup_escape_text(&disks.name())
-            )),
-            None => keyfiles_label.set_markup(
-                "You need an external utility like <i>Disks</i> to unlock a volume that uses keyfiles",
+        keyfiles_label.set_markup(&match &disks {
+            Some(disks) => rules::KEYFILES_WITH_DISKS.replacen(
+                "%s",
+                &glib::markup_escape_text(&disks.name()),
+                1,
             ),
-        }
+            None => rules::KEYFILES_ELSEWHERE.to_owned(),
+        });
         if tcrypt {
             content.append(&keyfiles_label);
         }
@@ -263,7 +196,7 @@ impl PasswordDialog {
             .contains(gio::AskPasswordFlags::SAVING_SUPPORTED)
             .then(|| {
                 let b = check("Remember Password");
-                b.set_active(shell_settings().is_some_and(|s| s.boolean(REMEMBER_KEY)));
+                b.set_active(rules::remembers());
                 b
             });
 
@@ -317,12 +250,8 @@ impl PasswordDialog {
         }
         if let Some(b) = &open_disks {
             let weak = Rc::downgrade(&dialog);
-            let disks = disks.clone();
             b.connect_clicked(move |_| {
-                if let Some(disks) = &disks {
-                    let context = tuna_shell_host::apps::application_launch_context();
-                    let _ = disks.launch(&[], Some(&context));
-                }
+                rules::open_disks();
                 if let Some(d) = weak.upgrade() {
                     d.respond(PasswordResponse::Cancel);
                 }
@@ -393,7 +322,7 @@ impl PasswordDialog {
     fn activate(&self) {
         let mut pim = 0;
         if let Some(entry) = &self.pim {
-            match parse_pim(&entry.text()) {
+            match parse_pim(&secret_buffer::typed(entry)) {
                 Some(value) => pim = value,
                 None => {
                     entry.set_text("");
@@ -405,12 +334,10 @@ impl PasswordDialog {
             self.error.set_opacity(0.0);
         }
         let remember = self.remember.as_ref().is_some_and(|r| r.is_active());
-        if let Some(settings) = shell_settings() {
-            let _ = settings.set_boolean(REMEMBER_KEY, remember);
-        }
+        rules::remember(remember);
         self.spinner.start();
         self.respond(PasswordResponse::Unlock {
-            password: self.password.text().to_string(),
+            password: Secret::new(secret_buffer::typed(&self.password).to_string()),
             remember,
             hidden_volume: self.hidden_volume.as_ref().is_some_and(|c| c.is_active()),
             system_volume: self.system_volume.as_ref().is_some_and(|c| c.is_active()),
@@ -424,10 +351,99 @@ impl PasswordDialog {
     }
 }
 
-/// `ShellMountQuestionDialog`.
+/// What `ShellMountQuestionDialog` and `ShellProcessesDialog` draw, each
+/// part replaced as the caller updates the request.
+struct ChoiceCard {
+    card: gtk::Box,
+    message: gtk::Box,
+    section: gtk::Box,
+    list: gtk::Box,
+    buttons: gtk::Box,
+    choices: RefCell<Vec<String>>,
+    respond: Rc<dyn Fn(i32)>,
+}
+
+impl ChoiceCard {
+    fn new(respond: Rc<dyn Fn(i32)>) -> Self {
+        let (card, content) = card();
+        let message = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&message);
+        // `Dialog.ListSection`, without a title.
+        let (section, list) = crate::power::list_section("");
+        content.append(&section);
+        let buttons = button_box();
+        card.append(&buttons);
+        Self {
+            card,
+            message,
+            section,
+            list,
+            buttons,
+            choices: RefCell::default(),
+            respond,
+        }
+    }
+
+    /// `update`. The buttons stay, and keep the focus, while the choices
+    /// are the same.
+    fn update(&self, message: &str, apps: &[tuna_shell_host::apps::AppEntry], choices: &[String]) {
+        let (title, description) = question_labels(message);
+        clear(&self.message);
+        message_content(&self.message, Some(&title), Some(&description));
+        clear(&self.list);
+        for app in apps {
+            self.list.append(&app_row(app));
+        }
+        self.section.set_visible(!apps.is_empty());
+        if *self.choices.borrow() == choices {
+            return;
+        }
+        *self.choices.borrow_mut() = choices.to_vec();
+        clear(&self.buttons);
+        for (choice, label) in choice_buttons(choices) {
+            let button = dialog_button(&label);
+            let respond = self.respond.clone();
+            button.connect_clicked(move |_| respond(choice));
+            self.buttons.append(&button);
+        }
+        if let Some(first) = self.buttons.first_child() {
+            first.grab_focus();
+        }
+    }
+}
+
+fn clear(parent: &gtk::Box) {
+    while let Some(child) = parent.first_child() {
+        parent.remove(&child);
+    }
+}
+
+/// `Dialog.ListSectionItem` with the app's icon and name.
+fn app_row(app: &tuna_shell_host::apps::AppEntry) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.add_css_class("dialog-list-item");
+    let icon = app
+        .icon
+        .as_deref()
+        .and_then(crate::notify::source_icon)
+        .map(|icon| gtk::Image::from_gicon(&icon))
+        .unwrap_or_else(|| gtk::Image::from_icon_name("application-x-executable"));
+    icon.set_pixel_size(LIST_ITEM_ICON_SIZE);
+    let name = gtk::Label::new(Some(&app.name));
+    name.add_css_class("dialog-list-item-title");
+    name.set_xalign(0.0);
+    name.set_wrap(true);
+    row.append(&icon);
+    row.append(&name);
+    row
+}
+
+/// `ShellMountQuestionDialog`, and `ShellProcessesDialog` when it is given
+/// apps to list.
 pub(crate) struct QuestionDialog {
     window: gtk::Window,
     fade: crate::transient::ModalFade,
+    card: ChoiceCard,
 }
 
 impl QuestionDialog {
@@ -435,247 +451,199 @@ impl QuestionDialog {
         close_window(&self.window, &self.fade);
     }
 
+    /// `respond` gets the choice's index, or [`DISMISSED`] for Escape.
     pub(crate) fn open(
         app: &gtk::Application,
         message: &str,
+        apps: &[tuna_shell_host::apps::AppEntry],
         choices: &[String],
         respond: Rc<dyn Fn(i32)>,
     ) -> Self {
-        let (title, description) = question_labels(message);
-        let window = modal_window(app, &title);
-        let (card, content) = card();
-        message_content(&content, Some(&title), Some(&description));
-        let buttons = button_box();
-        for (choice, label) in choice_buttons(choices) {
-            let button = dialog_button(&label);
-            let respond = respond.clone();
-            button.connect_clicked(move |_| respond(choice));
-            buttons.append(&button);
-        }
-        card.append(&buttons);
-        window.set_child(Some(&card));
+        let window = modal_window(app, &question_labels(message).0);
+        let card = ChoiceCard::new(respond.clone());
+        window.set_child(Some(&card.card));
+        card.update(message, apps, choices);
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                respond(DISMISSED);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
         let fade = crate::transient::ModalFade::new(&window);
         fade.present();
-        Self { window, fade }
-    }
-}
-
-enum Open {
-    Password(Rc<PasswordDialog>),
-    Question(QuestionDialog),
-}
-
-impl Open {
-    fn close(&self) {
-        match self {
-            Open::Password(d) => d.close(),
-            Open::Question(d) => close_window(&d.window, &d.fade),
-        }
-    }
-}
-
-/// `ShellMountOperation`.
-pub struct ShellMountOperation {
-    op: gio::MountOperation,
-    dialog: RefCell<Option<Open>>,
-    existing: RefCell<Option<Rc<PasswordDialog>>>,
-    drive: RefCell<Option<(gio::Drive, glib::SignalHandlerId)>>,
-    closed: Cell<bool>,
-}
-
-impl ShellMountOperation {
-    pub fn new(
-        app: &gtk::Application,
-        volume: &gio::Volume,
-        existing: Option<Rc<PasswordDialog>>,
-    ) -> Rc<Self> {
-        let me = Rc::new(Self {
-            op: gio::MountOperation::new(),
-            dialog: RefCell::new(None),
-            existing: RefCell::new(existing),
-            drive: RefCell::new(None),
-            closed: Cell::new(false),
-        });
-        let weak = Rc::downgrade(&me);
-        let app_for_password = app.clone();
-        me.op
-            .connect_ask_password(move |op, message, _user, _domain, flags| {
-                op.stop_signal_emission_by_name("ask-password");
-                if let Some(me) = weak.upgrade() {
-                    me.ask_password(&app_for_password, message, flags);
-                }
-            });
-        let weak = Rc::downgrade(&me);
-        let app_for_question = app.clone();
-        me.op.connect_local("ask-question", false, move |args| {
-            let op = args[0].get::<gio::MountOperation>().ok()?;
-            op.stop_signal_emission_by_name("ask-question");
-            let message = args[1].get::<String>().unwrap_or_default();
-            let choices: Vec<String> = args[2].get::<Vec<String>>().unwrap_or_default();
-            if let Some(me) = weak.upgrade() {
-                me.ask_question(&app_for_question, &message, &choices);
-            }
-            None
-        });
-        let weak = Rc::downgrade(&me);
-        me.op.connect_aborted(move |_| {
-            if let Some(me) = weak.upgrade() {
-                me.close();
-            }
-        });
-        if let Some(drive) = volume.drive() {
-            let weak = Rc::downgrade(&me);
-            let id = drive.connect_disconnected(move |_| {
-                if let Some(me) = weak.upgrade() {
-                    me.close();
-                }
-            });
-            *me.drive.borrow_mut() = Some((drive, id));
-        }
-        me
+        Self { window, fade, card }
     }
 
-    pub fn mount_op(&self) -> &gio::MountOperation {
-        &self.op
-    }
-
-    fn close_existing(&self) {
-        if let Some(existing) = self.existing.borrow_mut().take() {
-            existing.close();
-        }
-    }
-
-    /// `_onAskQuestion`.
-    fn ask_question(self: &Rc<Self>, app: &gtk::Application, message: &str, choices: &[String]) {
-        self.close_existing();
-        let weak = Rc::downgrade(self);
-        let dialog = QuestionDialog::open(
-            app,
-            message,
-            choices,
-            Rc::new(move |choice| {
-                if let Some(me) = weak.upgrade() {
-                    me.op.set_choice(choice);
-                    me.op.reply(gio::MountOperationResult::Handled);
-                    me.close();
-                }
-            }),
-        );
-        if let Some(old) = self.dialog.replace(Some(Open::Question(dialog))) {
-            old.close();
-        }
-    }
-
-    /// `_onAskPassword`: a re-ask keeps the dialog the failed attempt used.
-    fn ask_password(
-        self: &Rc<Self>,
-        app: &gtk::Application,
+    /// The same request asked again: the open dialog shows the new text.
+    pub(crate) fn update(
+        &self,
         message: &str,
-        flags: gio::AskPasswordFlags,
+        apps: &[tuna_shell_host::apps::AppEntry],
+        choices: &[String],
     ) {
-        let existing = self.existing.borrow_mut().take();
-        let dialog = match existing {
-            Some(dialog) => {
-                dialog.reask();
-                dialog
-            }
-            None => PasswordDialog::new(app, message, flags),
-        };
-        let op = self.op.clone();
-        dialog.set_response(Some(Rc::new(move |answer| match answer {
-            PasswordResponse::Cancel => op.reply(gio::MountOperationResult::Aborted),
-            PasswordResponse::Unlock {
-                password,
-                remember,
-                hidden_volume,
-                system_volume,
-                pim,
-            } => {
-                op.set_password_save(if remember {
-                    gio::PasswordSave::Permanently
-                } else {
-                    gio::PasswordSave::Never
-                });
-                op.set_password(Some(&password));
-                op.set_is_tcrypt_hidden_volume(hidden_volume);
-                op.set_is_tcrypt_system_volume(system_volume);
-                op.set_pim(pim);
-                op.reply(gio::MountOperationResult::Handled);
-            }
-        })));
-        dialog.open();
-        *self.dialog.borrow_mut() = Some(Open::Password(dialog));
-    }
-
-    /// `borrowDialog`: the password dialog, detached from this operation.
-    pub fn borrow_dialog(&self) -> Option<Rc<PasswordDialog>> {
-        match self.dialog.borrow_mut().take() {
-            Some(Open::Password(dialog)) => {
-                dialog.set_response(None);
-                Some(dialog)
-            }
-            Some(other) => {
-                *self.dialog.borrow_mut() = Some(other);
-                None
-            }
-            None => None,
-        }
-    }
-
-    /// `close`.
-    pub fn close(&self) {
-        if self.closed.replace(true) {
-            return;
-        }
-        self.close_existing();
-        if let Some(dialog) = self.dialog.borrow_mut().take() {
-            dialog.close();
-        }
-        if let Some((drive, id)) = self.drive.borrow_mut().take() {
-            drive.disconnect(id);
-        }
+        self.window.set_title(Some(&question_labels(message).0));
+        self.card.update(message, apps, choices);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
-    #[test]
-    fn mount_prompts_split_messages_like_gnome() {
-        assert_eq!(
-            password_labels("Authentication Required\nEnter a passphrase to unlock “STICK”"),
-            (
-                Some("Authentication Required".to_owned()),
-                Some("Enter a passphrase to unlock “STICK”".to_owned())
-            )
-        );
-        // Only two lines are used; empty ones are absent.
-        assert_eq!(
-            password_labels("\nsecond\nthird"),
-            (None, Some("second".to_owned()))
-        );
-        assert_eq!(
-            question_labels("Title\nline one\nline two"),
-            ("Title".to_owned(), "line one\nline two".to_owned())
-        );
+    /// Every label shown under `widget`, in order.
+    fn labels(widget: &gtk::Widget) -> Vec<String> {
+        if !widget.get_visible() {
+            return Vec::new();
+        }
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            return vec![label.text().to_string()];
+        }
+        let mut out = Vec::new();
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            out.extend(labels(&c));
+            child = c.next_sibling();
+        }
+        out
     }
 
     #[test]
-    fn question_buttons_run_last_choice_first() {
-        let choices = vec!["Cancel".to_owned(), "Unmount Anyway".to_owned()];
+    fn actual_gtk_processes_card_updates_in_place() {
+        // GTK belongs to one thread: the gtk-shell lane runs this test alone.
+        if std::env::var_os("TUNA_REQUIRE_MOUNT_DIALOG").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        gtk::init().expect("actual GTK display required");
+        let app = |name: &str| tuna_shell_host::apps::AppEntry {
+            app_id: format!("{name}.desktop"),
+            name: name.to_owned(),
+            generic_name: None,
+            keywords: Vec::new(),
+            argv: Vec::new(),
+            icon: None,
+            categories: Vec::new(),
+            new_window: Default::default(),
+            terminal: false,
+            startup_wm_class: None,
+        };
+        let choices = ["Cancel".to_owned(), "Unmount Anyway".to_owned()];
+        let answered = Rc::new(Cell::new(None));
+        let card = ChoiceCard::new({
+            let answered = answered.clone();
+            Rc::new(move |choice| answered.set(Some(choice)))
+        });
+        card.update(
+            "Volume is busy\nTwo apps",
+            &[app("Files"), app("Loupe")],
+            &choices,
+        );
         assert_eq!(
-            choice_buttons(&choices),
-            vec![(1, "Unmount Anyway".to_owned()), (0, "Cancel".to_owned())]
+            labels(card.card.upcast_ref()),
+            [
+                "Volume is busy",
+                "Two apps",
+                "Files",
+                "Loupe",
+                "Unmount Anyway",
+                "Cancel"
+            ]
+        );
+        let button = card.buttons.first_child().unwrap();
+        card.update("Volume is busy\nOne app", &[app("Loupe")], &choices);
+        assert_eq!(
+            labels(card.card.upcast_ref()),
+            [
+                "Volume is busy",
+                "One app",
+                "Loupe",
+                "Unmount Anyway",
+                "Cancel"
+            ]
+        );
+        assert_eq!(card.buttons.first_child().unwrap(), button, "same buttons");
+        button.downcast::<gtk::Button>().unwrap().emit_clicked();
+        assert_eq!(answered.get(), Some(1));
+        // With no app left to name, the list goes.
+        card.update("Volume is busy", &[], &choices[..1]);
+        assert_eq!(labels(card.card.upcast_ref()), ["Volume is busy", "Cancel"]);
+        println!(
+            "MOUNT-PROCESSES pass the busy-volume card lists the apps, updates in place with the same buttons, answers the clicked choice and drops an empty list"
         );
     }
 
+    /// Where AT-SPI says a widget is in its window: GTK adds up each
+    /// widget's bounds in its parent, which leaves out every ancestor's CSS
+    /// padding and border. V-ENCRYPTED-MEDIA and V-MOUNT-HANDLER click
+    /// there.
+    fn accessible_centre(widget: &gtk::Widget) -> (f32, f32) {
+        let (mut x, mut y) = (0, 0);
+        let (_, _, width, height) = widget.bounds().expect("allocated");
+        let mut next = Some(widget.clone());
+        while let Some(current) = next {
+            let (dx, dy, _, _) = current.bounds().expect("allocated");
+            (x, y) = (x + dx, y + dy);
+            next = current.parent();
+        }
+        ((x + width / 2) as f32, (y + height / 2) as f32)
+    }
+
     #[test]
-    fn pim_is_empty_or_a_decimal_number() {
-        assert_eq!(parse_pim(""), Some(0));
-        assert_eq!(parse_pim(" 485 "), Some(485));
-        assert_eq!(parse_pim("12ab"), None);
-        assert_eq!(parse_pim("-5"), None);
-        assert_eq!(parse_pim("99999999999"), None);
+    fn actual_gtk_mount_dialog_buttons_are_hit_by_their_accessible_extents() {
+        // GTK belongs to one thread: the gtk-shell lane runs this test alone.
+        if std::env::var_os("TUNA_REQUIRE_MOUNT_DIALOG").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        gtk::init().expect("actual GTK display required");
+        let style = gtk::CssProvider::new();
+        style.load_from_string(include_str!("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().expect("display"),
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let window = gtk::Window::new();
+        for class in ["tuna-end-session", "tuna-polkit", "tuna-mount-operation"] {
+            window.add_css_class(class);
+        }
+        let card = ChoiceCard::new(Rc::new(|_| {}));
+        card.update(
+            "Authentication Required\nA passphrase is needed",
+            &[],
+            &["Unlock".to_owned(), "Cancel".to_owned()],
+        );
+        window.set_child(Some(&card.card));
+        window.set_default_size(800, 600);
+        window.present();
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while card.card.width() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never allocated");
+            context.iteration(false);
+        }
+        let mut button = card.buttons.first_child();
+        let mut checked = 0;
+        while let Some(current) = button {
+            let drawn = current.compute_bounds(&window).expect("allocated");
+            let label = current.first_child().expect("a label");
+            // The gate clicks the innermost node of the button's name.
+            let (x, y) = accessible_centre(&label);
+            assert!(
+                drawn.contains_point(&gtk::graphene::Point::new(x, y)),
+                "accessible centre ({x}, {y}) is outside the button at {drawn:?}"
+            );
+            checked += 1;
+            button = current.next_sibling();
+        }
+        assert_eq!(checked, 2);
+        window.destroy();
+        println!(
+            "MOUNT-BUTTON-EXTENTS pass the mount dialog's buttons are drawn where a click on their accessible extents lands"
+        );
     }
 }

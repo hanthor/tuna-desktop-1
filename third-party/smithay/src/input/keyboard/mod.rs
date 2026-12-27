@@ -22,7 +22,7 @@ use super::{GrabStatus, Seat, SeatHandler};
 #[cfg(feature = "wayland_frontend")]
 use wayland_protocols_misc::zwp_input_method_v2::server::zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2;
 #[cfg(feature = "wayland_frontend")]
-use wayland_server::{Resource, Weak};
+use wayland_server::Weak;
 #[cfg(feature = "wayland_frontend")]
 mod keymap_file;
 #[cfg(feature = "wayland_frontend")]
@@ -172,6 +172,12 @@ impl Xkb {
             .find(|&idx| self.state.layout_index_is_active(idx, XKB_STATE_LAYOUT_EFFECTIVE))
             .map(Layout)
             .unwrap_or_default()
+    }
+
+    /// Get the locked layout of the keyboard: the one a layout switch or a
+    /// group toggle chose, without a group that is only held or latched.
+    pub fn locked_layout(&self) -> Layout {
+        Layout(self.state.serialize_layout(xkb::STATE_LAYOUT_LOCKED))
     }
 
     /// Get the human readable name for the layout.
@@ -366,6 +372,13 @@ pub(crate) struct KbdRc<D: SeatHandler> {
     pub(crate) known_im_grab: Mutex<Option<Weak<ZwpInputMethodKeyboardGrabV2>>>,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) last_enter: Mutex<Option<Serial>>,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) key_repeat: Mutex<crate::wayland::seat::keyboard::SeatKeyRepeat>,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) delivery_observer:
+        std::sync::OnceLock<Mutex<crate::wayland::seat::keyboard::KeyboardDeliveryObserver>>,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) keyboard_bindings_started: std::sync::atomic::AtomicBool,
     pub(crate) span: tracing::Span,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) active_keymap: RwLock<KeymapFileId>,
@@ -407,6 +420,11 @@ impl<'a> KeysymHandle<'a> {
     /// Get the reference to the xkb state.
     pub fn xkb(&self) -> &Mutex<Xkb> {
         self.xkb
+    }
+
+    /// Whether the current keymap lets the key repeat while it is held.
+    pub fn repeats(&self) -> bool {
+        self.xkb.lock().unwrap().keymap.key_repeats(self.keycode)
     }
 
     /// Returns the sym for the underlying keycode with all modifications by the current keymap state applied.
@@ -739,6 +757,15 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 known_im_grab: Mutex::new(None),
                 #[cfg(feature = "wayland_frontend")]
                 last_enter: Mutex::new(None),
+                #[cfg(feature = "wayland_frontend")]
+                key_repeat: Mutex::new(crate::wayland::seat::keyboard::SeatKeyRepeat::new(
+                    repeat_rate,
+                    repeat_delay,
+                )),
+                #[cfg(feature = "wayland_frontend")]
+                delivery_observer: std::sync::OnceLock::new(),
+                #[cfg(feature = "wayland_frontend")]
+                keyboard_bindings_started: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "wayland_frontend")]
                 active_keymap: RwLock::new(active_keymap),
                 span,
@@ -1098,6 +1125,13 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
         let key_handle = KeysymHandle { xkb: &xkb, keycode };
 
+        // A new repeating key ends the previous one's repeat even if the
+        // compositor or an input method keeps it.
+        #[cfg(feature = "wayland_frontend")]
+        if state == KeyState::Pressed && key_handle.repeats() {
+            self.arc.key_repeat.lock().unwrap().cancel();
+        }
+
         trace!(mods_state = ?mods_state, sym = xkb::keysym_get_name(key_handle.modified_sym()), "Calling input filter");
         let filter_result = filter(data, &mods_state, key_handle);
 
@@ -1218,6 +1252,8 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// The compositor must separately consume their repeats and real releases.
     pub fn clear_forwarded_pressed_keys(&self) {
         self.arc.internal.lock().unwrap().forwarded_pressed_keys.clear();
+        #[cfg(feature = "wayland_frontend")]
+        self.arc.key_repeat.lock().unwrap().cancel();
     }
 
     /// Return the key codes of the currently pressed keys.
@@ -1312,10 +1348,10 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             let Ok(kbd) = kbd.upgrade() else {
                 continue;
             };
-            if kbd.version() >= 4 {
-                kbd.repeat_info(rate, delay);
-            }
+            crate::wayland::seat::keyboard::send_repeat_info(&kbd, rate, delay);
         }
+        #[cfg(feature = "wayland_frontend")]
+        self.arc.key_repeat.lock().unwrap().configure(rate, delay);
         #[cfg(feature = "wayland_frontend")]
         {
             let grab = self

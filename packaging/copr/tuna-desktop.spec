@@ -1,7 +1,11 @@
-# Fedora COPR spec for Tuna Desktop (#1365). Build from a release tag:
-#   rpmbuild -ba packaging/copr/tuna-desktop.spec --define 'tuna_semver 1.0.0-beta.3'
-# Needs the GNOME 51 libraries (Fedora 45 updates). The version is stamped
-# from the tag like packaging/arch/PKGBUILD, so every `--version` matches.
+# Fedora COPR spec for Tuna Desktop (#1365). On a release tag, build the
+# source RPM as COPR does, then rebuild it:
+#   make -f .copr/Makefile srpm outdir="$PWD/srpm"
+#   sudo dnf builddep srpm/*.src.rpm && rpmbuild --rebuild srpm/*.src.rpm
+# Needs the GNOME 51 libraries (Fedora 45 updates). scripts/tuna-copr-srpm
+# replaces the semver line below with the tag's version in the source RPM's
+# copy, so every `--version` matches; a define would not reach the rebuild.
+# The fallback version is only for building this file directly.
 %global semver %{?tuna_semver}%{!?tuna_semver:1.0.0-beta.3}
 %global rpmver %(echo %{semver} | sed 's/-/~/')
 %global debug_package %{nil}
@@ -37,6 +41,7 @@ BuildRequires:  libxkbcommon-x11-devel
 BuildRequires:  pipewire-devel
 BuildRequires:  fontconfig-devel
 BuildRequires:  gtk4-devel
+BuildRequires:  gtk4-layer-shell-devel
 BuildRequires:  libadwaita-devel
 BuildRequires:  libgweather4-devel
 BuildRequires:  glib2-devel
@@ -47,6 +52,8 @@ BuildRequires:  libXfixes-devel
 BuildRequires:  libXi-devel
 BuildRequires:  libsecret-devel
 BuildRequires:  libcanberra-devel
+BuildRequires:  gstreamer1-devel
+BuildRequires:  gstreamer1-plugins-base-devel
 
 Requires:       python3
 Requires:       gnome-session
@@ -54,11 +61,29 @@ Requires:       gnome-settings-daemon
 Requires:       colord
 Requires:       seatd
 Requires:       pipewire
+Requires:       libcanberra-gtk3
+# Only recommended by libcanberra since Fedora 45. Without it event sounds
+# miss the sound server and the System Sounds level in GNOME Settings.
+Requires:       libcanberra-backend-pulse
+# The D-Bus filter of extensions that declare dbus-talk, in-tree ones
+# included; without it they do not start.
+Requires:       xdg-dbus-proxy
+# tuna-assisted's encoder and tuna-assist-app's decoder (#1825, ADR 0028):
+# videoconvert (base), vp8enc and vp8dec (good).
+Requires:       gstreamer1-plugins-base
+Requires:       gstreamer1-plugins-good
+# Its video source, pipewiresrc.
+Requires:       pipewire-gstreamer
 Recommends:     geoclue2
 Recommends:     xorg-x11-server-Xwayland
 Recommends:     xdg-desktop-portal-gnome
 Recommends:     gnome-keyring
+# FUSE is optional: only the cloud drive's placeholders (tuna-clouddrive
+# --placeholders, opt-in) need it, and the service runs without it.
+Recommends:     fuse3
 Suggests:       orca
+# pw-record for the opt-in Dictation input source (#1915).
+Suggests:       pipewire-utils
 Suggests:       gdm
 
 %description
@@ -73,18 +98,22 @@ export TUNA_VERSION="v%{semver}"
 cargo fetch --locked
 cargo build --frozen --release \
     -p tuna-compositor -p tuna-wallpaper-svg -p tuna-shell-host -p tuna-shell-gtk \
-    -p tuna-x11-frames -p tuna-greeter -p tuna-identityd
+    -p tuna-x11-frames -p tuna-greeter -p tuna-extension-ports -p tuna-identityd -p tuna-mcp -p tuna-dictation -p tuna-crash-agent -p tuna-portal-accounts -p tuna-clouddrive -p tuna-assisted -p tuna-assist-app
 
 %check
-for bin in tuna-compositor tuna-session tuna-shell-host tuna-shell-gtk tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter tuna-identityd; do
+for bin in tuna-compositor tuna-session tuna-shell-gtk tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter tuna-identityd tuna-mcp tuna-dictation-engine tuna-crash-agent tuna-portal-accounts tuna-clouddrive tuna-assisted tuna-assist-app; do
     reported=$(target/release/$bin --version | awk '{print $NF}')
     test "$reported" = "%{semver}" || { echo "$bin reports $reported" >&2; exit 1; }
 done
 
 %install
-for bin in tuna-compositor tuna-session tuna-shell-host tuna-shell-gtk tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter tuna-identityd; do
+for bin in tuna-compositor tuna-session tuna-shell-gtk tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter tuna-extensions tuna-identityd tuna-mcp tuna-crash-agent tuna-portal-accounts tuna-clouddrive tuna-assisted tuna-assist-app; do
     install -Dpm0755 target/release/$bin %{buildroot}%{_bindir}/$bin
 done
+# The coding-agent MCP server's skill (#1914, docs/agent-tools.md); no
+# agent's configuration is touched.
+install -Dpm0644 share/tuna-desktop/agent-skill/tuna-desktop/SKILL.md %{buildroot}%{_datadir}/tuna-desktop/agent-skill/tuna-desktop/SKILL.md
+install -Dpm0755 share/tuna-desktop/agent-skill/tuna-desktop/scripts/portal-screenshot.py %{buildroot}%{_datadir}/tuna-desktop/agent-skill/tuna-desktop/scripts/portal-screenshot.py
 install -Dpm0644 share/wayland-sessions/tuna.desktop %{buildroot}%{_datadir}/wayland-sessions/tuna.desktop
 # tuna-rename: keep-begin
 install -Dpm0644 share/compat/wayland-sessions/roost.desktop %{buildroot}%{_datadir}/wayland-sessions/roost.desktop
@@ -92,7 +121,44 @@ install -Dpm0644 share/compat/wayland-sessions/roost.desktop %{buildroot}%{_data
 install -Dpm0644 share/systemd/user/tuna-session.target %{buildroot}%{_userunitdir}/tuna-session.target
 install -Dpm0644 share/systemd/user/tuna-greeter.service %{buildroot}%{_userunitdir}/tuna-greeter.service
 install -Dpm0644 share/systemd/user/tuna-identityd.service %{buildroot}%{_userunitdir}/tuna-identityd.service
+# Attended help pairing (#1825, ADR 0023): D-Bus activated, nothing enables it.
+install -Dpm0644 share/systemd/user/tuna-assisted.service %{buildroot}%{_userunitdir}/tuna-assisted.service
+install -Dpm0644 share/dbus-1/services/org.tunaos.Assist1.service %{buildroot}%{_datadir}/dbus-1/services/org.tunaos.Assist1.service
+# The host's app for it (ADR 0028 step 5b), hidden from the app grid.
+install -Dpm0644 share/applications/org.tunaos.AssistApp.desktop %{buildroot}%{_datadir}/applications/org.tunaos.AssistApp.desktop
+# The cloud drive service (#1977, ADR 0020): nothing enables or starts it.
+install -Dpm0644 share/systemd/user/tuna-clouddrive.service %{buildroot}%{_userunitdir}/tuna-clouddrive.service
+install -Dpm0644 share/systemd/user/tuna-crash-agent.service %{buildroot}%{_userunitdir}/tuna-crash-agent.service
+install -Dpm0644 share/systemd/user/tuna-portal-accounts.service %{buildroot}%{_userunitdir}/tuna-portal-accounts.service
+install -Dpm0644 share/systemd/user/tuna-initial-setup.service %{buildroot}%{_userunitdir}/tuna-initial-setup.service
+install -Dpm0644 share/initial-setup/gnome-initial-setup.conf %{buildroot}%{_datadir}/tuna-desktop/initial-setup/gnome-initial-setup.conf
+install -Dpm0644 share/gnome-control-center/keybindings/50-tuna-shell.xml %{buildroot}%{_datadir}/gnome-control-center/keybindings/50-tuna-shell.xml
+# The Extensions window, its ports, manifests, schemas and icons (docs/extensions.md).
+install -Dpm0644 share/applications/org.tuna.Extensions.desktop %{buildroot}%{_datadir}/applications/org.tuna.Extensions.desktop
+install -Dpm0644 share/applications/org.tuna.CloudDrive.desktop %{buildroot}%{_datadir}/applications/org.tuna.CloudDrive.desktop
+install -Dpm0644 share/applications/org.tuna.CloudDrive.Open.desktop %{buildroot}%{_datadir}/applications/org.tuna.CloudDrive.Open.desktop
+install -Dpm0644 share/mime/packages/org.tuna.CloudDrive.xml %{buildroot}%{_datadir}/mime/packages/org.tuna.CloudDrive.xml
+install -Dpm0644 share/gnome-shell/search-providers/org.tuna.Extensions.search-provider.ini %{buildroot}%{_datadir}/gnome-shell/search-providers/org.tuna.Extensions.search-provider.ini
+install -Dpm0644 share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini %{buildroot}%{_datadir}/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini
+install -Dpm0644 share/dbus-1/services/org.tuna.Extensions.service %{buildroot}%{_datadir}/dbus-1/services/org.tuna.Extensions.service
+for port in target/release/tuna-ext-*; do
+    [ -x "$port" ] && [ -f "$port" ] || continue
+    install -Dpm0755 "$port" %{buildroot}%{_libexecdir}/tuna-extensions/${port##*/}
+done
+for f in share/tuna/extensions/*.toml share/tuna/extensions/schemas/*.gschema.xml; do
+    [ -e "$f" ] || continue
+    install -Dpm0644 "$f" %{buildroot}%{_datadir}/tuna/extensions/${f#share/tuna/extensions/}
+done
+if [ -d %{buildroot}%{_datadir}/tuna/extensions/schemas ]; then
+    glib-compile-schemas --strict %{buildroot}%{_datadir}/tuna/extensions/schemas
+fi
+install -d %{buildroot}%{_datadir}/tuna/extensions/icons %{buildroot}%{_datadir}/tuna/extensions/screenshots
+cp -a share/tuna/extensions/icons/. %{buildroot}%{_datadir}/tuna/extensions/icons/
+cp -a share/tuna/extensions/screenshots/. %{buildroot}%{_datadir}/tuna/extensions/screenshots/
+install -Dpm0644 share/nautilus-python/extensions/tuna-tailscale.py %{buildroot}%{_datadir}/nautilus-python/extensions/tuna-tailscale.py
+install -Dpm0644 share/nautilus-python/extensions/tuna-clouddrive.py %{buildroot}%{_datadir}/nautilus-python/extensions/tuna-clouddrive.py
 install -Dpm0644 share/dbus-1/services/org.tunaos.Identity1.service %{buildroot}%{_datadir}/dbus-1/services/org.tunaos.Identity1.service
+install -Dpm0644 share/dbus-1/services/org.tunaos.portal.Accounts.service %{buildroot}%{_datadir}/dbus-1/services/org.tunaos.portal.Accounts.service
 install -Dpm0644 share/greeter/gnome-login.session.conf %{buildroot}%{_datadir}/tuna-desktop/greeter/gnome-login.session.conf
 # The early tray watcher (P-TR-01): items started before the shell
 # activate org.kde.StatusNotifierWatcher; the shell adopts them.
@@ -100,15 +166,24 @@ install -Dpm0644 share/dbus-1/services/org.kde.StatusNotifierWatcher.service %{b
 install -Dpm0644 share/xdg-desktop-portal/portals/tuna.portal %{buildroot}%{_datadir}/xdg-desktop-portal/portals/tuna.portal
 install -Dpm0644 packaging/marlin/tuna-portals.conf %{buildroot}%{_datadir}/xdg-desktop-portal/tuna-portals.conf
 install -Dpm0644 share/glib-2.0/schemas/org.tuna.shell.gschema.xml %{buildroot}%{_datadir}/glib-2.0/schemas/org.tuna.shell.gschema.xml
+# The opt-in dictation input method (#1915, docs/dictation.md).
+install -Dpm0755 target/release/tuna-dictation-engine %{buildroot}%{_libexecdir}/tuna-dictation-engine
+install -Dpm0644 share/ibus/component/tuna-dictation.xml %{buildroot}%{_datadir}/ibus/component/tuna-dictation.xml
+install -Dpm0644 share/glib-2.0/schemas/org.tuna.dictation.gschema.xml %{buildroot}%{_datadir}/glib-2.0/schemas/org.tuna.dictation.gschema.xml
 install -Dpm0755 packaging/marlin/tuna-geoclue-agent-policy %{buildroot}%{_libexecdir}/tuna-geoclue-agent-policy
 install -d %{buildroot}%{_datadir}/tuna-desktop/icons
 cp -a share/tuna-desktop/icons/. %{buildroot}%{_datadir}/tuna-desktop/icons/
 install -Dpm0644 share/pam.d/tuna-lock %{buildroot}%{_sysconfdir}/pam.d/tuna-lock
 install -Dpm0644 share/pam.d/tuna-lock-fingerprint %{buildroot}%{_sysconfdir}/pam.d/tuna-lock-fingerprint
+# Smart-card unlock runs tuna-lock-smartcard (pam_sss, #366).
+install -Dpm0644 share/pam.d/tuna-lock-smartcard %{buildroot}%{_sysconfdir}/pam.d/tuna-lock-smartcard
 # tuna-rename: keep-begin
 install -Dpm0644 share/compat/pam.d/roost-lock %{buildroot}%{_sysconfdir}/pam.d/roost-lock
 # tuna-rename: keep-end
 install -Dpm0644 docs/nested-session.md %{buildroot}%{_docdir}/%{name}/nested-session.md
+# The opt-in drop-in of the cloud drive's placeholders: documentation, which
+# nothing installs into place.
+install -Dpm0644 share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf %{buildroot}%{_docdir}/%{name}/examples/tuna-clouddrive/placeholders.conf
 
 %posttrans
 glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
@@ -119,6 +194,7 @@ glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
 %files
 %license LICENSE
 %doc %{_docdir}/%{name}/nested-session.md
+%doc %{_docdir}/%{name}/examples/tuna-clouddrive/placeholders.conf
 %{_bindir}/tuna-*
 %{_datadir}/wayland-sessions/tuna.desktop
 # tuna-rename: keep-begin
@@ -126,16 +202,40 @@ glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
 # tuna-rename: keep-end
 %{_userunitdir}/tuna-session.target
 %{_userunitdir}/tuna-greeter.service
+%{_userunitdir}/tuna-initial-setup.service
+%{_datadir}/applications/org.tuna.Extensions.desktop
+%{_datadir}/applications/org.tuna.CloudDrive.desktop
+%{_datadir}/applications/org.tuna.CloudDrive.Open.desktop
+%{_datadir}/mime/packages/org.tuna.CloudDrive.xml
+%{_datadir}/gnome-shell/search-providers/org.tuna.Extensions.search-provider.ini
+%{_datadir}/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini
+%{_datadir}/dbus-1/services/org.tuna.Extensions.service
+%{_datadir}/gnome-control-center/keybindings/50-tuna-shell.xml
+%{_datadir}/nautilus-python/extensions/tuna-tailscale.py
+%{_datadir}/nautilus-python/extensions/tuna-clouddrive.py
+%{_datadir}/tuna/
+%{_libexecdir}/tuna-extensions/
 %{_datadir}/dbus-1/services/org.kde.StatusNotifierWatcher.service
 %{_userunitdir}/tuna-identityd.service
+%{_userunitdir}/tuna-assisted.service
+%{_datadir}/dbus-1/services/org.tunaos.Assist1.service
+%{_datadir}/applications/org.tunaos.AssistApp.desktop
+%{_userunitdir}/tuna-clouddrive.service
+%{_userunitdir}/tuna-crash-agent.service
+%{_userunitdir}/tuna-portal-accounts.service
 %{_datadir}/dbus-1/services/org.tunaos.Identity1.service
+%{_datadir}/dbus-1/services/org.tunaos.portal.Accounts.service
 %{_datadir}/tuna-desktop/
 %{_datadir}/xdg-desktop-portal/portals/tuna.portal
 %{_datadir}/xdg-desktop-portal/tuna-portals.conf
 %{_datadir}/glib-2.0/schemas/org.tuna.shell.gschema.xml
+%{_datadir}/glib-2.0/schemas/org.tuna.dictation.gschema.xml
+%{_datadir}/ibus/component/tuna-dictation.xml
+%{_libexecdir}/tuna-dictation-engine
 %{_libexecdir}/tuna-geoclue-agent-policy
 %config(noreplace) %{_sysconfdir}/pam.d/tuna-lock
 %config(noreplace) %{_sysconfdir}/pam.d/tuna-lock-fingerprint
+%config(noreplace) %{_sysconfdir}/pam.d/tuna-lock-smartcard
 # tuna-rename: keep-begin
 %config(noreplace) %{_sysconfdir}/pam.d/roost-lock
 # tuna-rename: keep-end

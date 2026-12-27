@@ -27,6 +27,12 @@ use wayland_client::{
     },
     Connection, Dispatch, EventQueue, QueueHandle,
 };
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{Event as PopupEvent, XdgPopup},
+    xdg_positioner::{Anchor as PopupAnchor, ConstraintAdjustment, Gravity, XdgPositioner},
+    xdg_surface::{Event as XdgSurfaceEvent, XdgSurface},
+    xdg_wm_base::XdgWmBase,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer as ClientLayer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{
@@ -42,6 +48,9 @@ const PUMP_ROUNDS: usize = 200;
 struct Client {
     compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    xdg_base: Option<XdgWmBase>,
+    /// The last popup configure: x, y, width, height.
+    popup_configure: Option<(i32, i32, i32, i32)>,
     surface: Option<WlSurface>,
     layer_surface: Option<ZwlrLayerSurfaceV1>,
     /// Bound `wl_output` globals, in registry order.
@@ -78,6 +87,44 @@ macro_rules! empty_dispatch {
 empty_dispatch!(WlCompositor);
 empty_dispatch!(WlSurface);
 empty_dispatch!(ZwlrLayerShellV1);
+empty_dispatch!(XdgWmBase);
+empty_dispatch!(XdgPositioner);
+
+impl Dispatch<XdgSurface, ()> for Client {
+    fn event(
+        _: &mut Self,
+        proxy: &XdgSurface,
+        event: <XdgSurface as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let XdgSurfaceEvent::Configure { serial } = event {
+            proxy.ack_configure(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &XdgPopup,
+        event: <XdgPopup as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let PopupEvent::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            state.popup_configure = Some((x, y, width, height));
+        }
+    }
+}
 
 impl Dispatch<WlOutput, ()> for Client {
     fn event(
@@ -114,6 +161,10 @@ impl Dispatch<WlRegistry, ()> for Client {
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell =
                         Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(5), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.xdg_base =
+                        Some(registry.bind::<XdgWmBase, _, _>(name, version.min(3), qh, ()));
                 }
                 "wl_output" => {
                     state.outputs.push(registry.bind::<WlOutput, _, _>(
@@ -289,6 +340,230 @@ fn arrange_gives_stretched_axes_output_size() {
     assert_eq!(client2.configured_size, Some((1280, 800 - PANEL_HEIGHT)));
 }
 
+/// A fullscreen window's output drops its top bar from the layout, so it
+/// is neither drawn nor hit there (#1894); other layer surfaces stay,
+/// and the bar's exclusive zone still arranges them.
+#[test]
+fn top_bar_leaves_the_layout_on_a_fullscreen_output() {
+    let mut comp = TestCompositor::new();
+    comp.state.set_output_size(1280, 800);
+    let (_conn, mut queue, mut client) = connect(&mut comp);
+    attach_panel(&queue, &mut client);
+    pump(&mut comp, &mut queue, &mut client, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0)
+    });
+    let (_conn2, mut queue2, mut client2) = connect(&mut comp);
+    attach_fullscreen(&queue2, &mut client2);
+    pump(&mut comp, &mut queue2, &mut client2, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0)
+    });
+    // Both clients' acks reach the server: one round each at a time.
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+        pump(&mut comp, &mut queue2, &mut client2, |_, _| true);
+    }
+    // The panel is the Top-layer surface, the overview stand-in Overlay.
+    let panel = Layer::Top;
+    let layers = |comp: &TestCompositor| -> Vec<Layer> {
+        tuna_compositor::layer::layer_layout(&comp.state)
+            .into_iter()
+            .map(|(_, _, layer)| layer)
+            .collect()
+    };
+    let panel_hit = |comp: &TestCompositor| {
+        tuna_compositor::layer::topmost_layer_at(&comp.state, 10, 5).is_some()
+    };
+    assert_eq!(layers(&comp).len(), 2);
+    assert!(layers(&comp).contains(&panel));
+    assert!(panel_hit(&comp));
+
+    // Another output in fullscreen leaves this one's bar alone.
+    assert!(comp
+        .state
+        .set_fullscreen_outputs(vec!["elsewhere".to_owned()]));
+    assert!(layers(&comp).contains(&panel));
+
+    assert!(comp.state.set_fullscreen_outputs(vec!["tuna-0".to_owned()]));
+    assert!(!comp.state.set_fullscreen_outputs(vec!["tuna-0".to_owned()]));
+    assert_eq!(layers(&comp).len(), 1, "only the overview surface stays");
+    assert!(!layers(&comp).contains(&panel));
+    assert!(!panel_hit(&comp), "the strip passes input to the window");
+    assert_eq!(
+        client2.configured_size,
+        Some((1280, 800 - PANEL_HEIGHT)),
+        "nothing re-arranges"
+    );
+
+    // Un-fullscreening restores the bar.
+    assert!(comp.state.set_fullscreen_outputs(Vec::new()));
+    assert!(layers(&comp).contains(&panel));
+    assert!(panel_hit(&comp));
+}
+
+/// Scroll mode's Super+Ctrl+B takes the top bar out of the layout on
+/// every output: neither drawn nor hit, and its Activities button takes
+/// no press, while its exclusive zone still arranges the other surfaces.
+/// A bar that holds the keyboard stays up.
+#[test]
+fn a_hidden_top_bar_leaves_the_layout_until_shown_or_in_use() {
+    use tuna_compositor::windows::{ManagerInput, TriggerAction, TriggerState};
+
+    let mut comp = TestCompositor::new();
+    comp.state.set_output_size(1280, 800);
+    let (_conn, mut queue, mut client) = connect(&mut comp);
+    attach_panel(&queue, &mut client);
+    pump(&mut comp, &mut queue, &mut client, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0)
+    });
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    let shown = |comp: &TestCompositor| {
+        let placed = tuna_compositor::layer::layer_layout(&comp.state).len() == 1;
+        let hit = tuna_compositor::layer::topmost_layer_at(&comp.state, 10, 5).is_some();
+        assert_eq!(placed, hit);
+        placed
+    };
+    let press = |comp: &TestCompositor| {
+        let input = ManagerInput::Button {
+            button: 0x110,
+            pressed: true,
+            time: 0,
+        };
+        comp.state.overview_trigger_action(
+            &mut TriggerState::default(),
+            &input,
+            false,
+            (10.0, 5.0).into(),
+        )
+    };
+    let resting = |comp: &TestCompositor| {
+        comp.state
+            .overview_activities_at(&TriggerState::default(), (30.0, 20.0).into())
+    };
+    assert!(shown(&comp));
+    assert_eq!(press(&comp), TriggerAction::Toggle);
+    assert!(resting(&comp));
+
+    comp.state.set_top_bar_hidden(true);
+    assert!(!shown(&comp));
+    assert_eq!(press(&comp), TriggerAction::None);
+    assert!(!resting(&comp));
+    assert_eq!(client.configured_size, Some((1280, PANEL_HEIGHT)));
+
+    // Ctrl+Alt+Tab gives the bar the keyboard: it shows meanwhile.
+    let interactivity = |client: &Client, value| {
+        client
+            .layer_surface
+            .as_ref()
+            .unwrap()
+            .set_keyboard_interactivity(value);
+        client.surface.as_ref().unwrap().commit();
+    };
+    interactivity(&client, ClientKeyboard::Exclusive);
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    // At once: the keyboard is handed over before the runtime next says
+    // whether the bar is hidden, and may not be looked at again.
+    assert!(shown(&comp));
+    assert!(tuna_compositor::layer::exclusive_keyboard_layer(&comp.state).is_some());
+    assert_eq!(press(&comp), TriggerAction::Toggle);
+    assert!(resting(&comp));
+    comp.state.set_top_bar_hidden(true);
+    assert!(shown(&comp));
+    interactivity(&client, ClientKeyboard::OnDemand);
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    assert!(!shown(&comp));
+    assert_eq!(press(&comp), TriggerAction::None);
+
+    comp.state.set_top_bar_hidden(false);
+    assert!(shown(&comp));
+    assert_eq!(press(&comp), TriggerAction::Toggle);
+}
+
+/// Open a 400x300 menu under a button at the bar's right end, as quick
+/// settings: only sliding keeps it on a 1280px wide output. Returns once
+/// it is configured, with what destroys it.
+fn open_menu(
+    comp: &mut TestCompositor,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+) -> (XdgPopup, XdgSurface, WlSurface) {
+    let qh = queue.handle();
+    let base = client.xdg_base.clone().unwrap();
+    let positioner = base.create_positioner(&qh, ());
+    positioner.set_size(400, 300);
+    positioner.set_anchor_rect(1200, 0, 60, PANEL_HEIGHT as i32);
+    positioner.set_anchor(PopupAnchor::Bottom);
+    positioner.set_gravity(Gravity::Bottom);
+    positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+    let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let xdg = base.get_xdg_surface(&surface, &qh, ());
+    let popup = xdg.get_popup(None, &positioner, &qh, ());
+    client.layer_surface.as_ref().unwrap().get_popup(&popup);
+    client.popup_configure = None;
+    surface.commit();
+    pump(comp, queue, client, |_, c| c.popup_configure.is_some());
+    (popup, xdg, surface)
+}
+
+/// A menu opened from the keyboard (Super+S) is configured before the bar
+/// it hangs off is back up: it is fitted to the output all the same,
+/// whether Super+Ctrl+B or a fullscreen window hid the bar. A bar
+/// Super+Ctrl+B hid shows while the menu is open.
+#[test]
+fn a_menu_of_a_hidden_top_bar_fits_the_output_and_shows_the_bar() {
+    let mut comp = TestCompositor::new();
+    comp.state.set_output_size(1280, 800);
+    let (_conn, mut queue, mut client) = connect(&mut comp);
+    attach_panel(&queue, &mut client);
+    pump(&mut comp, &mut queue, &mut client, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0) && c.xdg_base.is_some()
+    });
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    let shown =
+        |comp: &TestCompositor| !tuna_compositor::layer::layer_layout(&comp.state).is_empty();
+    let close = |comp: &mut TestCompositor,
+                 queue: &mut EventQueue<Client>,
+                 client: &mut Client,
+                 (popup, xdg, surface): (XdgPopup, XdgSurface, WlSurface)| {
+        popup.destroy();
+        xdg.destroy();
+        surface.destroy();
+        for _ in 0..8 {
+            pump(comp, queue, client, |_, _| true);
+        }
+    };
+    let fitted = Some((1280 - 400, PANEL_HEIGHT as i32, 400, 300));
+
+    comp.state.set_top_bar_hidden(true);
+    assert!(!shown(&comp));
+    let menu = open_menu(&mut comp, &mut queue, &mut client);
+    assert_eq!(client.popup_configure, fitted, "Super+Ctrl+B's hidden bar");
+    comp.state.set_top_bar_hidden(true);
+    assert!(shown(&comp), "the bar is up while its menu is open");
+    close(&mut comp, &mut queue, &mut client, menu);
+    comp.state.set_top_bar_hidden(true);
+    assert!(!shown(&comp), "the bar goes again with its menu");
+
+    comp.state.set_top_bar_hidden(false);
+    comp.state.set_fullscreen_outputs(vec!["tuna-0".to_owned()]);
+    assert!(!shown(&comp));
+    let menu = open_menu(&mut comp, &mut queue, &mut client);
+    assert_eq!(client.popup_configure, fitted, "a fullscreen output's bar");
+    close(&mut comp, &mut queue, &mut client, menu);
+
+    comp.state.set_fullscreen_outputs(Vec::new());
+    assert!(shown(&comp));
+    open_menu(&mut comp, &mut queue, &mut client);
+    assert_eq!(client.popup_configure, fitted, "a bar in view");
+}
+
 #[test]
 fn panel_attaches_top_with_exclusive_zone_and_configures() {
     let mut comp = TestCompositor::new();
@@ -429,4 +704,143 @@ fn bound_panel_arranges_at_its_output_size_and_offset() {
         (1280, 0),
         "strip sits at the tiled second-output origin"
     );
+}
+
+/// The state report names the layer surface the pointer is on, so a
+/// proof can tell a motion the compositor never delivered from one the
+/// client dropped (#3083).
+#[test]
+fn the_pointer_focus_names_the_layer_surface_under_the_pointer() {
+    use tuna_compositor::layer::pointer_focus_namespace;
+
+    let mut comp = TestCompositor::new();
+    comp.state.set_output_size(1280, 800);
+    let mut manager = comp.window_manager();
+    let (_conn, mut queue, mut client) = connect(&mut comp);
+    attach_panel(&queue, &mut client);
+    pump(&mut comp, &mut queue, &mut client, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0)
+    });
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    assert_eq!(pointer_focus_namespace(&comp.state), None);
+
+    manager.pointer_motion(&mut comp.state, (10.0, 5.0).into(), 1);
+    assert_eq!(
+        pointer_focus_namespace(&comp.state).as_deref(),
+        Some(PANEL_NAMESPACE)
+    );
+
+    manager.pointer_motion(&mut comp.state, (10.0, 400.0).into(), 2);
+    assert_eq!(pointer_focus_namespace(&comp.state), None);
+
+    // A popup of the layer counts as the layer.
+    pump(&mut comp, &mut queue, &mut client, |_, c| {
+        c.xdg_base.is_some()
+    });
+    let (_popup, _xdg, menu) = open_menu(&mut comp, &mut queue, &mut client);
+    // The configured rectangle counts once the client commits it.
+    menu.commit();
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    manager.pointer_motion(&mut comp.state, (900.0, 200.0).into(), 3);
+    assert_eq!(
+        pointer_focus_namespace(&comp.state).as_deref(),
+        Some(PANEL_NAMESPACE)
+    );
+}
+
+/// Attach a full-screen overlay surface of `namespace`.
+fn attach_overlay(
+    comp: &mut TestCompositor,
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    namespace: &str,
+    keyboard: ClientKeyboard,
+) {
+    let qh = queue.handle();
+    let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let layer_surface = client.layer_shell.as_ref().unwrap().get_layer_surface(
+        &surface,
+        None,
+        ClientLayer::Overlay,
+        namespace.to_owned(),
+        &qh,
+        (),
+    );
+    layer_surface.set_anchor(
+        ClientAnchor::Top | ClientAnchor::Bottom | ClientAnchor::Left | ClientAnchor::Right,
+    );
+    layer_surface.set_exclusive_zone(-1);
+    layer_surface.set_keyboard_interactivity(keyboard);
+    client.configured_size = None;
+    surface.commit();
+    client.surface = Some(surface);
+    client.layer_surface = Some(layer_surface);
+    pump(comp, queue, client, |_, c| {
+        c.configured_size.is_some_and(|(w, h)| w > 0 && h > 0)
+    });
+    for _ in 0..8 {
+        pump(comp, queue, client, |_, _| true);
+    }
+}
+
+/// ADR 0020: the share confirmation restarts its delay when covered, so
+/// nothing that leaves it the keyboard may be drawn over it. A notification
+/// banner, which any app can fill, stays under it though mapped later; a
+/// later dialog that takes the keyboard goes over it, and the prompt
+/// notices.
+#[test]
+fn only_what_takes_the_keyboard_covers_the_share_prompt() {
+    use tuna_compositor::layer::exclusive_keyboard_layer;
+    use tuna_compositor::layer::pointer_focus_namespace;
+    use tuna_shell_control::{
+        GTK_BANNERS_NAMESPACE, IBUS_CANDIDATES_NAMESPACE, OSK_NAMESPACE, SHARE_PROMPT_NAMESPACE,
+    };
+
+    let mut comp = TestCompositor::new();
+    comp.state.set_output_size(1280, 800);
+    let mut manager = comp.window_manager();
+    let (_conn, mut queue, mut client) = connect(&mut comp);
+    let mut attach = |comp: &mut TestCompositor, namespace: &str, keyboard| {
+        attach_overlay(comp, &mut queue, &mut client, namespace, keyboard);
+        (client.layer_surface.clone(), client.surface.clone())
+    };
+    let mut time = 0;
+    let mut on_top = |comp: &mut TestCompositor| {
+        time += 1;
+        let at = (600.0 + f64::from(time), 400.0);
+        manager.pointer_motion(&mut comp.state, at.into(), time);
+        pointer_focus_namespace(&comp.state)
+    };
+
+    attach(&mut comp, "tuna-run-dialog", ClientKeyboard::Exclusive);
+    attach(&mut comp, SHARE_PROMPT_NAMESPACE, ClientKeyboard::Exclusive);
+    let prompt = exclusive_keyboard_layer(&comp.state);
+    // A banner asks for the keyboard while hovered, focused or replied to.
+    attach(&mut comp, GTK_BANNERS_NAMESPACE, ClientKeyboard::Exclusive);
+    attach(&mut comp, "tuna-osd", ClientKeyboard::None);
+    assert_eq!(on_top(&mut comp).as_deref(), Some(SHARE_PROMPT_NAMESPACE));
+    assert_eq!(exclusive_keyboard_layer(&comp.state), prompt);
+
+    let (polkit_layer, polkit) = attach(&mut comp, "tuna-polkit", ClientKeyboard::Exclusive);
+    assert_eq!(on_top(&mut comp).as_deref(), Some("tuna-polkit"));
+
+    // The prompt has lost the keyboard, so what types into the dialog
+    // above it goes over that dialog.
+    for typing in [OSK_NAMESPACE, IBUS_CANDIDATES_NAMESPACE] {
+        attach(&mut comp, typing, ClientKeyboard::None);
+        assert_eq!(on_top(&mut comp).as_deref(), Some(typing));
+    }
+
+    // And back under the prompt once it has the keyboard again.
+    polkit_layer.unwrap().destroy();
+    polkit.unwrap().destroy();
+    for _ in 0..8 {
+        pump(&mut comp, &mut queue, &mut client, |_, _| true);
+    }
+    assert_eq!(on_top(&mut comp).as_deref(), Some(SHARE_PROMPT_NAMESPACE));
+    assert_eq!(exclusive_keyboard_layer(&comp.state), prompt);
 }

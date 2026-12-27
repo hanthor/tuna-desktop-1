@@ -6,12 +6,33 @@ from pathlib import Path
 import re
 
 
+PROTOCOL_MEMBERS = ('/usr/libexec/tuna-explicit-sync-client',
+                    '/usr/share/tuna-explicit-sync/protocol-xml.sha256',
+                    '/usr/share/tuna-explicit-sync/protocol-source.json')
+PROTOCOL_INPUTS = ('scripts/tuna-explicit-sync-build',
+                   'scripts/lib/tuna-explicit-sync-client.c')
+
+
+GEOCLUE_POLICY = '/usr/libexec/tuna-geoclue-agent-policy'
+LIFECYCLE_MEMBERS = {'/usr/libexec/' + name: 'packaging/marlin/vm-lane/' + name
+                     for name in ('tuna-vm-input', 'tuna-vm-lifecycle', 'tuna-vm-shell-focus')}
+PUBLISHED_SCOPE = 'published image with CI fixtures, named by its shipped package version; not signed release proof'
+
+
 def fixture_members(fixture):
-    """Fixed immutable installed observer set, never a caller-selected list."""
+    """Fixed immutable installed observer set, never a caller-selected list.
+
+    `autotz` is the standalone native clock consumer; `core-apps` is the
+    full native Core consumer with its own installed copy of the clock
+    modules. Neither admits the other's members.
+    """
     if fixture == 'lifecycle':
         return {}
+    directory = 'packaging/marlin/vm-lane/'
+    if fixture == 'explicit-sync':
+        return {'/usr/libexec/tuna-vm-explicit-sync': 'scripts/lib/tuna-explicit-sync-guest.py',
+                '/usr/share/tuna-explicit-sync/native-build.json': 'native-protocol-build.json'}
     if fixture == 'autotz':
-        directory = 'packaging/marlin/vm-lane/'
         members = {'/usr/libexec/tuna-native-session/' + name:
                    directory + 'tuna-native-session/' + name
                    for name in ('native_session.py', 'autotz_guest.py')}
@@ -21,13 +42,24 @@ def fixture_members(fixture):
         members['/usr/libexec/tuna-geoclue-agent-policy'] = 'packaging/marlin/tuna-geoclue-agent-policy'
         return members
     if fixture == 'colour':
-        members = {'/usr/libexec/tuna-vm-colour': 'packaging/marlin/vm-lane/tuna-vm-colour',
+        members = {'/usr/libexec/tuna-vm-colour': directory + 'tuna-vm-colour',
                    '/usr/share/tuna-colour/source.json': 'native-colour-overlay/usr/share/tuna-colour/source.json'}
         members.update({'/usr/libexec/tuna-colour/' + name:
                         'native-colour-overlay/usr/libexec/tuna-colour/' + name
                         for name in ('unit', 'pixel', 'cast')})
         return members
-    raise ValueError('unknown native image fixture')
+    if fixture != 'core-apps':
+        raise ValueError('unknown native image fixture')
+    members = {
+        '/usr/libexec/tuna-core-apps-install': directory + 'tuna-core-apps-install',
+        '/usr/libexec/tuna-geoclue-agent-policy': 'packaging/marlin/tuna-geoclue-agent-policy',
+        '/usr/libexec/tuna-native-session/native_session.py':
+            directory + 'tuna-native-session/native_session.py'}
+    for name in ('guest', 'native', 'basic', 'data', 'media', 'system', 'web',
+                 'autotz', 'geoclue_fixture'):
+        members['/usr/libexec/tuna-core-apps/' + name + '.py'] = (
+            directory + 'core-apps/' + name + '.py')
+    return members
 
 
 def canonical_image_id(observed):
@@ -160,6 +192,22 @@ def admission(package, observed, root, commit, image_id, base_image, *, fixture=
         if receipt.get('elf_sha256') != {name: expected['/usr/libexec/tuna-colour/' + name]
                                          for name in ('unit', 'pixel', 'cast')}:
             raise ValueError('native colour original ELF receipt differs from overlay bytes')
+    if fixture == 'explicit-sync':
+        build = json.loads((Path(root) / 'native-protocol-build.json').read_bytes())
+        sources = {name: hashlib.sha256((Path(root) / name).read_bytes()).hexdigest()
+                   for name in PROTOCOL_INPUTS}
+        if (set(build) != {'schema', 'source_sha256', 'member_sha256'}
+                or build['schema'] != 1 or build['source_sha256'] != sources):
+            raise ValueError('native protocol build inputs differ from exact source')
+        members = build['member_sha256']
+        if (type(members) is not dict or set(members) != set(PROTOCOL_MEMBERS)
+                or any(not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value)
+                       for value in members.values())):
+            raise ValueError('native protocol original build member identity missing')
+        staged = Path(root) / 'protocol-xml/wayland-protocols/source.json'
+        if members['/usr/share/tuna-explicit-sync/protocol-source.json'] != hashlib.sha256(staged.read_bytes()).hexdigest():
+            raise ValueError('native protocol XML source differs from independently staged locked archive')
+        expected.update(members)
     if observed.get('member_sha256') != expected:
         raise ValueError('final image installed executables differ from package/source bytes')
     digest = package['package']['sha256']
@@ -193,6 +241,57 @@ def admission(package, observed, root, commit, image_id, base_image, *, fixture=
     return receipt
 
 
+def validate_published(receipt):
+    """The published variant of an image receipt (the nightly's autotz boot).
+
+    A published image does not come with its package archive, so the receipt
+    names the shipped package and version. It never carries a package_sha256;
+    source-built receipts keep their own validation.
+    """
+    if not isinstance(receipt, dict) or set(receipt) != {
+            'schema', 'acquisition', 'commit', 'harness_commit', 'image_id', 'base_image', 'package',
+            'member_sha256', 'installed_signed_release_qualified', 'scope'}:
+        raise ValueError('published image receipt fields differ')
+    def text(value, pattern):
+        return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+    package, members = receipt['package'], receipt['member_sha256']
+    if (receipt['schema'] != 1 or receipt['acquisition'] != 'published'
+            or receipt['installed_signed_release_qualified'] is not False
+            or receipt['scope'] != PUBLISHED_SCOPE
+            or not text(receipt['commit'], '[0-9a-f]{40}') or not text(receipt['harness_commit'], '[0-9a-f]{40}')
+            or not text(receipt['image_id'], 'sha256:[0-9a-f]{64}')
+            or not text(receipt['base_image'], 'ghcr[.]io/tuna-os/marlin@sha256:[0-9a-f]{64}')
+            or not isinstance(package, dict) or set(package) != {'name', 'version'}
+            or package['name'] != 'tuna-desktop' or not text(package['version'], r'[0-9][A-Za-z0-9._+:]*-[0-9.]+')
+            or not isinstance(members, dict) or set(members) != set(inspected_members('autotz'))
+            or not all(text(digest, '[0-9a-f]{64}') for digest in members.values())):
+        raise ValueError('malformed published image receipt')
+
+
+def published_admission(observed, root, commit, harness_commit, image_id, base_image, package):
+    """Receipt for the published fixture image from hashes read inside it.
+
+    `commit` is the shipped payload's source and `package` the image's own
+    `pacman -Q tuna-desktop` line. CI's observers must be the executing
+    harness's files; the product's bytes are only recorded.
+    """
+    if (not isinstance(observed, dict) or observed.get('schema') != 1 or observed.get('image_id') != image_id
+            or not isinstance(observed.get('member_sha256'), dict)):
+        raise ValueError('image inspection identity differs')
+    name, _, version = package.partition(' ')
+    receipt = {'schema': 1, 'acquisition': 'published', 'commit': commit, 'harness_commit': harness_commit,
+               'image_id': image_id, 'base_image': base_image, 'package': {'name': name, 'version': version},
+               'member_sha256': observed['member_sha256'], 'installed_signed_release_qualified': False,
+               'scope': PUBLISHED_SCOPE}
+    validate_published(receipt)
+    for installed, source in {**LIFECYCLE_MEMBERS, **fixture_members('autotz')}.items():
+        if installed == GEOCLUE_POLICY:
+            continue  # shipped by the image's own package, not by this harness
+        if receipt['member_sha256'][installed] != hashlib.sha256((Path(root) / source).read_bytes()).hexdigest():
+            raise ValueError('published fixture observer differs from the harness: ' + installed)
+    return receipt
+
+
 # Executed inside the final immutable image by the existing CI job. No host
 # filesystem mounts, guest configuration changes, or credentials are required.
 _INSPECTION_BODY = '''result={}
@@ -214,10 +313,17 @@ print(json.dumps({"schema":1,"image_id":sys.argv[1],"member_sha256":result}))
 '''
 
 
-def inspection_program(fixture='lifecycle'):
+def inspected_members(fixture='lifecycle'):
+    """Every path the inspection program hashes inside the image."""
     names = ['/usr/bin/tuna-' + name for name in
-             ('compositor', 'session', 'shell-host', 'shell-gtk', 'ibus-bridge')]
+             ('compositor', 'session', 'shell-gtk', 'ibus-bridge')]
     names += ['/usr/libexec/tuna-vm-input', '/usr/libexec/tuna-vm-lifecycle',
               '/usr/libexec/tuna-vm-shell-focus']
     names += list(fixture_members(fixture))
-    return 'import hashlib,json,os,stat,sys\nnames=' + repr(names) + '\n' + _INSPECTION_BODY
+    if fixture == 'explicit-sync':
+        names += list(PROTOCOL_MEMBERS)
+    return names
+
+
+def inspection_program(fixture='lifecycle'):
+    return 'import hashlib,json,os,stat,sys\nnames=' + repr(inspected_members(fixture)) + '\n' + _INSPECTION_BODY

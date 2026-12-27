@@ -10,6 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use tuna_compositor::window_rules::WindowRules;
 use tuna_compositor::windows::{TileSide, WindowLayout, WindowManager};
 use tuna_compositor::TestCompositor;
 use wayland_client::{
@@ -385,9 +386,10 @@ impl Session {
         [g.loc.x, g.loc.y, g.size.w, g.size.h]
     }
 
-    /// Exit: record every session window and write the store.
-    fn exit(mut self) {
-        self.manager.save_window_sessions(&mut self.comp.state);
+    /// Exit: record every session window and write the store. Returns how
+    /// many windows were still open in a session.
+    fn exit(mut self) -> usize {
+        self.manager.save_window_sessions(&mut self.comp.state)
     }
 }
 
@@ -435,7 +437,7 @@ fn first_run(store: &Path) -> String {
     assert!(run.manager.minimize(&mut run.comp.state, side));
     run.pump(&mut [&mut peer]);
     assert_eq!(run.rect(main), [200, 150, 640, 480]);
-    run.exit();
+    assert_eq!(run.exit(), 3, "every open window is recorded at exit");
     drop(keep);
     id
 }
@@ -541,6 +543,76 @@ fn a_restarted_compositor_puts_session_windows_back() {
     drop(keep);
 }
 
+/// #1644: each quarter comes back as that quarter, not as its half or
+/// floating.
+#[test]
+fn a_restarted_compositor_puts_each_quarter_back() {
+    const QUARTERS: [(&str, TileSide); 4] = [
+        ("top-left", TileSide::TopLeft),
+        ("top-right", TileSide::TopRight),
+        ("bottom-left", TileSide::BottomLeft),
+        ("bottom-right", TileSide::BottomRight),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+
+    let mut run = Session::start(&store);
+    let mut peer = run.connect();
+    let session = peer.get_session(xdg_session_manager_v1::Reason::Launch, None);
+    let qh = peer.qh();
+    let mut keep = Vec::new();
+    for (name, _) in QUARTERS {
+        let (surface, toplevel) = peer.toplevel(name);
+        keep.push(session.add_toplevel(&toplevel, name.to_owned(), &qh, name.to_owned()));
+        surface.commit();
+        keep_alive(surface, toplevel);
+    }
+    run.pump(&mut [&mut peer]);
+    let id = peer.app.created.clone().expect("created carries the id");
+    let rects = QUARTERS.map(|(name, side)| {
+        let window = run.id(name);
+        assert!(run.manager.set_tiled(&mut run.comp.state, window, side));
+        run.rect(window)
+    });
+    run.pump(&mut [&mut peer]);
+    run.exit();
+    drop(keep);
+
+    let saved = stored(&store);
+    let states = QUARTERS.map(|(name, _)| {
+        saved["sessions"][&id]["toplevels"][name]["state"]
+            .as_u64()
+            .expect("a stored state")
+    });
+    assert_eq!(states[0], 6, "the first number after Mutter's own");
+    let distinct: std::collections::BTreeSet<u64> = states.into_iter().collect();
+    assert_eq!(distinct.len(), QUARTERS.len(), "{states:?}");
+
+    let mut run = Session::start(&store);
+    let mut peer = run.connect();
+    let session = peer.get_session(xdg_session_manager_v1::Reason::SessionRestore, Some(&id));
+    let qh = peer.qh();
+    let mut keep = Vec::new();
+    for (name, _) in QUARTERS {
+        let (surface, toplevel) = peer.toplevel(name);
+        keep.push(session.restore_toplevel(&toplevel, name.to_owned(), &qh, name.to_owned()));
+        surface.commit();
+        keep_alive(surface, toplevel);
+    }
+    run.pump(&mut [&mut peer]);
+    for ((name, side), rect) in QUARTERS.into_iter().zip(rects) {
+        assert!(peer.position(&format!("restored {name}")).is_some());
+        let window = run.id(name);
+        assert_eq!(
+            run.manager.window_layout(window),
+            Some(WindowLayout::Tiled(side)),
+            "{name}"
+        );
+        assert_eq!(run.rect(window), rect, "{name}");
+    }
+    drop(keep);
+}
+
 #[test]
 fn restoring_a_toplevel_already_mapped_but_not_committed_still_applies() {
     let dir = tempfile::tempdir().unwrap();
@@ -563,6 +635,148 @@ fn restoring_a_toplevel_already_mapped_but_not_committed_still_applies() {
     assert_eq!(run.workspace(main), 1);
     drop(handle);
     keep_alive(surface, toplevel);
+}
+
+/// A session's workspace wins over scroll mode's `open-on-workspace`
+/// (#2006), asked for before the window maps, or after it did and with or
+/// without the app id by then.
+#[test]
+fn a_restored_workspace_wins_over_open_on_workspace() {
+    restored_workspace_wins(false);
+}
+
+/// It wins over a window rule's workspace (#2007) as well.
+#[test]
+fn a_restored_workspace_wins_over_a_window_rule() {
+    restored_workspace_wins(true);
+}
+
+fn restored_workspace_wins(rule: bool) {
+    for (mapped_first, late_app_id) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let id = first_run(&store);
+        let mut run = Session::start(&store);
+        let mut peer = run.connect();
+        let (_other, _other_top) = peer.toplevel("other");
+        run.pump(&mut [&mut peer]);
+        run.manager.set_scroll(&mut run.comp.state, true);
+        for workspace in [1, 2, 0] {
+            let other = run.id("other");
+            assert!(run
+                .manager
+                .move_to_workspace(&mut run.comp.state, other, workspace));
+        }
+        let mut key = std::collections::HashMap::new();
+        if rule {
+            let text = "[{'title': <'/./'>, 'open-on-workspace': <'Code'>}]";
+            let rules = gio::glib::Variant::parse(None, text).unwrap();
+            let (rules, skipped) = WindowRules::from_raw(&rules.get::<Vec<_>>().unwrap());
+            assert!(skipped.is_empty(), "{skipped:?}");
+            run.manager.set_window_rules(rules);
+        } else {
+            key.insert("app.main".to_owned(), "Code".to_owned());
+        }
+        run.manager
+            .set_open_on_workspace(key, ["", "", "Code"].map(String::from).to_vec());
+        let session = peer.get_session(xdg_session_manager_v1::Reason::Recover, Some(&id));
+        let (surface, toplevel) = peer.toplevel("main");
+        if !late_app_id {
+            toplevel.set_app_id("app.main".into());
+        }
+        if mapped_first {
+            run.pump(&mut [&mut peer]);
+            // A rule waits for the first commit.
+            let mapped_on = if late_app_id || rule { 0 } else { 2 };
+            assert_eq!(run.workspace(run.id("main")), mapped_on);
+        }
+        let mut events = tuna_compositor::layout_events::LayoutEvents::default();
+        events.observe(run.manager.layout_snapshot());
+        let handle = session.restore_toplevel(&toplevel, "main".into(), &peer.qh(), "main".into());
+        surface.commit();
+        run.pump(&mut [&mut peer]);
+        let mut seen = events.observe(run.manager.layout_snapshot());
+        toplevel.set_app_id("app.main".into());
+        run.pump(&mut [&mut peer]);
+        seen.extend(events.observe(run.manager.layout_snapshot()));
+        // The session moved it there, not the user.
+        assert!(
+            !seen.contains(
+                &tuna_shell_control::features::layout_event::LayoutEvent::WindowMovedToWorkspace
+            ),
+            "mapped first {mapped_first}, late app id {late_app_id}: {seen:?}"
+        );
+        assert!(peer.position("restored main").is_some());
+        assert_eq!(
+            run.workspace(run.id("main")),
+            1,
+            "mapped first {mapped_first}, late app id {late_app_id}"
+        );
+        drop(handle);
+        keep_alive(surface, toplevel);
+    }
+}
+
+/// A session's window stays on the output it opened on, whatever output
+/// a window rule names (#2007), asked for before the window maps or after.
+#[test]
+fn a_restored_session_wins_over_a_window_rules_output() {
+    for (mapped_first, late_app_id) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir);
+        let id = first_run(&store);
+        let mut run = Session::start(&store);
+        run.manager.set_scroll(&mut run.comp.state, true);
+        let before = run.comp.state.output_slices();
+        run.comp.state.add_output("secondary", None, 1024, 768);
+        run.comp.state.set_output_location("secondary", (1280, 0));
+        run.manager
+            .relocate_for_monitors_changed(&run.comp.state, &before);
+        run.manager.reapply_derived_layouts(&mut run.comp.state);
+        let by = if late_app_id {
+            "app-id': <'app.main"
+        } else {
+            "title': <'main"
+        };
+        let text = format!("[{{'{by}'>, 'open-on-output': <'secondary'>}}]");
+        let rules = gio::glib::Variant::parse(None, &text).unwrap();
+        let (rules, skipped) = WindowRules::from_raw(&rules.get::<Vec<_>>().unwrap());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        run.manager.set_window_rules(rules);
+        let mut peer = run.connect();
+        let session = peer.get_session(xdg_session_manager_v1::Reason::Recover, Some(&id));
+        let (surface, toplevel) = peer.toplevel("main");
+        if mapped_first {
+            run.pump(&mut [&mut peer]);
+        }
+        let handle = session.restore_toplevel(&toplevel, "main".into(), &peer.qh(), "main".into());
+        if late_app_id {
+            toplevel.set_app_id("app.main".into());
+        }
+        surface.commit();
+        run.pump(&mut [&mut peer]);
+        let main = run.id("main");
+        let on = |output: &str| {
+            run.manager
+                .strips_summary()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|strip| strip["output"] == output)
+                .any(|strip| strip["columns"].to_string().contains(&main.to_string()))
+        };
+        assert!(
+            !on("secondary"),
+            "mapped first {mapped_first}, late app id {late_app_id}"
+        );
+        assert!(
+            on("tuna-0"),
+            "mapped first {mapped_first}, late app id {late_app_id}"
+        );
+        drop(handle);
+        keep_alive(surface, toplevel);
+    }
 }
 
 #[test]
@@ -650,6 +864,11 @@ fn windows_record_their_state_when_they_close_not_when_their_session_goes() {
         serde_json::json!([300, 200, 500, 400])
     );
     assert!(saved["sessions"][&id]["toplevels"].get("two").is_none());
+    assert_eq!(
+        run.exit(),
+        0,
+        "a client that left first has nothing recorded"
+    );
 }
 
 #[test]
@@ -1075,7 +1294,7 @@ fn a_saved_workspace_past_the_last_one_lands_after_the_last_non_empty_one() {
         run.manager.reconcile_dynamic_workspaces(
             false,
             std::time::Duration::ZERO,
-            WIDTH,
+            (WIDTH, HEIGHT),
             tuna_shell_control::motion::MotionPolicy::default(),
         );
     }

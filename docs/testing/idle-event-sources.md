@@ -64,14 +64,16 @@ flip completes. On a real display (and vkms) that completion waits for the next
 vblank, so the loop runs at the display rate. A virtual GPU with nothing
 scanning out completes the flip as soon as it is submitted (virtio-gpu sends
 the event from its atomic flush), so that rule alone would render as fast as
-the CPU allows through every animation. A flip that completes less than three
-quarters of a refresh after the previous one marks the output as such a device
-for the rest of the session. Its next frame then starts no sooner than one
-refresh after the previous one started (`frame_timing::pace_early_flip`,
-`DrmOutput::paced_until`, #1542), which caps it at the refresh rate as Mutter's
-frame clock does. The loop wakes for that deadline. vblank-paced devices never
-meet the condition, so their pacing is unchanged; the compositor logs
-`flips without waiting for vblank` once when the cap is applied.
+the CPU allows through every animation. A flip whose completion interval
+(from the kernel's monotonic vblank timestamp when available, else
+userspace event dispatch) is less than three quarters of a refresh marks
+the output as such a device for the rest of the session. Its next frame
+then starts no sooner than one refresh after the previous one started
+(`frame_timing::pace_early_flip_interval`, `DrmOutput::paced_until`, #1542),
+which caps it at the refresh rate as Mutter's frame clock does. The loop
+wakes for that deadline. vblank-paced devices never meet the condition, so
+their pacing is unchanged; the compositor logs `flips without waiting for
+vblank` once when the cap is applied.
 
 ## Event sources
 
@@ -83,6 +85,7 @@ meet the condition, so their pacing is unchanged; the compositor logs
 | Idle-blank file, wallpaper drop | inotify on `XDG_RUNTIME_DIR` (`wake::file_watch`); each file is read again only after a change there. Not watched when the state document is written there; then both are read every tick |
 | Wallpaper picture | inotify on the picture's directory, each symbolic link's on the way and the file itself, placed by the observation worker before it reads anything, which then waits on it (`wallpaper::SourceWatch`); one wake per change, then one observation |
 | `org.gnome.desktop.lockdown` `disable-lock-screen` | GSettings `changed` on an owned GIO thread (`lockdown_settings`), then the `wake::Wake` ping; no `gsettings` process |
+| The lock shortcut (`screensaver`, `screensaver-static`) | GSettings `changed` on an owned GIO thread (`lock_shortcut`), then the `wake::Wake` ping |
 | X11 window icons | `PropertyNotify` for `_NET_WM_ICON` and `WM_HINTS` on the icon worker's own X connection (`x11_icons`), then the `wake::Wake` ping; the worker is told of the windows only when they change |
 | Worker threads: IdleMonitor registrations, `org.gnome.SessionManager` inhibitors (taken, released or their owner gone), Orca watchers and departures, wallpaper identity/decode/card and source watch, Night Light, focus policy and tablet settings, IME address probe, PAM, logind sleep | One per-runtime coalesced `wake::Wake` ping; completion wakes fire after the result is published, including on unwind |
 | KMS presentation | DRM page-flip source |

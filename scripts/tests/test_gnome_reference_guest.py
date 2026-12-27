@@ -34,11 +34,11 @@ NONCE = 'a' * 32
 
 class Arguments(unittest.TestCase):
     def test_all_fixed_operations_and_finite_local_budget(self):
-        for op in ('admit', 'prepare', 'observe', 'stop', 'file', 'overview'):
+        for op in ('admit', 'prepare', 'observe', 'stop', 'file', 'overview', 'hw-cursor'):
             value = {'budget_s': 25}
             if op != 'file':
                 value['profile'] = 'gnome'
-            if op != 'admit':
+            if op not in ('admit', 'hw-cursor'):
                 value['nonce'] = NONCE
             if op == 'file':
                 value['name'] = 'snapshot.json'
@@ -60,6 +60,10 @@ class Arguments(unittest.TestCase):
             GUEST.payload('overview', {**base, 'budget_s': 26})
         with self.assertRaises(ValueError):
             GUEST.payload('overview', {'profile': 'gnome', 'budget_s': 25})
+        with self.assertRaises(ValueError):
+            GUEST.payload('hw-cursor', {'profile': 'tuna', 'budget_s': 26})
+        with self.assertRaises(ValueError):
+            GUEST.payload('hw-cursor', {'profile': 'tuna', 'nonce': NONCE})
 
     def test_no_override_exec_alias_path_or_nonce_coercion(self):
         for extra in ('command', 'env', 'client_name', 'unsafeEval', 'TUNA_STATE', 'WAYLAND_DEBUG'):
@@ -322,9 +326,12 @@ class RealProcess(unittest.TestCase):
                 GUEST.same_process(dict(actual, **{key: value}), actual)
 
     def test_session_selector_matches_actual_unfiltered_logind_properties(self):
-        listed = subprocess.run(['/usr/bin/loginctl', 'list-sessions', '--no-legend', '--no-pager'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=3)
+        try:
+            listed = subprocess.run(['/usr/bin/loginctl', 'list-sessions', '--no-legend', '--no-pager'],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            self.skipTest('host logind did not answer; installed native admission remains mandatory')
         if listed.returncode or not listed.stdout.strip():
             self.skipTest('no actual host logind session; installed native admission remains mandatory')
         expected = {}
@@ -659,6 +666,19 @@ class OverviewState(unittest.TestCase):
             GUEST.main()
             state.assert_called_once()
             self.assertEqual(state.call_args.args[0]['nonce'], NONCE)
+            claim.assert_not_called()
+
+    def test_main_dispatches_hw_cursor_without_claim(self):
+        reported = {'flag': '1', 'pid': 7, 'threads': ['tuna-compositor', 'tuna-input'], 'log': ''}
+        argv = ['tuna-vm-gnome-reference', 'hw-cursor',
+                json.dumps({'profile': 'tuna', 'budget_s': 20})]
+        with mock.patch.object(GUEST.sys, 'argv', argv), \
+             mock.patch('os.geteuid', return_value=0), \
+             mock.patch.object(GUEST, 'hw_cursor_state', return_value=reported) as state, \
+             mock.patch.object(GUEST, 'load_claim') as claim:
+            GUEST.main()
+            state.assert_called_once()
+            self.assertEqual(state.call_args.args[0], {'profile': 'tuna', 'budget_s': 20})
             claim.assert_not_called()
 
 
@@ -2107,6 +2127,9 @@ class AdmissionGreeterTeardown(unittest.TestCase):
         self.assertTrue(admitted['ready'], admitted.get('missing'))
         self.assertEqual(admitted['gdm']['greeters'], [])
         self.assertEqual(environment, {'WAYLAND_DISPLAY': 'wayland-0'})
+
+
+from test_overview_motion_reference import OverviewMotionReference  # noqa: F401  (P-AN-07 validator, #1748; run by the check job through this file)
 
 
 if __name__ == '__main__':

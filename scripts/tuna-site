@@ -14,7 +14,7 @@ artifact is never an error: the page section that needs it says that no
 current capture exists.
 
 `build` writes a static site to --out from DIR, the committed docs
-(docs/parity-ledger.md, docs/gnome-parity.md, committed reference images)
+(docs/parity/, docs/gnome-parity.md, committed reference images)
 and site/ (style sheet and script). Image pairs are measured as
 scripts/lib/tuna-parity-compare.py measures them: the mean channel
 difference and the share of pixels off by more than 24 levels. Pillow is
@@ -23,6 +23,7 @@ needed only when there are images to measure. See docs/site.md.
 import argparse
 import datetime
 import fnmatch
+import functools
 import html
 import json
 import math
@@ -35,6 +36,9 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import parity_ledger  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "tuna-os/tuna-desktop"
@@ -191,20 +195,79 @@ def from_main(run, repo):
             and run.get("head_branch") == "main" and run.get("event") in MAIN_EVENTS)
 
 
-def newest_artifact(get, repo, workflow, name, runs=20):
+def listed(get, path, key):
+    """Yield the rows under KEY of every page of the listing PATH, lazily.
+
+    Ten pages of 100 are all the API serves of a filtered run listing, so a
+    caller that may need more runs splits its search (run_windows).
+    """
+    for page in range(1, 11):
+        rows = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}").get(key, [])
+        yield from rows
+        if len(rows) < 100:
+            return
+
+
+# The API requests one fetch may spend searching one workflow's runs. Listing
+# a run's artifacts takes one or more, and GITHUB_TOKEN's 1000 an hour are
+# shared with the repository's other workflows.
+MAX_SEARCH_REQUESTS = 300
+
+
+class SearchCapped(Exception):
+    """A search needed more than MAX_SEARCH_REQUESTS requests."""
+
+
+def capped(get):
+    """GET, answering a repeated path from memory and at most MAX_SEARCH_REQUESTS others."""
+    spent = 0
+
+    @functools.cache
+    def limited(path):
+        nonlocal spent
+        if spent >= MAX_SEARCH_REQUESTS:
+            raise SearchCapped
+        spent += 1
+        return get(path)
+    return limited
+
+
+def run_windows(today=None):
+    """The `created` filters that cover every run still holding artifacts, newest first.
+
+    Runs created over 120 days ago hold nothing: an artifact is kept 90 days
+    at most, and a run can be re-run for 30. One search serves 1000 runs, so
+    each covers seven days: main has had 70 merges in a day.
+    """
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    oldest = today - datetime.timedelta(days=120)
+    since = today - datetime.timedelta(days=6)
+    windows = [f"%3E%3D{since}"]
+    while since > oldest:
+        until = since - datetime.timedelta(days=1)
+        since = max(oldest, until - datetime.timedelta(days=6))
+        windows.append(f"{since}..{until}")
+    return windows
+
+
+def newest_artifact(get, repo, workflow, name, windows=None):
     """The newest successful main run of WORKFLOW holding unexpired NAME.
 
     GET(path) returns decoded JSON. Returns (run, artifact) or (None, None).
+    Reads as many pages of runs as it takes: light pushes and the nightlies
+    ci.yml skips succeed without artifacts, and any number of them can
+    follow the run that holds NAME. WINDOWS are the `created` filters to
+    search, newest first; by default all of run_windows().
     """
-    listing = get(f"repos/{repo}/actions/workflows/{workflow}/runs"
-                  f"?branch=main&status=success&per_page={runs}")
-    for run in listing.get("workflow_runs", []):
-        if not from_main(run, repo):
-            continue
-        artifacts = get(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100&name={name}")
-        for artifact in artifacts.get("artifacts", []):
-            if artifact.get("name") == name and not artifact.get("expired"):
-                return run, artifact
+    for created in windows or run_windows():
+        for run in listed(get, f"repos/{repo}/actions/workflows/{workflow}/runs"
+                               f"?branch=main&status=success&created={created}", "workflow_runs"):
+            if not from_main(run, repo):
+                continue
+            # Not filtered by name, so that fetch's searches share the answer.
+            for artifact in listed(get, f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts"):
+                if artifact.get("name") == name and not artifact.get("expired"):
+                    return run, artifact
     return None, None
 
 
@@ -251,31 +314,45 @@ def source_record(workflow, run, artifact):
     }
 
 
-def fetch(out, repo, token, get=None, fetch_zip=None):
+def fetch(out, repo, token, get=None, fetch_zip=None, today=None):
     """Fetch every artifact in ARTIFACTS into OUT; never raises for a missing one."""
     get = get or (lambda path: api_json(path, token))
+    # Searches of one workflow read the same runs, so they share answers and a
+    # cap. Another workflow's cap is its own: ci.yml's many runs cannot use up
+    # the search for the performance artifact.
+    searches = {workflow: capped(get) for workflow, _, _ in ARTIFACTS.values()}
     fetch_zip = fetch_zip or (lambda artifact, path: download(
         f"{API}/repos/{repo}/actions/artifacts/{artifact['id']}/zip", token, path))
     out.mkdir(parents=True, exist_ok=True)
     sources = {}
-    for key, (workflow, name, globs) in ARTIFACTS.items():
-        try:
-            run, artifact = newest_artifact(get, repo, workflow, name)
-            if run is None:
-                sources[key] = {"workflow": workflow, "artifact": name,
-                                "missing": "no successful main run still holds it"}
+    # One window at a time for every artifact, so that the search for a missing
+    # one cannot spend the requests that fetch what newer runs still hold.
+    for created in run_windows(today):
+        for key, (workflow, name, globs) in ARTIFACTS.items():
+            if key in sources:
                 continue
-            with tempfile.TemporaryDirectory() as tmp:
-                archive = Path(tmp) / "artifact.zip"
-                fetch_zip(artifact, archive)
-                dest = out / key
-                shutil.rmtree(dest, ignore_errors=True)
-                members = extract_members(archive, globs, dest)
-            record = source_record(workflow, run, artifact)
-            record["members"] = members
-            sources[key] = record
-        except (urllib.error.URLError, OSError, zipfile.BadZipFile, KeyError, ValueError) as error:
-            sources[key] = {"workflow": workflow, "artifact": name, "missing": f"fetch failed: {error}"}
+            try:
+                run, artifact = newest_artifact(searches[workflow], repo, workflow, name, [created])
+                if run is None:
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    archive = Path(tmp) / "artifact.zip"
+                    fetch_zip(artifact, archive)
+                    dest = out / key
+                    shutil.rmtree(dest, ignore_errors=True)
+                    members = extract_members(archive, globs, dest)
+                record = source_record(workflow, run, artifact)
+                record["members"] = members
+                sources[key] = record
+            except SearchCapped:
+                sources[key] = {"workflow": workflow, "artifact": name, "capped": True,
+                                "missing": f"search stopped after {MAX_SEARCH_REQUESTS} API requests; "
+                                           "an older run may still hold it"}
+            except (urllib.error.URLError, OSError, zipfile.BadZipFile, KeyError, ValueError) as error:
+                sources[key] = {"workflow": workflow, "artifact": name, "missing": f"fetch failed: {error}"}
+    for key, (workflow, name, _) in ARTIFACTS.items():
+        sources.setdefault(key, {"workflow": workflow, "artifact": name,
+                                 "missing": "no successful main run still holds it"})
         print(f"{key}: {sources[key].get('missing') or sources[key]['run_url']}", file=sys.stderr)
     (out / "sources.json").write_text(json.dumps(sources, indent=1, sort_keys=True) + "\n")
     return sources
@@ -329,17 +406,13 @@ def markdown_tables(text):
     return tables
 
 
-def ledger_rows(text):
+def ledger_rows(ledger):
+    """The numbered rows of the parity ledger, each with its area."""
     rows = []
-    for heading, header, body in markdown_tables(text):
-        if not header or header[0] != "ID":
-            continue
-        for line, cells in body:
-            match = re.fullmatch(r"P-([A-Z0-9]+)-\d+", cells[0])
-            if not match or len(cells) < 3:
-                continue
-            rows.append({"id": cells[0], "area": match.group(1), "behavior": cells[1],
-                         "status": cells[2], "line": line})
+    for row in ledger:
+        match = re.fullmatch(r"P-([A-Z0-9]+)-\d+", row["id"])
+        if match:
+            rows.append({"id": row["id"], "area": match.group(1), "behavior": row["behavior"], "status": row["status"]})
     return rows
 
 
@@ -881,11 +954,10 @@ def render_different(ctx):
         "every reconnect, and a slow shell disconnected rather than waited for "
         f"({doc('docs/adr/0002-shell-control-ipc-envelope.md', 'ADR 0002')}, "
         f"{doc('crates/shell-control-schema/src/lib.rs', 'crates/shell-control-schema')}).</p>"
-        "<p>The package installs eight executables: <code>tuna-session</code>, <code>tuna-compositor</code>, "
+        "<p>The package installs seven executables: <code>tuna-session</code>, <code>tuna-compositor</code>, "
         "<code>tuna-shell-gtk</code>, the IBus bridge <code>tuna-ibus-bridge</code>, the X11 title-bar helper "
-        "<code>tuna-x11-frames</code>, the single-use SVG wallpaper decoder <code>tuna-wallpaper-svg</code>, the "
-        "login screen <code>tuna-greeter</code>, and <code>tuna-shell-host</code>, the older software-drawn shell "
-        f"kept as a fallback ({doc('packaging/arch/PKGBUILD', 'PKGBUILD')}). At the login screen GDM's daemon runs "
+        "<code>tuna-x11-frames</code>, the single-use SVG wallpaper decoder <code>tuna-wallpaper-svg</code>, and the "
+        f"login screen <code>tuna-greeter</code> ({doc('packaging/arch/PKGBUILD', 'PKGBUILD')}). At the login screen GDM's daemon runs "
         "<code>tuna-compositor --greeter</code> with <code>tuna-greeter</code>, Tuna's own GTK 4 login screen, in "
         "place of GNOME Shell's greeter; TunaOS images enable it and packages ship it inactive "
         f"({doc('docs/greeter.md', 'greeter.md')}, {gh(1164)}).</p>")
@@ -932,7 +1004,7 @@ def render_different(ctx):
         "halves too, and Super+Shift+T turns the workspace into niri's strip of columns: Super+R steps a column "
         "through 1/3, 1/2 and 2/3 of the screen, Super+Left and Super+Right move along the strip, and the view "
         "scrolls the least that shows the focused column whole. Ledger row "
-        f'<a href="{BLOB}/docs/parity-ledger.md">P-WM-07</a> passes in the nested session; '
+        f'<a href="{BLOB}/docs/parity/P-WM-07.md">P-WM-07</a> passes in the nested session; '
         f"{doc('docs/niri-parity.md', 'niri-parity.md')} measures it against niri 26.04. "
         + (f"Clip: the CI tour on the Marlin VM, driven by QMP key presses ({origin}). " if origin else "")
         + "GNOME frame: the paired benchmark's desktop.</p>")
@@ -1021,7 +1093,7 @@ COMPARISON = [
     ("Colour",
      "colord ICC profiles, the Wayland colour-management protocol, HDR",
      "colord device profiles and calibration as Mutter does them; wp_color_manager_v1 and HDR not yet (#867)",
-     "docs/parity-ledger.md"),
+     "docs/parity/P-DS-03.md"),
     ("Hardware",
      "Production on physical GPUs",
      "DRM/KMS tested on virtual KMS and Marlin VMs; physical-GPU qualification still open",
@@ -1089,7 +1161,7 @@ SOURCES = [
     ("docs/perf/README.md", "Paired benchmark method and metric definitions"),
     (OCT4_DIR, "The 2026-10-04 paired baseline"),
     ("docs/parity-ledger.md", "Parity ledger"),
-    ("packaging/arch/PKGBUILD", "Package contents: the eight executables"),
+    ("packaging/arch/PKGBUILD", "Package contents: the executables"),
     ("site/media/shell-crash.json", "Record of the shell-crash recording"),
     ("site/media/scroll-tiling.json", "Provenance of the scroll-mode clip"),
 ]
@@ -1306,13 +1378,13 @@ def render_ledger(ctx):
     areas, totals = ctx["ledger"]
     if not rows:
         return section("ledger", "Parity ledger", "Capability by capability against GNOME 51.",
-                       missing("docs/parity-ledger.md has no rows"))
+                       missing("docs/parity has no rows"))
     head = "".join(f'<th scope="col">{e(s)}</th>' for s in STATUSES)
     body = []
     for area, counts in areas:
         cells = "".join(f"<td>{counts.get(s, 0) or ''}</td>" for s in STATUSES)
         items = "".join(
-            f'<li><a href="{BLOB}/docs/parity-ledger.md?plain=1#L{r["line"]}"><code>{e(r["id"])}</code></a> '
+            f'<li><a href="{BLOB}/docs/parity/{r["id"]}.md"><code>{e(r["id"])}</code></a> '
             f'<span class="badge st-{re.sub(r"[^a-z]+", "-", r["status"]).strip("-")}">{e(r["status"])}</span> '
             f'{e(re.sub(r"`", "", r["behavior"]))}</li>'
             for r in rows if r["area"] == area)
@@ -1320,7 +1392,7 @@ def render_ledger(ctx):
                     f'</details></th><td class="stack-cell">{svg_stack(counts)}</td>{cells}<td>{sum(counts.values())}</td></tr>')
     total_cells = "".join(f"<td>{totals.get(s, 0)}</td>" for s in STATUSES)
     legend = "".join(f'<span class="badge st-{re.sub(r"[^a-z]+", "-", s).strip("-")}">{e(s)}</span> ' for s in STATUSES)
-    lead = (f'Every GNOME 51 behavior in scope is a row of <a href="{BLOB}/docs/parity-ledger.md">docs/parity-ledger.md</a>. '
+    lead = (f'Every GNOME 51 behavior in scope is a row of the <a href="{BLOB}/docs/parity-ledger.md">parity ledger</a>. '
             "A row passes only when it cites tests CI runs and passes; <code>pass (nested)</code> means proven in the nested "
             "session but not yet on the installed image. Open an area to reach each row.")
     table = (f'<p class="legend">{legend}</p><div class="table-scroll"><table class="ledger"><thead><tr><th scope="col">Area</th>'
@@ -1482,7 +1554,7 @@ def build(data, out, built=None):
         except OSError:
             return ""
 
-    rows = ledger_rows(read("docs/parity-ledger.md"))
+    rows = ledger_rows(parity_ledger.load(ROOT / parity_ledger.DIRECTORY)[0])
     ctx = {
         "sources": sources,
         "pairs": pairs,

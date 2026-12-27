@@ -26,6 +26,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Service {
     DisplayConfig,
+    /// `org.gnome.Mutter.X11` (gsd-xsettings' `UiScalingFactor`, #1841).
+    MutterX11,
     IdleMonitor,
     /// `org.freedesktop.a11y.Manager` (Mutter's `MetaA11yManager`), the
     /// screen reader's key events.
@@ -42,11 +44,18 @@ pub enum Service {
     SessionManager,
     /// `tuna-ibus-bridge` and the IBus daemon it starts.
     IbusBridge,
+    /// `org.tuna.Shell.ClipboardHistory` (#1651).
+    ClipboardHistory,
+    /// `org.tuna.Shell.Strip` (#2014).
+    Strip,
+    /// `org.tuna.Shell.Identity` (#3174), on the DRM backend only.
+    ShellIdentity,
 }
 
 impl Service {
-    pub const ALL: [Service; 13] = [
+    pub const ALL: [Service; 17] = [
         Service::DisplayConfig,
+        Service::MutterX11,
         Service::IdleMonitor,
         Service::KeyboardMonitor,
         Service::ServiceChannel,
@@ -59,12 +68,16 @@ impl Service {
         Service::SettingsDaemonColor,
         Service::SessionManager,
         Service::IbusBridge,
+        Service::ClipboardHistory,
+        Service::Strip,
+        Service::ShellIdentity,
     ];
 
     /// The bus name it owns, or the helper's name.
     pub fn name(self) -> &'static str {
         match self {
             Service::DisplayConfig => "org.gnome.Mutter.DisplayConfig",
+            Service::MutterX11 => "org.gnome.Mutter.X11",
             Service::IdleMonitor => "org.gnome.Mutter.IdleMonitor",
             Service::KeyboardMonitor => "org.freedesktop.a11y.Manager",
             Service::ServiceChannel => "org.gnome.Mutter.ServiceChannel",
@@ -77,6 +90,9 @@ impl Service {
             Service::SettingsDaemonColor => "org.gnome.SettingsDaemon.Color",
             Service::SessionManager => "org.gnome.SessionManager",
             Service::IbusBridge => "tuna-ibus-bridge",
+            Service::ClipboardHistory => "org.tuna.Shell.ClipboardHistory",
+            Service::Strip => crate::strip_dbus::NAME,
+            Service::ShellIdentity => crate::shell_identity_dbus::NAME,
         }
     }
 
@@ -90,6 +106,7 @@ impl Service {
     fn refusal(self) -> Option<&'static str> {
         match self {
             Service::DisplayConfig
+            | Service::MutterX11
             | Service::IdleMonitor
             | Service::KeyboardMonitor
             | Service::ServiceChannel
@@ -102,6 +119,9 @@ impl Service {
             Service::SettingsDaemonColor => Some("GDM's login session runs no colour plugin"),
             Service::SessionManager => Some("gnome-session owns it"),
             Service::IbusBridge => Some("the login screen's input sources are XKB layouts"),
+            Service::ClipboardHistory => Some("clipboard history is off on the login screen"),
+            Service::Strip => Some("the login screen has no windows to script"),
+            Service::ShellIdentity => Some("the login screen changes no shares"),
         }
     }
 }
@@ -141,6 +161,7 @@ mod tests {
             running,
             [
                 "org.gnome.Mutter.DisplayConfig",
+                "org.gnome.Mutter.X11",
                 "org.gnome.Mutter.IdleMonitor",
                 "org.freedesktop.a11y.Manager",
                 "org.gnome.Mutter.ServiceChannel",
@@ -156,6 +177,9 @@ mod tests {
             Service::SettingsDaemonColor,
             Service::SessionManager,
             Service::IbusBridge,
+            Service::ClipboardHistory,
+            Service::Strip,
+            Service::ShellIdentity,
         ] {
             assert!(!refused.runs(true), "{refused:?}");
         }

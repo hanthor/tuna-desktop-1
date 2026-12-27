@@ -12,6 +12,8 @@ A11Y_RESTART_TO=""
 # watches (tuna_shell_control::layer_namespaces).
 WINDOW_MENU_LAYER=tuna-window-menu
 BANNERS_LAYER=tuna-shell-banners
+# The dialog G-A11Y-HIGH-CONTRAST opens (run_dialog.rs).
+RUN_DIALOG_LAYER=tuna-run-dialog
 
 # "x,y,w,h" of the first showing node named $2 with role $3 in dump $1:
 # a panel control's focusable pill. The panel is the top layer, so window
@@ -53,7 +55,7 @@ a11y_focus_ring_proof() {
     xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
     cstate '(.overview_open | not) and (.locked | not)' "desktop for panel focus" ||
         fail G-FOCUS-RING "the overview or lock screen was still up"
-    gsettings reset "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY"
+    tuna_gsettings_reset "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY"
     # Nothing from an earlier stage may still be lit.
     sleep 4
     a11y_focus_dump start
@@ -74,7 +76,7 @@ a11y_focus_ring_proof() {
         fail G-FOCUS-RING-TIMEOUT "the default focus indication did not clear after about 3 s"
 
     # Two seconds: shorter than the toolkit timer, on the next control.
-    gsettings set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 2
+    tuna_gsettings_set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 2
     sleep 0.5
     a11y_focus_timeline two 4 Tab "act=$act" "clock=$clock"
     a11y_focus_dump two
@@ -91,7 +93,7 @@ a11y_focus_ring_proof() {
     pass G-FOCUS-RING "real Ctrl+Alt+Tab and Tab light GNOME's 17% focus fill on exactly the focused panel control"
 
     # Five seconds: outlives the toolkit's own three-second timer.
-    gsettings set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 5
+    tuna_gsettings_set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 5
     sleep 0.5
     a11y_focus_timeline five 7 shift+Tab "act=$act" "clock=$clock"
     a11y_focus_dump five
@@ -103,7 +105,7 @@ a11y_focus_ring_proof() {
         fail G-FOCUS-RING-TIMEOUT "a 5 s timeout did not keep the indication past the toolkit's 3 s"
 
     # Zero: forever.
-    gsettings set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 0
+    tuna_gsettings_set "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY" 0
     sleep 0.5
     a11y_focus_timeline forever 8 Tab "act=$act" "clock=$clock"
     a11y_focus_check forever clock '.lit_from != null and .lit_from <= 0.8' ||
@@ -115,7 +117,7 @@ a11y_focus_ring_proof() {
         fail G-FOCUS-RING "Tab did not move focus to the clock"
     xdotool key Escape
     sleep 1
-    gsettings reset "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY"
+    tuna_gsettings_reset "$A11Y_INTERFACE" "$A11Y_FOCUS_KEY"
     pass G-FOCUS-RING-TIMEOUT "keyboard-focus-visible-timeout clears a real key's indication at 3 s by default, 2 s and 5 s when set, never at 0, with focus kept"
 }
 
@@ -162,9 +164,146 @@ a11y_indicator_wait() {
 }
 
 a11y_shell_pid() {
-    _pid="$(pgrep -P "$COMPOSITOR_PID" -x tuna-shell-gtk || true)"
+    # A Nix package's shell runs as .tuna-shell-gtk-wrapped, cut to 15 bytes.
+    _pid="$(pgrep -P "$COMPOSITOR_PID" -x '\.?tuna-shell-gtk' || true)"
     case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
     echo "$_pid"
+}
+
+# G-A11Y-HIGH-CONTRAST: the open surface's frames with high-contrast off, on
+# and off again (high-contrast-$1-{off,on,again}.png), the shell running on.
+# $2, if given, runs while the key is on.
+a11y_high_contrast_frames() {
+    scrot -o "$ARTIFACTS/high-contrast-$1-off.png" >/dev/null
+    tuna_gsettings_set "$A11Y_INTERFACE" high-contrast true
+    # Past the menu's 400 ms background transition.
+    sleep 2
+    scrot -o "$ARTIFACTS/high-contrast-$1-on.png" >/dev/null
+    ${2:-:}
+    tuna_gsettings_reset "$A11Y_INTERFACE" high-contrast
+    sleep 2
+    scrot -o "$ARTIFACTS/high-contrast-$1-again.png" >/dev/null
+}
+
+# Quick settings changes size with high contrast, so its buttons' bounds are
+# read again while the key is on (#2980).
+a11y_high_contrast_qs_on() {
+    a11y_focus_dump high-contrast-qs-on "$hc_shell" G-A11Y-HIGH-CONTRAST
+    cstate "$hc_popups == 1" "quick settings popup with high contrast" 10 ||
+        fail G-A11Y-HIGH-CONTRAST "high-contrast closed quick settings"
+    cp "$CSTATE" "$ARTIFACTS/high-contrast-qs-on-state.json"
+}
+
+# high-contrast restyles the shell's open surfaces live and reversibly, read
+# from pixels inside the accessible tree's rectangles: quick settings' system
+# buttons gain an outline on a darker menu, the Run a Command dialog's hint
+# gains contrast on a darker card, and the overview's dash gains an outline.
+a11y_high_contrast_proof() {
+    tuna_gsettings_reset "$A11Y_INTERFACE" high-contrast
+    # The pointer rests on the system indicators throughout, outside the
+    # menu, so no hover differs between the frames.
+    xdotool mousemove --window "$WID" $((WIDTH - 50)) 16
+    # No focus indication from an earlier stage's keys may still be lit.
+    sleep 4
+    cstate '(.overview_open | not) and (.locked | not)' "desktop for high contrast" ||
+        fail G-A11Y-HIGH-CONTRAST "the overview or lock screen was still up"
+    hc_shell="$(a11y_shell_pid)" || fail G-A11Y-HIGH-CONTRAST "expected exactly one owned shell"
+    hc_popups='[.layers[].popups[]?] | length'
+    xdotool click 1
+    cstate "$hc_popups == 1" "quick settings popup" 10 ||
+        fail G-A11Y-HIGH-CONTRAST "a click on the system indicators opened no menu"
+    sleep 2
+    a11y_focus_dump high-contrast-qs "$hc_shell" G-A11Y-HIGH-CONTRAST
+    cp "$CSTATE" "$ARTIFACTS/high-contrast-qs-state.json"
+    a11y_high_contrast_frames qs a11y_high_contrast_qs_on
+    "$PY" "$ROOT/scripts/lib/tuna-high-contrast-check.py" controls \
+        "$ARTIFACTS/a11y-focus-high-contrast-qs.json" "$ARTIFACTS/high-contrast-qs-state.json" \
+        "$ARTIFACTS/a11y-focus-high-contrast-qs-on.json" "$ARTIFACTS/high-contrast-qs-on-state.json" \
+        "$ARTIFACTS/high-contrast-qs-off.png" "$ARTIFACTS/high-contrast-qs-on.png" \
+        "$ARTIFACTS/high-contrast-qs-again.png" "Settings" "Lock Screen" >&2 ||
+        fail G-A11Y-HIGH-CONTRAST "high-contrast did not outline quick settings' buttons live, or did not go away again"
+    xdotool key Escape
+    cstate "$hc_popups == 0" "quick settings closed" 10 ||
+        fail G-A11Y-HIGH-CONTRAST "Escape did not close quick settings"
+
+    xdotool key alt+F2
+    a11y_layer "$RUN_DIALOG_LAYER" "" || fail G-A11Y-HIGH-CONTRAST "Alt+F2 opened no dialog"
+    sleep 1.5
+    a11y_focus_dump high-contrast-dialog "$hc_shell" G-A11Y-HIGH-CONTRAST
+    a11y_high_contrast_frames dialog
+    "$PY" "$ROOT/scripts/lib/tuna-high-contrast-check.py" text \
+        "$ARTIFACTS/a11y-focus-high-contrast-dialog.json" \
+        "$ARTIFACTS/high-contrast-dialog-off.png" "$ARTIFACTS/high-contrast-dialog-on.png" \
+        "$ARTIFACTS/high-contrast-dialog-again.png" "Press ESC to close" >&2 ||
+        fail G-A11Y-HIGH-CONTRAST "high-contrast did not raise the Run a Command dialog's contrast live, or did not go away again"
+    xdotool key Escape
+    a11y_layer "$RUN_DIALOG_LAYER" " | not" || fail G-A11Y-HIGH-CONTRAST "Escape did not close the dialog"
+
+    xdotool key Super_L
+    cstate '.overview_open and .overview_progress == 1' "overview for high contrast" 10 ||
+        fail G-A11Y-HIGH-CONTRAST "Super opened no overview"
+    sleep 1.5
+    cp "$CSTATE" "$ARTIFACTS/high-contrast-overview-state.json"
+    a11y_high_contrast_frames overview
+    "$PY" "$ROOT/scripts/lib/tuna-high-contrast-check.py" dash \
+        "$ARTIFACTS/high-contrast-overview-state.json" \
+        "$ARTIFACTS/high-contrast-overview-off.png" "$ARTIFACTS/high-contrast-overview-on.png" \
+        "$ARTIFACTS/high-contrast-overview-again.png" >&2 ||
+        fail G-A11Y-HIGH-CONTRAST "high-contrast did not outline the overview's dash live, or did not go away again"
+    xdotool key Super_L
+    cstate '(.overview_open | not) and .overview_progress == 0' "overview closed after high contrast" 10 ||
+        fail G-A11Y-HIGH-CONTRAST "Super did not close the overview"
+    [ "$(a11y_shell_pid || true)" = "$hc_shell" ] ||
+        fail G-A11Y-HIGH-CONTRAST "the shell restarted while high-contrast was switched"
+    pass G-A11Y-HIGH-CONTRAST "high-contrast live outlines quick settings' buttons on a darker menu, raises the Run a Command dialog's text contrast and outlines the overview's dash; off again, all look as before"
+}
+
+# Every exit from G-A11Y-TEXT-SIZE with the key changed goes through here.
+a11y_text_size_fail() {
+    tuna_gsettings_reset org.gnome.desktop.interface text-scaling-factor
+    fail G-A11Y-TEXT-SIZE "$1"
+}
+
+# The height and width the accessible tree gives the open dialog's hint.
+# $1 label of the dump. The dump tool reports its node count on stdout,
+# which must not become part of the size.
+a11y_text_size_read() {
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-focus-text-size-$1.json" 20 \
+        --pid "$text_shell" >&2 || return 1
+    jq -er '[.[] | select(.name == "Press ESC to close" and .showing and .bounds != null)][0].bounds
+        | select(. != null) | "\(.[2]) \(.[3])"' "$ARTIFACTS/a11y-focus-text-size-$1.json"
+}
+
+# Large Text reaches an open shell dialog live: the Run a Command dialog,
+# opened with real keys, at text-scaling-factor 1.0, 1.5 and reset.
+a11y_text_size_proof() {
+    tuna_gsettings_reset org.gnome.desktop.interface text-scaling-factor
+    cstate '(.overview_open | not) and (.locked | not)' "desktop for text size" ||
+        fail G-A11Y-TEXT-SIZE "the overview or lock screen was still up"
+    text_shell="$(a11y_shell_pid)" || fail G-A11Y-TEXT-SIZE "expected exactly one owned shell"
+    xdotool key alt+F2
+    a11y_layer "$RUN_DIALOG_LAYER" "" || fail G-A11Y-TEXT-SIZE "Alt+F2 opened no dialog"
+    sleep 1.5
+    text_before="$(a11y_text_size_read before)" || fail G-A11Y-TEXT-SIZE "no hint in the open dialog"
+    tuna_gsettings_set org.gnome.desktop.interface text-scaling-factor 1.5
+    sleep 2
+    text_large="$(a11y_text_size_read large)" || a11y_text_size_fail "no hint at text 1.5"
+    scrot -o "$ARTIFACTS/text-size-large.png" >/dev/null || a11y_text_size_fail "no frame at text 1.5"
+    tuna_gsettings_reset org.gnome.desktop.interface text-scaling-factor
+    sleep 2
+    text_again="$(a11y_text_size_read again)" || fail G-A11Y-TEXT-SIZE "no hint after the reset"
+    # The line is half as high again, give or take hinting: at least a
+    # quarter higher. Its width may be the card's, so it only must not shrink.
+    echo "$text_before $text_large" |
+        awk '{ exit !($3 >= $1 && $4 * 4 >= $2 * 5) }' ||
+        fail G-A11Y-TEXT-SIZE "the open dialog's text did not grow at 1.5 ($text_before then $text_large)"
+    [ "$text_again" = "$text_before" ] ||
+        fail G-A11Y-TEXT-SIZE "the reset did not restore the text ($text_before then $text_again)"
+    xdotool key Escape
+    a11y_layer "$RUN_DIALOG_LAYER" " | not" || fail G-A11Y-TEXT-SIZE "Escape did not close the dialog"
+    [ "$(a11y_shell_pid || true)" = "$text_shell" ] ||
+        fail G-A11Y-TEXT-SIZE "the shell restarted while the text size was switched"
+    pass G-A11Y-TEXT-SIZE "the open Run a Command dialog's text grows live at text-scaling-factor 1.5 ($text_before to $text_large) and returns on reset"
 }
 
 # The accessibility menu across one deliberate shell restart: a row
@@ -173,20 +312,20 @@ a11y_shell_pid() {
 a11y_menu_restart_proof() {
     xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
     # The ten rows' features off: the indicator then shows only on request.
-    gsettings reset "$A11Y_INTERFACE" high-contrast
+    tuna_gsettings_reset "$A11Y_INTERFACE" high-contrast
     for _key in screen-magnifier-enabled screen-reader-enabled screen-keyboard-enabled; do
-        gsettings reset org.gnome.desktop.a11y.applications "$_key"
+        tuna_gsettings_reset org.gnome.desktop.a11y.applications "$_key"
     done
     for _key in stickykeys-enable slowkeys-enable bouncekeys-enable mousekeys-enable; do
-        gsettings reset org.gnome.desktop.a11y.keyboard "$_key"
+        tuna_gsettings_reset org.gnome.desktop.a11y.keyboard "$_key"
     done
-    gsettings reset org.gnome.desktop.interface text-scaling-factor
-    gsettings reset org.gnome.desktop.a11y always-show-universal-access-status
-    gsettings reset org.gnome.desktop.wm.preferences visual-bell
+    tuna_gsettings_reset org.gnome.desktop.interface text-scaling-factor
+    tuna_gsettings_reset org.gnome.desktop.a11y always-show-universal-access-status
+    tuna_gsettings_reset org.gnome.desktop.wm.preferences visual-bell
     old_shell="$(a11y_shell_pid)" || fail G-A11Y-MENU-RESTART "expected exactly one owned shell"
     a11y_indicator_wait hidden off "$old_shell" ||
         fail G-A11Y-MENU-RESTART "the indicator showed with nothing enabled and always-show off"
-    gsettings set org.gnome.desktop.a11y always-show-universal-access-status true
+    tuna_gsettings_set org.gnome.desktop.a11y always-show-universal-access-status true
     a11y_indicator_wait showing always "$old_shell" ||
         fail G-A11Y-MENU-RESTART "always-show-universal-access-status did not show the indicator"
     a11y_menu_open "Visual Alerts" before "$old_shell"
@@ -196,7 +335,7 @@ a11y_menu_restart_proof() {
     sleep 0.5
     xdotool key Escape
     sleep 0.5
-    gsettings set org.gnome.desktop.a11y always-show-universal-access-status false
+    tuna_gsettings_set org.gnome.desktop.a11y always-show-universal-access-status false
     sleep 1
     a11y_indicator_wait showing active "$old_shell" ||
         fail G-A11Y-MENU-RESTART "an enabled feature did not keep the indicator up"
@@ -339,10 +478,28 @@ shell_stable_gate() {
         [ "$shell_allowed" = 1 ] ||
             fail G-SHELL-STABLE "the deliberate accessibility-menu restart logged $shell_allowed shell exits, not one"
     fi
+    if [ -n "${QS_RESTART_TO:-}" ]; then
+        qs_shell_exits="$(tail -c +"$((QS_RESTART_FROM + 1))" "$LOG" |
+            head -c "$((QS_RESTART_TO - QS_RESTART_FROM))" | grep -c ShellExited || true)"
+        [ "$qs_shell_exits" = 1 ] ||
+            fail G-SHELL-STABLE "the deliberate Quick Settings restart logged $qs_shell_exits shell exits, not one"
+        shell_allowed=$((shell_allowed + qs_shell_exits))
+    fi
+    # G-EXTENSIONS-CRASH-GUARD's deliberate kill (#1900), or
+    # G-EXTENSION-BROKER-SHELL's in its own session (#1902).
+    if [ -n "${EXT_GUARD_TO:-}" ]; then
+        guard_exits="$(tail -c +"$((EXT_GUARD_FROM + 1))" "$LOG" |
+            head -c "$((EXT_GUARD_TO - EXT_GUARD_FROM))" | grep -c ShellExited || true)"
+        [ "$guard_exits" = 1 ] ||
+            fail G-SHELL-STABLE "the deliberate extension-gate restart logged $guard_exits shell exits, not one"
+        shell_allowed=$((shell_allowed + 1))
+    fi
+    # G-CLOUDDRIVE-SHARE-PROMPT-SERVICE's kills, in its own session.
+    shell_allowed=$((shell_allowed + ${SP_SHELL_RESTARTS:-0}))
     [ "$shell_exits" = "$shell_allowed" ] ||
         fail G-SHELL-STABLE "the shell exited during the journey: $((shell_exits - shell_allowed)) time(s) outside the deliberate restart"
-    if [ "$shell_allowed" = 1 ]; then
-        pass G-SHELL-STABLE "the shell never exited or restarted except the one deliberate accessibility-menu restart"
+    if [ "$shell_allowed" != 0 ]; then
+        pass G-SHELL-STABLE "the shell never exited or restarted except the $shell_allowed deliberate restart(s)"
     else
         pass G-SHELL-STABLE "the shell never exited or restarted"
     fi

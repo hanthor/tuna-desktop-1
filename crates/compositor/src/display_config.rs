@@ -309,6 +309,8 @@ pub struct MonitorState {
     /// Its privacy screen (#356); `None` without one, and then
     /// GetCurrentState omits `privacy-screen-state`.
     pub privacy_screen: Option<crate::privacy_screen::ScreenState>,
+    /// Switched off and offered for DRM lease (`meta_monitor_is_for_lease`).
+    pub for_lease: bool,
 }
 
 /// One logical monitor: a region of the desktop and the monitors
@@ -356,6 +358,22 @@ impl DisplayState {
         calculate_scale(&monitor.modes[mode], monitor.width_mm, monitor.height_mm)
     }
 
+    /// Mutter's `org.gnome.Mutter.X11` `UiScalingFactor` (#1841): the
+    /// integer factor X11 clients render at. Xwayland's screen is the
+    /// logical size times the ceiling of the largest monitor scale
+    /// (Mutter's xwayland-native-scaling sizes it by the ceil of the
+    /// max monitor scale), so every X11 client renders at that factor
+    /// and the compositor scales it down to the monitor; with no
+    /// logical monitor the factor is 1, as gsd-xsettings falls back to.
+    pub fn ui_scaling_factor(&self) -> i32 {
+        self.logical
+            .iter()
+            .map(|logical| logical.scale.ceil() as i32)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// The configuration in effect, as monitors.xml stores it.
     pub fn live_config(&self) -> MonitorsConfig {
         let spec_of = |connector: &str| {
@@ -392,6 +410,12 @@ impl DisplayState {
                 .monitors
                 .iter()
                 .filter(|m| m.current.is_none())
+                .map(|m| m.spec.clone())
+                .collect(),
+            for_lease: self
+                .monitors
+                .iter()
+                .filter(|m| m.current.is_none() && m.for_lease)
                 .map(|m| m.spec.clone())
                 .collect(),
         }
@@ -546,13 +570,16 @@ fn invalid(message: impl Into<String>) -> ApplyError {
 /// (`create_logical_monitor_config_from_variant` and
 /// `meta_verify_logical_monitor_config`), then the whole arrangement
 /// (`meta_verify_logical_monitor_config_list`). Monitors left out are
-/// disabled; at least one must stay on. Returns the configuration to
-/// apply, every mode resolved.
+/// disabled; at least one must stay on. `for_lease` (the
+/// `monitors-for-lease` property) must name disabled monitors only
+/// (`meta_verify_monitors_config`), which refuses an unknown one too.
+/// Returns the configuration to apply, every mode resolved.
 pub fn verify(
     state: &DisplayState,
     serial: u32,
     layout_mode: Option<u32>,
     requested: &[LogicalRequest],
+    for_lease: &[MonitorSpec],
 ) -> Result<MonitorsConfig, ApplyError> {
     if serial != state.serial {
         return Err(ApplyError::AccessDenied(
@@ -689,7 +716,15 @@ pub fn verify(
         .filter(|m| !seen.contains(&m.spec.connector.as_str()))
         .map(|m| m.spec.clone())
         .collect();
-    Ok(MonitorsConfig { logical, disabled })
+    let config = MonitorsConfig {
+        logical,
+        disabled,
+        for_lease: for_lease.to_vec(),
+    };
+    if !config.leases_only_disabled() {
+        return Err(invalid("For lease monitor must be explicitly disabled"));
+    }
+    Ok(config)
 }
 
 /// `meta_verify_logical_monitor_config_list`.
@@ -728,6 +763,8 @@ pub struct OutputLayout {
     pub connector: String,
     /// `None`: the output is off.
     pub enabled: Option<EnabledLayout>,
+    /// Off and offered for DRM lease.
+    pub for_lease: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -763,6 +800,7 @@ pub fn output_layouts(config: &MonitorsConfig) -> Vec<OutputLayout> {
                     primary: logical.primary,
                     mirror_of: if index == 0 { None } else { leader.clone() },
                 }),
+                for_lease: false,
             });
         }
     }
@@ -771,6 +809,7 @@ pub fn output_layouts(config: &MonitorsConfig) -> Vec<OutputLayout> {
             layouts.push(OutputLayout {
                 connector: spec.connector.clone(),
                 enabled: None,
+                for_lease: config.for_lease.contains(spec),
             });
         }
     }
@@ -888,6 +927,7 @@ pub fn startup_layouts(
         layouts.push(OutputLayout {
             connector: c.name.clone(),
             enabled: Some(enabled),
+            for_lease: false,
         });
     }
     let is_leader = |l: &OutputLayout| l.enabled.as_ref().is_some_and(|e| e.mirror_of.is_none());
@@ -986,6 +1026,7 @@ pub fn with_closed_panels_off(layouts: &mut Vec<OutputLayout>, closed: &[String]
         layouts.push(OutputLayout {
             connector: name.clone(),
             enabled: None,
+            for_lease: false,
         });
     }
 }
@@ -996,9 +1037,9 @@ pub fn with_closed_panels_off(layouts: &mut Vec<OutputLayout>, closed: &[String]
 /// monitors only and is never mistaken, once the lid opens, for one
 /// that switched the panel off on purpose.
 pub fn without_closed_panels(mut config: MonitorsConfig, closed: &[String]) -> MonitorsConfig {
-    config
-        .disabled
-        .retain(|spec| !closed.contains(&spec.connector));
+    let open = |spec: &MonitorSpec| !closed.contains(&spec.connector);
+    config.disabled.retain(open);
+    config.for_lease.retain(open);
     config
 }
 
@@ -1065,17 +1106,21 @@ fn switch_logical_width(width: i32, scale: f64) -> i32 {
 }
 
 /// A configuration showing `shown` (monitor indices, the primary first)
-/// and switching every other monitor off.
+/// and switching every other monitor off; one that was for lease stays so
+/// (`meta_monitors_config_new`).
 fn switch_finish(
     state: &DisplayState,
     shown: &[usize],
     logical: Vec<LogicalMonitorConfig>,
 ) -> MonitorsConfig {
+    let off = || (0..state.monitors.len()).filter(|i| !shown.contains(i));
+    let spec = |i: usize| state.monitors[i].spec.clone();
     MonitorsConfig {
         logical,
-        disabled: (0..state.monitors.len())
-            .filter(|i| !shown.contains(i))
-            .map(|i| state.monitors[i].spec.clone())
+        disabled: off().map(spec).collect(),
+        for_lease: off()
+            .filter(|&i| state.monitors[i].for_lease)
+            .map(spec)
             .collect(),
     }
 }
@@ -1199,6 +1244,80 @@ pub fn switch_config(state: &DisplayState, kind: SwitchConfig) -> Option<Monitor
         SwitchConfig::External => switch_linear(state, |m| !m.builtin),
         SwitchConfig::Builtin => switch_linear(state, |m| m.builtin),
     }
+}
+
+/// The next Mutter rotation transform (0 -> 90° -> 180° -> 270° -> 0),
+/// keeping the flipped bit if one was set.
+pub fn next_transform(transform: u32) -> u32 {
+    (transform & 4) | ((transform + 1) & 3)
+}
+
+fn logical_config_rects(logical: &[LogicalMonitorConfig]) -> Option<Vec<Rect>> {
+    logical
+        .iter()
+        .map(|l| {
+            let mode = l.monitors.first()?.mode?;
+            let (w, h) =
+                crate::orientation::logical_extent(mode.width, mode.height, l.scale, l.transform);
+            Some(Rect {
+                x: l.x,
+                y: l.y,
+                w,
+                h,
+            })
+        })
+        .collect()
+}
+
+fn pack_logical_linear(logical: &mut [LogicalMonitorConfig]) {
+    let mut order: Vec<usize> = (0..logical.len()).collect();
+    order.sort_by_key(|&i| (logical[i].x, logical[i].y, i));
+    let mut x = 0;
+    for i in order {
+        let Some(mode) = logical[i].monitors.first().and_then(|m| m.mode) else {
+            continue;
+        };
+        let (w, _) = crate::orientation::logical_extent(
+            mode.width,
+            mode.height,
+            logical[i].scale,
+            logical[i].transform,
+        );
+        logical[i].x = x;
+        logical[i].y = 0;
+        x += w;
+    }
+}
+
+/// Configuration rotating the lit built-in panel (`m.builtin &&
+/// m.current.is_some()`) to `target`, or [`next_transform`] of its
+/// current transform when `target` is `None` (`rotate-monitor`, #1536).
+/// Returns `None` without a lit built-in panel or when the panel already
+/// holds `target`. If changing orientation breaks adjacency or overlaps
+/// another monitor, the logical monitors are packed linearly from `(0, 0)`.
+pub fn rotate_builtin_config(state: &DisplayState, target: Option<u32>) -> Option<MonitorsConfig> {
+    let panel = state
+        .monitors
+        .iter()
+        .find(|m| m.builtin && m.current.is_some())?;
+    let mut config = state.live_config();
+    let idx = config.logical.iter().position(|l| {
+        l.monitors
+            .iter()
+            .any(|m| m.spec.connector == panel.spec.connector)
+    })?;
+    let current = config.logical[idx].transform;
+    let transform = target.unwrap_or_else(|| next_transform(current));
+    if !crate::orientation::transform_is_supported(transform) || current == transform {
+        return None;
+    }
+    config.logical[idx].transform = transform;
+    let valid = logical_config_rects(&config.logical)
+        .is_some_and(|rects| verify_list(&config.logical, &rects).is_ok());
+    if !valid {
+        pack_logical_linear(&mut config.logical);
+    }
+    Some(config)
 }
 
 /// Mutter's current configuration and its history
@@ -1347,6 +1466,16 @@ impl ConfigManager {
 mod tests {
     use super::*;
 
+    /// A request without `monitors-for-lease`.
+    fn verify(
+        state: &DisplayState,
+        serial: u32,
+        layout_mode: Option<u32>,
+        requested: &[LogicalRequest],
+    ) -> Result<MonitorsConfig, ApplyError> {
+        super::verify(state, serial, layout_mode, requested, &[])
+    }
+
     fn mode(width: i32, height: i32, refresh: f32) -> ModeSpec {
         ModeSpec {
             width,
@@ -1374,6 +1503,7 @@ mod tests {
             color_mode: ColorMode::Default,
             supported_color_modes: vec![ColorMode::Default],
             privacy_screen: None,
+            for_lease: false,
         }
     }
 
@@ -1558,6 +1688,24 @@ mod tests {
         // No size or an aspect stored as size: 1.
         assert_eq!(calculate_scale(&mode(3840, 2160, 60.0), 0, 0), 1.0);
         assert_eq!(calculate_scale(&mode(3840, 2160, 60.0), 160, 90), 1.0);
+    }
+
+    #[test]
+    fn ui_scaling_factor_is_the_ceiled_largest_logical_scale() {
+        // No logical monitor: 1, as Mutter answers with no primary.
+        assert_eq!(DisplayState::default().ui_scaling_factor(), 1);
+        let mut state = two_monitors();
+        // Both logical monitors at 1.
+        assert_eq!(state.ui_scaling_factor(), 1);
+        // The reporter's panel at 150 percent: X11 clients render at 2.
+        state.logical[0].scale = 1.5;
+        assert_eq!(state.ui_scaling_factor(), 2);
+        // A fractional second monitor never lowers it below the largest.
+        state.logical[1].scale = 1.25;
+        assert_eq!(state.ui_scaling_factor(), 2);
+        // An integer scale is its own ceiling.
+        state.logical[0].scale = 2.0;
+        assert_eq!(state.ui_scaling_factor(), 2);
     }
 
     #[test]
@@ -1936,6 +2084,97 @@ mod tests {
         assert_eq!(share.snapshot().logical, moved.logical);
     }
 
+    /// The panel at x 0, as `verify` takes it.
+    fn panel_alone() -> Vec<LogicalRequest> {
+        vec![request(0, 0, 1.0, true, &[("eDP-1", "1920x1080@60.000")])]
+    }
+
+    /// The external monitor switched off and for lease.
+    fn external_for_lease() -> DisplayState {
+        let mut state = two_monitors();
+        state.logical.pop();
+        state.monitors[1].current = None;
+        state.monitors[1].for_lease = true;
+        state
+    }
+
+    #[test]
+    fn verify_leases_only_switched_off_known_monitors() {
+        let state = two_monitors();
+        let external = state.monitors[1].spec.clone();
+        let lease = |specs: &[MonitorSpec]| super::verify(&state, 7, None, &panel_alone(), specs);
+        let config = lease(std::slice::from_ref(&external)).unwrap();
+        let only = std::slice::from_ref(&external);
+        assert_eq!((&config.disabled[..], &config.for_lease[..]), (only, only));
+        // Without the property the monitor is just off.
+        assert_eq!(lease(&[]).unwrap().for_lease, []);
+        // One in a logical monitor, one nobody has, and one of which only
+        // the connector matches.
+        let refused = "For lease monitor must be explicitly disabled";
+        let mut other = external.clone();
+        other.serial = "another".into();
+        for spec in [
+            state.monitors[0].spec.clone(),
+            MonitorSpec::connector("DP-9"),
+            other,
+        ] {
+            assert_eq!(error(lease(&[external.clone(), spec])), refused);
+        }
+    }
+
+    #[test]
+    fn layouts_offer_only_switched_off_connected_monitors_for_lease() {
+        let state = external_for_lease();
+        let offered = |layouts: &[OutputLayout]| -> Vec<(String, bool)> {
+            layouts
+                .iter()
+                .filter(|layout| layout.for_lease)
+                .map(|layout| (layout.connector.clone(), layout.enabled.is_some()))
+                .collect()
+        };
+        let config = state.live_config();
+        let external = [("HDMI-A-1".to_owned(), false)];
+        assert_eq!(offered(&output_layouts(&config)), external);
+        // At startup, and by the current configuration after a hotplug.
+        let connectors = startup_connectors();
+        let known = connectors.iter().any(|c| c.name == "HDMI-A-1");
+        assert!(known, "{connectors:?}");
+        let layouts = startup_layouts(Some(&config), &connectors, 1.0);
+        assert_eq!(offered(&layouts), external);
+        let two: Vec<_> = connectors
+            .iter()
+            .filter(|c| ["eDP-1", "HDMI-A-1"].contains(&c.name.as_str()))
+            .cloned()
+            .collect();
+        let layouts = hotplug_layouts(None, &[&config], &two, None, 1.0);
+        assert_eq!(offered(&layouts), external);
+        // Unplugged, it offers nothing.
+        let panel: Vec<_> = two.iter().filter(|c| c.name == "eDP-1").cloned().collect();
+        assert_eq!(offered(&startup_layouts(Some(&config), &panel, 1.0)), []);
+    }
+
+    #[test]
+    fn the_lease_flag_follows_a_monitor_that_stays_off() {
+        let state = external_for_lease();
+        let external = state.monitors[1].spec.clone();
+        assert_eq!(
+            state.live_config().for_lease,
+            std::slice::from_ref(&external)
+        );
+        // Built-in only leaves it off; extending or mirroring lights it.
+        let mut state = state;
+        state.monitors[0].builtin = true;
+        let switched = |kind| switch_config(&state, kind).unwrap().for_lease;
+        assert_eq!(switched(SwitchConfig::Builtin), [external]);
+        assert_eq!(switched(SwitchConfig::AllLinear), []);
+        assert_eq!(switched(SwitchConfig::AllMirror), []);
+        assert_eq!(switched(SwitchConfig::External), []);
+        // A closed panel leaves both lists.
+        let config =
+            without_closed_panels(external_for_lease().live_config(), &["HDMI-A-1".to_owned()]);
+        assert_eq!((config.disabled.len(), config.for_lease.len()), (0, 0));
+    }
+
     #[test]
     fn live_config_lists_modes_and_disabled_monitors() {
         let mut state = two_monitors();
@@ -1992,6 +2231,7 @@ mod tests {
         MonitorsConfig {
             logical,
             disabled: disabled.iter().map(|c| MonitorSpec::connector(c)).collect(),
+            for_lease: Vec::new(),
         }
     }
 
@@ -2586,5 +2826,84 @@ mod tests {
             (1920.0 / laptop_scale).round() as i32,
             "the next monitor starts after the laptop's logical width"
         );
+    }
+
+    #[test]
+    fn rotate_builtin_cycles_transforms_and_keeps_adjacent_monitors_contiguous() {
+        assert_eq!(next_transform(0), 1);
+        assert_eq!(next_transform(1), 2);
+        assert_eq!(next_transform(2), 3);
+        assert_eq!(next_transform(3), 0);
+        assert_eq!(next_transform(4), 5);
+        assert_eq!(next_transform(7), 4);
+
+        let verify_config = |state: &DisplayState, config: &MonitorsConfig| {
+            let requested: Vec<LogicalRequest> = config
+                .logical
+                .iter()
+                .map(|l| LogicalRequest {
+                    x: l.x,
+                    y: l.y,
+                    scale: l.scale,
+                    transform: l.transform,
+                    primary: l.primary,
+                    monitors: l
+                        .monitors
+                        .iter()
+                        .map(|m| MonitorRequest {
+                            connector: m.spec.connector.clone(),
+                            mode_id: m.mode.unwrap().id(),
+                            underscanning: None,
+                            color_mode: None,
+                        })
+                        .collect(),
+                })
+                .collect();
+            assert_eq!(
+                verify(state, state.serial, None, &requested).as_ref(),
+                Ok(config)
+            );
+        };
+
+        // Single built-in panel cycles 0 -> 1 -> 2 -> 3 -> 0.
+        let mut single = laptop_and_external();
+        single.monitors.truncate(1);
+        single.logical.truncate(1);
+        for expected in [1u32, 2, 3, 0] {
+            let rotated = rotate_builtin_config(&single, None).unwrap();
+            verify_config(&single, &rotated);
+            assert_eq!(rotated.logical[0].transform, expected);
+            assert_eq!((rotated.logical[0].x, rotated.logical[0].y), (0, 0));
+            single.logical[0].transform = expected;
+        }
+
+        // No built-in panel or a disabled built-in panel does nothing.
+        let mut desktop = single.clone();
+        desktop.monitors[0].builtin = false;
+        assert_eq!(rotate_builtin_config(&desktop, None), None);
+        let mut off = laptop_and_external();
+        off.monitors[0].current = None;
+        off.logical.remove(0);
+        off.logical[0].x = 0;
+        off.logical[0].primary = true;
+        assert_eq!(rotate_builtin_config(&off, None), None);
+
+        // Two monitors side by side stay contiguous across portrait/landscape swaps.
+        let mut dual = laptop_and_external();
+        let step1 = rotate_builtin_config(&dual, None).unwrap();
+        verify_config(&dual, &step1);
+        assert_eq!(step1.logical[0].transform, 1);
+        assert_eq!(step1.logical[1].x, 1080);
+
+        dual.logical[0].transform = 1;
+        dual.logical[1].x = 1080;
+        let step2 = rotate_builtin_config(&dual, None).unwrap();
+        verify_config(&dual, &step2);
+        assert_eq!(step2.logical[0].transform, 2);
+        assert_eq!(step2.logical[1].x, 1920);
+
+        // Explicit target matching current is a no-op.
+        assert_eq!(rotate_builtin_config(&dual, Some(1)), None);
+        assert_eq!(rotate_builtin_config(&dual, Some(8)), None);
     }
 }

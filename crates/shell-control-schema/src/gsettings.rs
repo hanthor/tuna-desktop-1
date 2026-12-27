@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// The schemas [`input_settings`] reads, in the order of its slice.
-pub const INPUT_SCHEMAS: [&str; 14] = [
+pub const INPUT_SCHEMAS: [&str; 16] = [
     "org.gnome.desktop.input-sources",
     "org.gnome.desktop.peripherals.keyboard",
     "org.gnome.desktop.peripherals.touchpad",
@@ -26,6 +26,8 @@ pub const INPUT_SCHEMAS: [&str; 14] = [
     "org.gnome.desktop.peripherals.trackball",
     "org.gnome.desktop.peripherals.pointingstick",
     TOUCHSCREEN_SCHEMA,
+    CORNER_TILING_SCHEMA,
+    PRIVACY_SCHEMA,
 ];
 /// GNOME's keyboard accessibility schema.
 pub const KEYBOARD_A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.keyboard";
@@ -33,6 +35,10 @@ pub const KEYBOARD_A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.keyboard";
 pub const MOUSE_A11Y_SCHEMA: &str = "org.gnome.desktop.a11y.mouse";
 /// gnome-settings-daemon's touchscreen schema (orientation lock).
 pub const TOUCHSCREEN_SCHEMA: &str = "org.gnome.settings-daemon.peripherals.touchscreen";
+/// Tuna's opt-in quarter tiling preference.
+pub const CORNER_TILING_SCHEMA: &str = "org.tuna.shell.wm";
+/// Tuna's privacy schema (#1725): `capture-exclusion`.
+pub const PRIVACY_SCHEMA: &str = "org.tuna.shell.privacy";
 
 /// Tuna's colour-vision filter schema (#1643): `enabled` and `filter`.
 pub const COLOR_FILTER_SCHEMA: &str = "org.tuna.shell.color-filter";
@@ -217,6 +223,16 @@ pub fn input_settings(all: &[Option<gio::Settings>], right_to_left: bool) -> Inp
         out.cursor_size = u32::try_from(iface.int("cursor-size")).unwrap_or(0);
         out.locate_pointer = iface.boolean("locate-pointer");
     }
+    if let Some(wm) = get(14) {
+        if has(wm, "corner-tiling") {
+            out.workspace_policy.corner_tiling = wm.boolean("corner-tiling");
+        }
+    }
+    if let Some(privacy) = get(15) {
+        if has(privacy, "capture-exclusion") {
+            out.workspace_policy.capture_exclusion = privacy.boolean("capture-exclusion");
+        }
+    }
     out.right_to_left = right_to_left;
     out.motion = motion_policy(get(4), get(5));
     if let Some(mutter) = get(8) {
@@ -380,6 +396,8 @@ pub fn derive_motion(
 /// `org.gnome.desktop.a11y.interface` and GNOME Shell's slow-down
 /// variable. GNOME 51's Reduced Motion is an enum independent of
 /// enable-animations; keys missing from older schema sets are never read.
+/// Off under a compositor that inhibits animations
+/// ([`crate::motion::INHIBIT_ANIMATIONS_ENV`]).
 pub fn motion_policy(
     interface: Option<&gio::Settings>,
     a11y: Option<&gio::Settings>,
@@ -391,7 +409,9 @@ pub fn motion_policy(
         .filter(|s| has(s, "reduced-motion"))
         .map(|s| s.string("reduced-motion"));
     let slowdown = std::env::var(crate::motion::SLOWDOWN_ENV).ok();
-    derive_motion(enable, reduced.as_deref(), slowdown.as_deref())
+    let inhibited =
+        std::env::var(crate::motion::INHIBIT_ANIMATIONS_ENV).is_ok_and(|value| value == "1");
+    derive_motion(enable, reduced.as_deref(), slowdown.as_deref()).effective(inhibited)
 }
 
 #[cfg(test)]
@@ -504,5 +524,67 @@ mod pointer_tests {
         assert_eq!(dwell_direction("none"), None);
         assert_eq!(pointer_aids(None), PointerAids::default());
         assert_eq!(keyboard_aids(None), KeyboardAids::default());
+    }
+}
+
+#[cfg(test)]
+mod tuna_policy_tests {
+    use super::*;
+
+    /// The shipped schema, compiled, with nothing set.
+    fn shipped() -> Vec<Option<gio::Settings>> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("org.tuna.shell.gschema.xml"),
+            include_str!("../../../share/glib-2.0/schemas/org.tuna.shell.gschema.xml"),
+        )
+        .unwrap();
+        let status = std::process::Command::new("glib-compile-schemas")
+            .arg(dir.path())
+            .status()
+            .expect("glib-compile-schemas");
+        assert!(status.success());
+        let source = gio::SettingsSchemaSource::from_directory(dir.path(), None, false).unwrap();
+        let backend = gio::memory_settings_backend_new();
+        INPUT_SCHEMAS
+            .iter()
+            .map(|id| {
+                let schema = source.lookup(id, false)?;
+                Some(gio::Settings::new_full(&schema, Some(&backend), None))
+            })
+            .collect()
+    }
+
+    fn set(all: &[Option<gio::Settings>], schema: &str, key: &str) {
+        let at = INPUT_SCHEMAS.iter().position(|id| *id == schema).unwrap();
+        all[at]
+            .as_ref()
+            .unwrap_or_else(|| panic!("{schema} ships"))
+            .set_boolean(key, true)
+            .unwrap();
+    }
+
+    /// The shipped schema reaches `WorkspacePolicy` (#1644).
+    #[test]
+    fn corner_tiling_is_read_from_org_tuna_shell_wm() {
+        let all = shipped();
+        let corner_tiling = || input_settings(&all, false).workspace_policy.corner_tiling;
+        assert!(!corner_tiling(), "off by default, as GNOME 51");
+        set(&all, CORNER_TILING_SCHEMA, "corner-tiling");
+        assert!(corner_tiling());
+    }
+
+    /// The shipped schema reaches `WorkspacePolicy` (#1725).
+    #[test]
+    fn capture_exclusion_is_read_from_org_tuna_shell_privacy() {
+        let all = shipped();
+        let exclusion = || {
+            input_settings(&all, false)
+                .workspace_policy
+                .capture_exclusion
+        };
+        assert!(!exclusion(), "off by default, as GNOME 51");
+        set(&all, PRIVACY_SCHEMA, "capture-exclusion");
+        assert!(exclusion());
     }
 }

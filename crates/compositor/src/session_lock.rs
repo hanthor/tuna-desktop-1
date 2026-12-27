@@ -43,17 +43,19 @@ pub enum LockVerdict {
 /// `SO_PEERPIDFD`-pinned PID of a connection flagged as the shell's at
 /// accept ([`crate::ClientState::pinned_shell_pid`]), and it must still be
 /// the shell child the runtime holds. An unknown pid on either side is
-/// never a match.
+/// never a match. The policy decides whether the session may lock; a session
+/// that is `locked` already needs its lock screen, or nobody could unlock it.
 pub fn lock_request_verdict(
     requester_pid: Option<u32>,
     shell_pid: Option<u32>,
     lock_screen_allowed: bool,
+    locked: bool,
 ) -> LockVerdict {
     let ours = matches!(
         (requester_pid, shell_pid),
         (Some(pid), Some(shell)) if pid == shell
     );
-    match (ours, lock_screen_allowed) {
+    match (ours, lock_screen_allowed || locked) {
         (true, true) => LockVerdict::Approved,
         (true, false) => LockVerdict::RefusedByPolicy,
         (false, _) => LockVerdict::RefusedForeign,
@@ -162,14 +164,7 @@ impl SessionLockHandler for State {
             .find(|(entry, out, ..)| *entry == name && *out == output);
         let size = current
             .as_ref()
-            .and_then(|(_, out, ..)| out.current_mode().map(|m| (m, out.current_scale())))
-            .map(|(mode, scale)| {
-                let s = scale.fractional_scale();
-                (
-                    (f64::from(mode.size.w) / s).round() as u32,
-                    (f64::from(mode.size.h) / s).round() as u32,
-                )
-            })
+            .and_then(|_| self.lock_size(&name))
             .unwrap_or((1280, 800));
         surface.with_pending_state(|state| state.size = Some(size.into()));
         surface.send_configure();
@@ -313,12 +308,115 @@ impl State {
             .collect()
     }
 
+    /// Configure the lock surfaces in `roots` again, unchanged, so that the
+    /// lock client draws them again.
+    pub fn reconfigure_lock_surfaces(&self, roots: &[WlSurface]) {
+        for (surface, output) in &self.lock_protocol.surfaces {
+            if !roots.contains(surface.wl_surface()) {
+                continue;
+            }
+            // A configure that says nothing new is not sent, so there is
+            // another size before it.
+            if let Some((w, h)) = self.lock_size(output) {
+                for size in [(w, h + 1), (w, h)] {
+                    surface.with_pending_state(|state| state.size = Some(size.into()));
+                    surface.send_configure();
+                }
+            }
+        }
+    }
+
+    /// What a lock surface has to fill: the output as it is laid out, so
+    /// turned and scaled.
+    fn lock_size(&self, output: &str) -> Option<(u32, u32)> {
+        let entry = self.outputs.iter().find(|entry| entry.name == output)?;
+        let (w, h) = (entry.size.w, entry.size.h);
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+    }
+
+    /// Have the lock surfaces fill their outputs again after a mode, scale
+    /// or rotation change.
+    pub fn resize_lock_surfaces(&self) {
+        for (surface, output) in &self.lock_protocol.surfaces {
+            if let Some(size) = self.lock_size(output) {
+                surface.with_pending_state(|state| state.size = Some(size.into()));
+                // Nothing is sent when the size is what it was.
+                surface.send_configure();
+            }
+        }
+    }
+
+    /// The lock surface that hears the input: the primary output's, or
+    /// another one while that has none, so that a lock screen that shows
+    /// can always be used.
+    pub fn lock_input_surface(&self) -> Option<WlSurface> {
+        self.primary_output_name()
+            .and_then(|name| self.lock_surface_for(&name))
+            .or_else(|| {
+                self.outputs
+                    .iter()
+                    .find_map(|entry| self.lock_surface_for(&entry.name))
+            })
+    }
+
     /// Whether any lock surface is up.
     pub fn has_lock_surfaces(&self) -> bool {
         self.lock_protocol
             .surfaces
             .iter()
             .any(|(s, _)| self.approved_lock_surface(s))
+    }
+
+    /// Where `surface`, a lock surface, sits in the global space: the
+    /// origin of the output it covers, so locked pointer, touch and
+    /// tablet input reach it in its own coordinates on any output, not
+    /// only one at `(0, 0)` (#1879).
+    pub fn lock_surface_origin(
+        &self,
+        surface: &WlSurface,
+    ) -> smithay::utils::Point<f64, smithay::utils::Logical> {
+        let output = self
+            .lock_protocol
+            .surfaces
+            .iter()
+            .find(|(lock, _)| lock.wl_surface() == surface)
+            .map(|(_, name)| name.as_str());
+        let (x, y) = output.map_or((0, 0), |name| self.loc_for_output(Some(name)));
+        (f64::from(x), f64::from(y)).into()
+    }
+
+    /// Whether the pointer is on an approved lock surface, so the lock
+    /// client's own cursor request applies (#1879).
+    pub fn pointer_on_lock_surface(&self) -> bool {
+        let Some(focus) = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+        else {
+            return false;
+        };
+        self.lock_surfaces().contains(&focus)
+    }
+
+    /// Forget the session's cursor requests as the lock engages: a
+    /// window's hidden or custom cursor, or a tablet tool's, never shows
+    /// over the lock screen, which shows the arrow until the lock client
+    /// sets its own (#1879).
+    pub fn forget_session_cursors(&mut self) {
+        self.cursor_image = smithay::input::pointer::CursorImageStatus::default_named();
+        self.tablet_cursor_images.clear();
+    }
+
+    /// Whether `image` is a cursor surface of the approved lock client.
+    /// A tool's shape or hidden request carries no client, so while
+    /// locked only the lock client's own surface replaces the arrow
+    /// (#1879).
+    pub fn lock_client_cursor(&self, image: &smithay::input::pointer::CursorImageStatus) -> bool {
+        let smithay::input::pointer::CursorImageStatus::Surface(surface) = image else {
+            return false;
+        };
+        let client = surface.client().map(|c| c.id());
+        client.is_some() && client == self.lock_protocol.owner
     }
 
     /// Whether the lock client asked to unlock since the last check.
@@ -334,13 +432,24 @@ mod tests {
     #[test]
     fn only_the_supervised_shell_pid_may_lock() {
         assert_eq!(
-            lock_request_verdict(Some(4242), Some(4242), true),
+            lock_request_verdict(Some(4242), Some(4242), true, false),
             LockVerdict::Approved
         );
         assert_eq!(
-            lock_request_verdict(Some(4243), Some(4242), true),
+            lock_request_verdict(Some(4243), Some(4242), true, false),
             LockVerdict::RefusedForeign,
             "any other client is refused"
+        );
+    }
+
+    #[test]
+    fn the_policy_never_takes_the_lock_screen_from_a_locked_session() {
+        let ours = |allowed, locked| lock_request_verdict(Some(1), Some(1), allowed, locked);
+        assert_eq!(ours(false, false), LockVerdict::RefusedByPolicy);
+        assert_eq!(ours(false, true), LockVerdict::Approved);
+        assert_eq!(
+            lock_request_verdict(Some(2), Some(1), false, true),
+            LockVerdict::RefusedForeign
         );
     }
 
@@ -349,15 +458,15 @@ mod tests {
         // No live pinned shell connection, or no supervised shell running
         // (crashed, being restarted): nobody may lock.
         assert_eq!(
-            lock_request_verdict(None, Some(4242), true),
+            lock_request_verdict(None, Some(4242), true, false),
             LockVerdict::RefusedForeign
         );
         assert_eq!(
-            lock_request_verdict(Some(4242), None, true),
+            lock_request_verdict(Some(4242), None, true, false),
             LockVerdict::RefusedForeign
         );
         assert_eq!(
-            lock_request_verdict(None, None, true),
+            lock_request_verdict(None, None, true, false),
             LockVerdict::RefusedForeign
         );
     }
@@ -365,11 +474,11 @@ mod tests {
     #[test]
     fn lockdown_policy_refuses_even_the_shell_and_reports_why() {
         assert_eq!(
-            lock_request_verdict(Some(4242), Some(4242), false),
+            lock_request_verdict(Some(4242), Some(4242), false, false),
             LockVerdict::RefusedByPolicy
         );
         assert_eq!(
-            lock_request_verdict(Some(1), Some(4242), false),
+            lock_request_verdict(Some(1), Some(4242), false, false),
             LockVerdict::RefusedForeign,
             "a foreign client is refused as foreign, not by policy"
         );

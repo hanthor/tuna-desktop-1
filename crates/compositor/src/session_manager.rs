@@ -29,7 +29,7 @@
 //! `gsm-inhibitor.c` (object paths
 //! `/org/gnome/SessionManager/Inhibitor<serial>`, removal when the
 //! caller's bus name vanishes) and `gsm-systemd.c` (the logind session's
-//! `Active`; `PowerOff(true)`/`Reboot(true)`;
+//! `Active` and `LockedHint`; `PowerOff(true)`/`Reboot(true)`;
 //! `SuspendWithFlags(SD_LOGIND_SKIP_INHIBITORS)`). gnome-session asks its
 //! registered clients before the dialog (QueryEndSession): `RegisterClient`
 //! exports `/org/gnome/SessionManager/Client<N>` (`Client` and
@@ -55,6 +55,10 @@
 //! it: Tuna's session starts with the compositor, so the power menu works
 //! in sessions (the nested preview, proofs) that never signal it.
 //! `UnregisterClient` always succeeds, as gnome-session 51 ignores it.
+//! Unlike gnome-session, a caller cannot size the manager's state (#1472):
+//! `RegisterClient` refuses long ids and more than
+//! [`MAX_CLIENTS_PER_SENDER`] clients per caller, a refusal's reason is cut
+//! to [`MAX_TEXT_BYTES`], and an answer goes with its client.
 //! `RestoreSupported` is false, as gnome-session 51 sets it ("For
 //! GNOME 50, we've disabled the save/restore feature",
 //! `_gsm_manager_set_active_session`): GNOME Settings then hides its
@@ -67,14 +71,18 @@
 //! `DeletedInstanceIds` are served; while it is off they answer
 //! `UnknownMethod`, as before. The `org.gnome.SessionManager.Client`
 //! interface gnome-session 51 no longer exports stays for older callers.
+//! `CanShutdown` answers as gnome-session 51 does: false under
+//! `disable-log-out`, otherwise whether logind can stop the machine.
 //! The logout and suspend flags also hold gnome-session's weak logind
-//! inhibitor ([`crate::session_system_inhibitor`]). Not provided:
+//! inhibitor ([`crate::session_system_inhibitor`]). `SessionIsLocked` is
+//! logind's `LockedHint`, which the compositor's own lock sets
+//! ([`crate::logind_session`]); gsd-usb-protection admits a keyboard
+//! plugged in while it is true. Not provided:
 //! presence, `Setenv`/`GetLocale`/
 //! `InitializationError` (only gnome-session's own leader and
-//! initialization helpers call them), `CanShutdown`/`CanReboot`/
-//! `CanSuspend`/`*RebootToFirmwareSetup` (the shell asks logind
-//! directly), the `SessionName`/`Renderer`/`SessionIsLocked`/
-//! `SessionClass` properties.
+//! initialization helpers call them), `*RebootToFirmwareSetup` (the
+//! shell asks logind directly), the `SessionName`/`Renderer`/`SessionClass`
+//! properties.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -101,6 +109,12 @@ const END_FLAG_FORCEFUL: u32 = 1;
 /// How long the clients have to answer `EndSession` before the session
 /// ends anyway (`do_phase_end_session`'s ten-second phase timeout).
 const END_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The clients one bus connection may hold; an app or gsd plugin
+/// registers one.
+const MAX_CLIENTS_PER_SENDER: usize = 32;
+/// The longest app id, startup id and `EndSessionResponse` reason kept.
+const MAX_TEXT_BYTES: usize = 1024;
 
 /// `GsmManagerPhase`, as far as Tuna has one: gnome-session's
 /// APPLICATION phase (starting autostart apps) is the compositor's own
@@ -146,6 +160,9 @@ pub struct Client {
 pub struct Registry {
     inhibitors: Vec<Inhibitor>,
     clients: Vec<Client>,
+    /// `EndSessionResponse(is_ok, reason)` of the registered clients, by
+    /// client path; an answer goes with its client.
+    answers: HashMap<String, (bool, String)>,
     next_client: u32,
     /// `inhibitor_serial` in `gsm-inhibitor.c`: starts at 1, back to 1
     /// when it would turn negative as a signed 32-bit integer.
@@ -158,6 +175,7 @@ impl Default for Registry {
         Self {
             inhibitors: Vec::new(),
             clients: Vec::new(),
+            answers: HashMap::new(),
             next_client: 1,
             next_serial: 1,
             seed: std::collections::hash_map::RandomState::new()
@@ -221,8 +239,21 @@ impl Registry {
     }
 
     /// `gsm_manager_register_client`: a client path `Client<N>`; an
-    /// empty startup id is generated.
-    pub fn register_client(&mut self, app_id: &str, startup_id: &str, bus_name: &str) -> Client {
+    /// empty startup id is generated. Ids longer than [`MAX_TEXT_BYTES`]
+    /// and more than [`MAX_CLIENTS_PER_SENDER`] clients are refused.
+    pub fn register_client(
+        &mut self,
+        app_id: &str,
+        startup_id: &str,
+        bus_name: &str,
+    ) -> Result<Client, &'static str> {
+        if app_id.len() > MAX_TEXT_BYTES || startup_id.len() > MAX_TEXT_BYTES {
+            return Err("Unable to register client: id too long");
+        }
+        let held = self.clients.iter().filter(|c| c.bus_name == bus_name);
+        if held.count() >= MAX_CLIENTS_PER_SENDER {
+            return Err("Unable to register client: too many clients");
+        }
         let serial = self.next_client;
         self.next_client = if serial >= i32::MAX as u32 {
             1
@@ -240,7 +271,7 @@ impl Registry {
             bus_name: bus_name.to_owned(),
         };
         self.clients.push(client.clone());
-        client
+        Ok(client)
     }
 
     /// `gsm_manager_unregister_client`: only the registering caller.
@@ -249,7 +280,33 @@ impl Registry {
             .clients
             .iter()
             .position(|c| c.path == path && c.bus_name == bus_name)?;
+        self.answers.remove(path);
         Some(self.clients.remove(at))
+    }
+
+    /// Keep `client`'s `EndSessionResponse`, its reason cut to
+    /// [`MAX_TEXT_BYTES`]; nothing is kept for a client already gone.
+    fn answer(&mut self, client: &Client, is_ok: bool, reason: &str) {
+        if self.clients.contains(client) {
+            let reason = &reason[..reason.floor_char_boundary(MAX_TEXT_BYTES)];
+            self.answers
+                .insert(client.path.clone(), (is_ok, reason.to_owned()));
+        }
+    }
+
+    /// Those of `asked` still registered that have not answered.
+    fn unanswered(&self, asked: &[Client]) -> Vec<Client> {
+        asked
+            .iter()
+            .filter(|c| !self.answers.contains_key(&c.path) && self.clients.contains(c))
+            .cloned()
+            .collect()
+    }
+
+    /// Forget earlier answers and return the clients to ask.
+    fn ask_clients(&mut self) -> Vec<Client> {
+        self.answers.clear();
+        self.clients.clone()
     }
 
     pub fn clients(&self) -> Vec<Client> {
@@ -261,6 +318,9 @@ impl Registry {
             .into_iter()
             .partition(|c| c.bus_name == bus_name);
         self.clients = kept;
+        for client in &gone {
+            self.answers.remove(&client.path);
+        }
         gone
     }
 
@@ -531,6 +591,8 @@ struct Manager {
     /// Atomic so the logind follower never waits for the interface's
     /// write lock behind an end-session request awaiting its dialog.
     active: AtomicBool,
+    /// logind's `LockedHint`, atomic as `active` is.
+    locked: AtomicBool,
     /// `(disable-log-out, logout-prompt)`, read per request.
     policy: Policy,
     /// Carries out a confirmed or unconfirmed end of the session and
@@ -539,8 +601,6 @@ struct Manager {
     /// Serial of the latest dialog opened: the shell shows one dialog,
     /// so a newer `Open` supersedes an older request still waiting.
     dialogs: Arc<AtomicU64>,
-    /// `EndSessionResponse`s of the registered clients, by client path.
-    answers: Answers,
     /// One of the `PHASE_*` values.
     phase: Arc<AtomicU8>,
     /// How long `EndSession` waits for the clients' answers.
@@ -567,8 +627,6 @@ type Ends = Arc<dyn Fn(EndSession) -> bool + Send + Sync>;
 fn really_ends(kind: EndSession) -> bool {
     kind == EndSession::Logout
 }
-
-type Answers = Arc<Mutex<HashMap<String, (bool, String)>>>;
 
 /// Reads the end-session policy: `(locked_down, logout_prompt)`.
 type Policy = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
@@ -598,15 +656,46 @@ fn read_policy() -> (bool, bool) {
 }
 
 impl Manager {
+    async fn set_active(&self, emitter: &SignalEmitter<'_>, active: bool) {
+        if self.active.swap(active, Ordering::AcqRel) != active {
+            let _ = self.session_is_active_changed(emitter).await;
+        }
+    }
+
+    async fn set_locked(&self, emitter: &SignalEmitter<'_>, locked: bool) {
+        if self.locked.swap(locked, Ordering::AcqRel) != locked {
+            let _ = self.session_is_locked_changed(emitter).await;
+        }
+    }
+
     fn publish(&self, registry: &Registry) -> bool {
         self.share.publish(registry.inhibited_actions())
+    }
+
+    /// Drop everything a caller that left the bus held.
+    async fn forget_sender(&self, server: &ObjectServer, emitter: &SignalEmitter<'_>, name: &str) {
+        let (gone, gone_clients, changed) = {
+            let Ok(mut registry) = self.registry.lock() else {
+                return;
+            };
+            if !registry.holds(name) {
+                return;
+            }
+            let gone = registry.vanished(name);
+            let gone_clients = registry.vanished_clients(name);
+            (gone, gone_clients, self.publish(&registry))
+        };
+        retire(server, emitter, &gone).await;
+        retire_clients(server, emitter, &gone_clients).await;
+        if changed {
+            let _ = self.inhibited_actions_changed(emitter).await;
+        }
     }
 
     fn clients_handle(&self, conn: zbus::Connection) -> ClientsHandle {
         ClientsHandle {
             conn,
             registry: self.registry.clone(),
-            answers: self.answers.clone(),
             phase: self.phase.clone(),
             end_timeout: self.end_timeout,
             ends: self.ends.clone(),
@@ -635,13 +724,10 @@ impl Manager {
         let clients = self
             .registry
             .lock()
-            .map(|r| r.clients())
+            .map(|mut r| r.ask_clients())
             .unwrap_or_default();
         if clients.is_empty() {
             return Vec::new();
-        }
-        if let Ok(mut answers) = self.answers.lock() {
-            answers.clear();
         }
         for client in &clients {
             let _ = conn
@@ -656,17 +742,22 @@ impl Manager {
         }
         let deadline = Instant::now() + QUERY_TIMEOUT;
         loop {
+            // A client that leaves is no longer waited for.
             let done = self
-                .answers
+                .registry
                 .lock()
-                .map(|a| clients.iter().all(|c| a.contains_key(&c.path)))
+                .map(|r| r.unanswered(&clients).is_empty())
                 .unwrap_or(true);
             if done || Instant::now() >= deadline {
                 break;
             }
             async_io::Timer::after(Duration::from_millis(10)).await;
         }
-        let answers = self.answers.lock().map(|a| a.clone()).unwrap_or_default();
+        let answers = self
+            .registry
+            .lock()
+            .map(|r| r.answers.clone())
+            .unwrap_or_default();
         let mut objections = Vec::new();
         for client in &clients {
             let Some((false, reason)) = answers.get(&client.path) else {
@@ -787,7 +878,7 @@ impl Manager {
 
 #[interface(name = "org.gnome.SessionManager")]
 impl Manager {
-    /// The four wire arguments plus zbus's injected header, server and emitter.
+    /// The four wire arguments plus zbus's injected header, connection, server and emitter.
     #[allow(clippy::too_many_arguments)]
     async fn inhibit(
         &self,
@@ -796,6 +887,7 @@ impl Manager {
         reason: &str,
         flags: u32,
         #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<u32, ManagerError> {
@@ -820,6 +912,10 @@ impl Manager {
         }
         if changed {
             let _ = self.inhibited_actions_changed(&emitter).await;
+        }
+        if has_left(conn, &sender).await {
+            self.forget_sender(server, &emitter, &sender).await;
+            let _ = server.remove::<InhibitorNode, _>(path.as_str()).await;
         }
         Ok(cookie)
     }
@@ -854,6 +950,7 @@ impl Manager {
         app_id: &str,
         startup_id: &str,
         #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<zbus::OwnedObjectPath, ManagerError> {
@@ -868,7 +965,8 @@ impl Manager {
             .registry
             .lock()
             .map_err(|_| ManagerError::GeneralError("client store unavailable".into()))?
-            .register_client(app_id, startup_id, &sender);
+            .register_client(app_id, startup_id, &sender)
+            .map_err(|e| ManagerError::GeneralError(e.into()))?;
         let path = client.path.clone();
         let _ = server.at(path.as_str(), ClientNode(client.clone())).await;
         let _ = server
@@ -876,12 +974,17 @@ impl Manager {
                 path.as_str(),
                 ClientPrivateNode {
                     client,
-                    answers: self.answers.clone(),
+                    registry: self.registry.clone(),
                 },
             )
             .await;
         if let Ok(added) = zbus::ObjectPath::try_from(path.as_str()) {
             let _ = Manager::client_added(&emitter, added).await;
+        }
+        if has_left(conn, &sender).await {
+            self.forget_sender(server, &emitter, &sender).await;
+            let _ = server.remove::<ClientNode, _>(path.as_str()).await;
+            let _ = server.remove::<ClientPrivateNode, _>(path.as_str()).await;
         }
         zbus::OwnedObjectPath::try_from(path)
             .map_err(|_| ManagerError::GeneralError("bad client path".into()))
@@ -909,7 +1012,7 @@ impl Manager {
         }
     }
 
-    /// `gsm_manager_initialized`: gnome-session-ctl `--signal-init`
+    /// `gsm_manager_initialized`: gnome-session-ctl `signal-init`
     /// (`gnome-session-initialized.target`) says the session's services
     /// are up; the session starts running and `SessionRunning` goes out.
     /// A second call, or one after the session ended, is refused.
@@ -1007,9 +1110,28 @@ impl Manager {
         off_executor(move || perform(Act::Suspend)).await;
     }
 
+    /// gnome-session 51 `CanShutdown` (`gsm_manager_can_shutdown`): false
+    /// while `disable-log-out` is set, otherwise whether logind can power
+    /// off, reboot, suspend or hibernate. GNOME Shell's power menu and
+    /// administrators' scripts read it to learn that the policy refuses.
+    async fn can_shutdown(&self) -> bool {
+        let policy = self.policy.clone();
+        let locked_down = off_executor(move || policy().0).await.unwrap_or(false);
+        if locked_down {
+            return false;
+        }
+        let answers = off_executor(logind_can_answers).await.unwrap_or_default();
+        can_shutdown(false, &answers)
+    }
+
     #[zbus(property)]
     fn session_is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    #[zbus(property)]
+    fn session_is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
     }
 
     #[zbus(property)]
@@ -1152,6 +1274,23 @@ async fn retire_clients(server: &ObjectServer, emitter: &SignalEmitter<'_>, gone
     }
 }
 
+/// Whether a caller has already left the bus. Calls and departures are
+/// handled on different tasks, so a caller that does not wait for its reply
+/// can be gone, its departure already handled, before what it asked for is
+/// stored. Asked after storing it: a later departure is still to come.
+async fn has_left(conn: &zbus::Connection, sender: &str) -> bool {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &(sender,),
+        )
+        .await;
+    reply.is_ok_and(|r| r.body().deserialize::<bool>().is_ok_and(|owned| !owned))
+}
+
 /// Unexport released inhibitors and announce their removal.
 async fn retire(server: &ObjectServer, emitter: &SignalEmitter<'_>, gone: &[Inhibitor]) {
     for inhibitor in gone {
@@ -1196,6 +1335,44 @@ impl EndSession {
             EndSession::Reboot => 2,
         }
     }
+}
+
+/// `gsm_manager_can_shutdown`: refused under `disable-log-out`, else
+/// true when any of logind's `CanPowerOff`, `CanReboot`, `CanSuspend` or
+/// `CanHibernate` answered "yes" or "challenge" (`gsm-systemd.c`
+/// `gsm_systemd_can_*`).
+pub fn can_shutdown(locked_down: bool, logind_answers: &[String]) -> bool {
+    !locked_down
+        && logind_answers
+            .iter()
+            .any(|a| a == "yes" || a == "challenge")
+}
+
+/// logind's answers to the four `Can*` questions gnome-session asks;
+/// an unreachable logind or a refused question answers nothing.
+fn logind_can_answers() -> Vec<String> {
+    zbus::block_on(async {
+        let Ok(system) = zbus::Connection::system().await else {
+            return Vec::new();
+        };
+        let Ok(logind) = zbus::Proxy::new(
+            &system,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        let mut answers = Vec::new();
+        for method in ["CanPowerOff", "CanReboot", "CanSuspend", "CanHibernate"] {
+            if let Ok(answer) = logind.call::<_, _, String>(method, &()).await {
+                answers.push(answer);
+            }
+        }
+        answers
+    })
 }
 
 /// How a request ends the session.
@@ -1316,6 +1493,28 @@ pub fn logind_session_is_ours() -> bool {
 /// `SD_LOGIND_SKIP_INHIBITORS`, gnome-session's suspend flag.
 const SD_LOGIND_SKIP_INHIBITORS: u64 = 1 << 4;
 
+/// The system-bus connection `perform`'s logind calls share, kept open as
+/// gnome-session keeps its own, so the caller logind saw stays on the bus
+/// as this process after the call.
+static LOGIND_BUS: Mutex<Option<zbus::Connection>> = Mutex::new(None);
+
+/// The connection kept in `slot`, or a new one from `connect` when there
+/// is none or the bus closed it.
+fn kept_connection(
+    slot: &Mutex<Option<zbus::Connection>>,
+    connect: impl FnOnce() -> zbus::Result<zbus::Connection>,
+) -> zbus::Result<zbus::Connection> {
+    let mut kept = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(connection) = kept.as_ref().filter(|c| !c.is_closed()) {
+        return Ok(connection.clone());
+    }
+    let connection = connect()?;
+    *kept = Some(connection.clone());
+    Ok(connection)
+}
+
 /// Carry `act` out: `gsm-systemd.c` powers off and reboots through
 /// logind interactively and suspends with `SuspendWithFlags`. A logout
 /// ends this compositor, the session leader, as gnome-session's exit
@@ -1345,8 +1544,9 @@ fn perform(act: Act) {
         Act::End(EndSession::Reboot) => ("Reboot", None),
         Act::Suspend => ("SuspendWithFlags", Some(SD_LOGIND_SKIP_INHIBITORS)),
     };
+    let system = kept_connection(&LOGIND_BUS, || zbus::block_on(zbus::Connection::system()));
     let result = zbus::block_on(async {
-        let system = zbus::Connection::system().await?;
+        let system = system?;
         let logind = zbus::Proxy::new(
             &system,
             "org.freedesktop.login1",
@@ -1493,7 +1693,6 @@ async fn open_dialog(
 struct ClientsHandle {
     conn: zbus::Connection,
     registry: Arc<Mutex<Registry>>,
-    answers: Answers,
     phase: Arc<AtomicU8>,
     end_timeout: Duration,
     ends: Ends,
@@ -1576,38 +1775,24 @@ impl ClientsHandle {
         let clients = self
             .registry
             .lock()
-            .map(|r| r.clients())
+            .map(|mut r| r.ask_clients())
             .unwrap_or_default();
         if !clients.is_empty() {
-            if let Ok(mut answers) = self.answers.lock() {
-                answers.clear();
-            }
             self.notify("EndSession", flags).await;
             let deadline = Instant::now() + self.end_timeout;
             loop {
                 // A client that leaves the bus is no longer waited for
                 // (`_disconnect_client` in the END_SESSION phase).
-                let present = self
+                let pending = self
                     .registry
                     .lock()
-                    .map(|r| r.clients())
-                    .unwrap_or_default();
-                let pending: Vec<String> = self
-                    .answers
-                    .lock()
-                    .map(|a| {
-                        clients
-                            .iter()
-                            .filter(|c| !a.contains_key(&c.path) && present.contains(c))
-                            .map(|c| c.app_id.clone())
-                            .collect()
-                    })
+                    .map(|r| r.unanswered(&clients))
                     .unwrap_or_default();
                 if pending.is_empty() {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    for app_id in pending {
+                    for Client { app_id, .. } in pending {
                         eprintln!(
                             "tuna-compositor: session manager: client {app_id} failed to reply before timeout"
                         );
@@ -1667,7 +1852,7 @@ impl ClientNode {
 /// answer to `QueryEndSession`.
 struct ClientPrivateNode {
     client: Client,
-    answers: Answers,
+    registry: Arc<Mutex<Registry>>,
 }
 
 // The signals are sent by name, to the registering caller only; the
@@ -1687,8 +1872,8 @@ impl ClientPrivateNode {
                 "Only the registering caller may answer for its client".into(),
             ));
         }
-        if let Ok(mut answers) = self.answers.lock() {
-            answers.insert(self.client.path.clone(), (is_ok, reason.to_owned()));
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.answer(&self.client, is_ok, reason);
         }
         Ok(())
     }
@@ -1826,10 +2011,10 @@ fn serve_timed(
                     restore: restore.clone(),
                     share: share.clone(),
                     active: AtomicBool::new(active),
+                    locked: AtomicBool::new(false),
                     policy,
                     perform,
                     dialogs: Arc::default(),
-                    answers: Arc::default(),
                     phase: Arc::new(AtomicU8::new(PHASE_INITIALIZATION)),
                     end_timeout,
                     ends,
@@ -1859,90 +2044,89 @@ fn serve_timed(
                     // UnregisterRestore crashed (gnome-session watches its
                     // bus name the same way).
                     restore.change(|store| ((), store.vanished(&name)));
-                    let (gone, gone_clients, changed) = {
-                        let Ok(mut registry) = registry.lock() else {
-                            return;
-                        };
-                        if !registry.holds(&name) {
-                            continue;
-                        }
-                        let gone = registry.vanished(&name);
-                        let gone_clients = registry.vanished_clients(&name);
-                        (
-                            gone,
-                            gone_clients,
-                            share.publish(registry.inhibited_actions()),
-                        )
-                    };
                     let Ok(manager) = conn.object_server().interface::<_, Manager>(PATH).await
                     else {
                         return;
                     };
-                    let emitter = manager.signal_emitter().clone();
-                    retire(conn.object_server(), &emitter, &gone).await;
-                    retire_clients(conn.object_server(), &emitter, &gone_clients).await;
-                    if changed {
-                        let _ = manager
-                            .get()
-                            .await
-                            .inhibited_actions_changed(&emitter)
-                            .await;
-                    }
+                    let emitter = manager.signal_emitter();
+                    let node = manager.get().await;
+                    node.forget_sender(conn.object_server(), emitter, &name)
+                        .await;
                 }
             });
         })
         .map_err(|e| zbus::Error::Failure(e.to_string()))
 }
 
-/// Whether this process's logind session is the active one
-/// (`gsm-systemd.c`); without logind the session counts as active, as
-/// gnome-session's null system does. Follows later changes into the
-/// served `SessionIsActive`.
-fn follow_logind_session(session: zbus::Connection) -> bool {
-    let Ok((system, active, mut changes)) = zbus::block_on(async {
-        let system = zbus::Connection::system().await?;
-        let path = crate::logind_session::current_session_path(&system).await?;
-        let logind_session = zbus::Proxy::new(
-            &system,
+/// Make the served manager follow the logind session at `path` on
+/// `system` (`gsm-systemd.c` `on_session_property_changed`). Its current
+/// state is applied before this returns, and read only once the changes
+/// are subscribed to, so none is lost in between. Each property stands
+/// alone: one that cannot be read keeps the value it was served with.
+fn follow_logind_session(
+    session: &zbus::Connection,
+    system: &zbus::Connection,
+    path: zbus::OwnedObjectPath,
+) -> zbus::Result<()> {
+    let (manager, mut active_changes, mut locked_changes) = zbus::block_on(async {
+        let manager = session
+            .object_server()
+            .interface::<_, Manager>(PATH)
+            .await?;
+        let logind = zbus::Proxy::new(
+            system,
             "org.freedesktop.login1",
             path,
             "org.freedesktop.login1.Session",
         )
         .await?;
-        let active = logind_session
-            .get_property::<bool>("Active")
-            .await
-            .unwrap_or(true);
-        let changes = logind_session
-            .receive_property_changed::<bool>("Active")
-            .await;
-        zbus::Result::Ok((system, active, changes))
-    }) else {
-        return true;
-    };
-    let _ = std::thread::Builder::new()
-        .name("tuna-session-active".into())
+        let active_changes = logind.receive_property_changed::<bool>("Active").await;
+        let locked_changes = logind.receive_property_changed::<bool>("LockedHint").await;
+        let node = manager.get().await;
+        if let Ok(active) = logind.get_property::<bool>("Active").await {
+            node.set_active(manager.signal_emitter(), active).await;
+        }
+        if let Ok(locked) = logind.get_property::<bool>("LockedHint").await {
+            node.set_locked(manager.signal_emitter(), locked).await;
+        }
+        drop(node);
+        zbus::Result::Ok((manager, active_changes, locked_changes))
+    })?;
+    std::thread::Builder::new()
+        .name("tuna-session-logind".into())
         .spawn(move || {
-            let _system = system;
-            zbus::block_on(async {
-                while let Some(change) = changes.next().await {
-                    let Ok(active) = change.get().await else {
-                        continue;
-                    };
-                    let Ok(manager) = session.object_server().interface::<_, Manager>(PATH).await
-                    else {
-                        return;
-                    };
-                    let node = manager.get().await;
-                    if node.active.swap(active, Ordering::AcqRel) != active {
-                        let _ = node
-                            .session_is_active_changed(manager.signal_emitter())
-                            .await;
+            let active = async {
+                while let Some(change) = active_changes.next().await {
+                    if let Ok(active) = change.get().await {
+                        let node = manager.get().await;
+                        node.set_active(manager.signal_emitter(), active).await;
                     }
                 }
-            });
-        });
-    active
+            };
+            let locked = async {
+                while let Some(change) = locked_changes.next().await {
+                    if let Ok(locked) = change.get().await {
+                        let node = manager.get().await;
+                        node.set_locked(manager.signal_emitter(), locked).await;
+                    }
+                }
+            };
+            zbus::block_on(futures_lite::future::zip(active, locked));
+        })
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+    Ok(())
+}
+
+/// [`follow_logind_session`] for this process's own session. Without
+/// logind the session stays active and unlocked, as gnome-session's null
+/// system has it.
+fn follow_own_logind_session(session: &zbus::Connection) {
+    let _ = zbus::block_on(async {
+        let system = zbus::Connection::system().await?;
+        let path = crate::logind_session::current_session_path(&system).await?;
+        zbus::Result::Ok((system, path))
+    })
+    .and_then(|(system, path)| follow_logind_session(session, &system, path));
 }
 
 /// How long after the manager takes its name the first saved app is
@@ -2002,7 +2186,6 @@ pub fn start(wayland_display: &str) -> Share {
                     return;
                 }
             };
-            let active = follow_logind_session(conn.clone());
             if let Some(system) = crate::session_system_inhibitor::start() {
                 let _ = served.system.set(system);
             }
@@ -2013,13 +2196,16 @@ pub fn start(wayland_display: &str) -> Share {
             )
             .unwrap_or(false);
             let restore = Restore::new(enabled);
-            let watcher = match serve_on(&conn, registry, served, active, restore.clone()) {
+            let watcher = match serve_on(&conn, registry, served, true, restore.clone()) {
                 Ok(watcher) => watcher,
                 Err(e) => {
                     eprintln!("tuna-compositor: session manager: not served: {e}");
                     return;
                 }
             };
+            // Before the name is taken, so its first reader sees the session
+            // as logind does.
+            follow_own_logind_session(&conn);
             let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
             match zbus::block_on(conn.request_name_with_flags(NAME, flags)) {
                 Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
@@ -2091,6 +2277,40 @@ mod tests {
         assert_eq!(registry.paths(), vec![copy.path.clone()]);
     }
 
+    /// #1840: the session manager introspection XML must strict-parse.
+    /// zbus renders each method's doc comment as an XML comment, and
+    /// XML 1.0 forbids `--` inside a comment, so a literal flag such as
+    /// `--signal-init` in a doc comment made the whole reply unparseable
+    /// for strict parsers.
+    #[test]
+    fn session_manager_introspection_is_strict_xml() {
+        let manager = Manager {
+            registry: Arc::new(Mutex::new(Registry::default())),
+            restore: Restore::disabled(),
+            share: Share::default(),
+            active: AtomicBool::new(true),
+            locked: AtomicBool::new(false),
+            policy: Arc::new(|| (false, true)),
+            perform: Arc::new(|_| {}),
+            dialogs: Arc::default(),
+            phase: Arc::new(AtomicU8::new(PHASE_INITIALIZATION)),
+            end_timeout: END_SESSION_TIMEOUT,
+            ends: Arc::new(|_| false),
+        };
+        let mut xml = String::new();
+        zbus::object_server::Interface::introspect_to_writer(&manager, &mut xml, 0);
+        roxmltree::Document::parse(&xml).expect("introspection XML must strict-parse");
+        assert!(
+            xml.contains("method name=\"Initialized\""),
+            "introspection still documents Initialized:\n{xml}"
+        );
+        // As `org.gnome.SessionManager.xml` declares it.
+        assert!(
+            xml.contains("<property name=\"SessionIsLocked\" type=\"b\" access=\"read\"/>"),
+            "gsd-usb-protection reads SessionIsLocked:\n{xml}"
+        );
+    }
+
     #[test]
     fn a_departed_caller_releases_only_its_own_inhibitors() {
         let mut registry = Registry::default();
@@ -2138,8 +2358,12 @@ mod tests {
     #[test]
     fn clients_register_unregister_and_leave_with_their_bus_name() {
         let mut registry = Registry::default();
-        let a = registry.register_client("org.example.A", "", ":1.1");
-        let b = registry.register_client("org.example.B", "startup", ":1.2");
+        let a = registry
+            .register_client("org.example.A", "", ":1.1")
+            .unwrap();
+        let b = registry
+            .register_client("org.example.B", "startup", ":1.2")
+            .unwrap();
         assert_eq!(a.path, format!("{CLIENT_PREFIX}1"));
         assert_eq!(b.path, format!("{CLIENT_PREFIX}2"));
         assert!(!a.startup_id.is_empty());
@@ -2151,6 +2375,57 @@ mod tests {
         assert_eq!(registry.vanished_clients(":1.2"), vec![b]);
         assert!(registry.clients().is_empty());
         assert!(!registry.holds(":1.2"));
+    }
+
+    #[test]
+    fn clients_are_bounded_per_sender_and_by_id_length() {
+        let mut registry = Registry::default();
+        let longest = "x".repeat(MAX_TEXT_BYTES);
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert!(registry.register_client(&long, "", ":1.1").is_err());
+        assert!(registry.register_client("a", &long, ":1.1").is_err());
+        assert!(registry.clients().is_empty());
+        let first = registry
+            .register_client(&longest, &longest, ":1.1")
+            .unwrap();
+        for _ in 1..MAX_CLIENTS_PER_SENDER {
+            registry.register_client("a", "", ":1.1").unwrap();
+        }
+        assert!(registry.register_client("a", "", ":1.1").is_err());
+        registry
+            .register_client("b", "", ":1.2")
+            .expect("another caller has its own bound");
+        registry.unregister_client(&first.path, ":1.1").unwrap();
+        registry
+            .register_client("a", "", ":1.1")
+            .expect("unregistering makes room");
+    }
+
+    #[test]
+    fn a_clients_answer_is_cut_and_goes_with_its_client() {
+        let mut registry = Registry::default();
+        let a = registry.register_client("a", "", ":1.1").unwrap();
+        let b = registry.register_client("b", "", ":1.2").unwrap();
+        // The cut never splits a character.
+        registry.answer(&a, false, &"é".repeat(MAX_TEXT_BYTES).replacen('é', "x", 1));
+        let (ok, reason) = &registry.answers[&a.path];
+        assert!(!ok);
+        assert_eq!(reason.len(), MAX_TEXT_BYTES - 1);
+        assert_eq!(
+            registry.unanswered(&[a.clone(), b.clone()]),
+            vec![b.clone()]
+        );
+        registry.answer(&b, true, "");
+
+        registry.unregister_client(&a.path, ":1.1").unwrap();
+        assert!(!registry.answers.contains_key(&a.path));
+        registry.vanished_clients(":1.2");
+        assert!(registry.answers.is_empty());
+        // An answer still on its way when the client left is not kept, and
+        // a client that left is not waited for.
+        registry.answer(&a, false, "late");
+        assert!(registry.answers.is_empty());
+        assert!(registry.unanswered(&[a, b]).is_empty());
     }
 
     #[test]
@@ -2239,6 +2514,8 @@ mod tests {
         let observer = bus.connect();
         let manager = proxy(&observer, PATH, "org.gnome.SessionManager");
         assert!(zbus::block_on(manager.get_property::<bool>("SessionIsActive")).unwrap());
+        // Until logind says otherwise.
+        assert!(!zbus::block_on(manager.get_property::<bool>("SessionIsLocked")).unwrap());
         assert_eq!(
             zbus::block_on(manager.get_property::<u32>("InhibitedActions")).unwrap(),
             0
@@ -2328,6 +2605,196 @@ mod tests {
                     && message == "Unable to uninhibit: Invalid cookie"),
             "{invalid:?}"
         );
+    }
+
+    const LOGIND_SESSION: &str = "/org/freedesktop/login1/session/_31";
+
+    /// logind's session object; `active` is `None` when it cannot be read.
+    struct FakeLogindSession {
+        active: Option<bool>,
+        locked_hint: bool,
+    }
+
+    #[interface(name = "org.freedesktop.login1.Session")]
+    impl FakeLogindSession {
+        #[zbus(property)]
+        fn active(&self) -> zbus::fdo::Result<bool> {
+            self.active
+                .ok_or_else(|| zbus::fdo::Error::Failed("unreadable".into()))
+        }
+
+        #[zbus(property)]
+        fn locked_hint(&self) -> bool {
+            self.locked_hint
+        }
+    }
+
+    /// The manager served on a private bus and following a fake logind
+    /// session there. Every `PropertiesChanged` it sends arrives on `heard`.
+    struct Followed {
+        logind: zbus::Connection,
+        observer: zbus::Connection,
+        heard: std::sync::mpsc::Receiver<Vec<(String, bool)>>,
+        _service: zbus::Connection,
+        _bus: TestBus,
+    }
+
+    impl Followed {
+        fn new(session: FakeLogindSession) -> Self {
+            let bus = TestBus::spawn();
+            let logind = bus.connect();
+            zbus::block_on(logind.object_server().at(LOGIND_SESSION, session)).unwrap();
+            zbus::block_on(logind.request_name("org.freedesktop.login1")).unwrap();
+            let service = bus.connect();
+            let _watcher = serve_on(
+                &service,
+                Arc::new(Mutex::new(Registry::default())),
+                Share::default(),
+                true,
+                Restore::disabled(),
+            )
+            .unwrap();
+            zbus::block_on(service.request_name(NAME)).unwrap();
+
+            let observer = bus.connect();
+            let properties = proxy(&observer, PATH, "org.freedesktop.DBus.Properties");
+            let mut signals =
+                zbus::block_on(properties.receive_signal("PropertiesChanged")).unwrap();
+            let (tell, heard) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                while let Some(signal) = zbus::block_on(signals.next()) {
+                    let (_, changed, _): (
+                        String,
+                        HashMap<String, zbus::OwnedVariant>,
+                        Vec<String>,
+                    ) = signal.body().deserialize().unwrap();
+                    let changed = changed
+                        .into_iter()
+                        .map(|(name, value)| (name, bool::try_from(value).unwrap()))
+                        .collect();
+                    if tell.send(changed).is_err() {
+                        return;
+                    }
+                }
+            });
+
+            let path = zbus::OwnedObjectPath::try_from(LOGIND_SESSION).unwrap();
+            follow_logind_session(&service, &bus.connect(), path).unwrap();
+            Self {
+                logind,
+                observer,
+                heard,
+                _service: service,
+                _bus: bus,
+            }
+        }
+
+        fn read(&self, name: &str) -> bool {
+            let manager = proxy(&self.observer, PATH, NAME);
+            zbus::block_on(manager.get_property::<bool>(name)).unwrap()
+        }
+
+        /// logind changes one property of the session and says so.
+        fn logind_sets(&self, name: &str, value: bool) {
+            zbus::block_on(async {
+                let session = self
+                    .logind
+                    .object_server()
+                    .interface::<_, FakeLogindSession>(LOGIND_SESSION)
+                    .await
+                    .unwrap();
+                let mut state = session.get_mut().await;
+                let emitter = session.signal_emitter();
+                match name {
+                    "Active" => {
+                        state.active = Some(value);
+                        state.active_changed(emitter).await.unwrap();
+                    }
+                    "LockedHint" => {
+                        state.locked_hint = value;
+                        state.locked_hint_changed(emitter).await.unwrap();
+                    }
+                    other => panic!("no {other}"),
+                }
+            });
+        }
+
+        fn next_change(&self) -> Vec<(String, bool)> {
+            self.heard
+                .recv_timeout(Duration::from_secs(5))
+                .expect("PropertiesChanged arrives")
+        }
+    }
+
+    /// gsd-usb-protection caches `SessionIsLocked` on its change signal, so
+    /// each way needs one, and only its own.
+    #[test]
+    fn session_is_locked_follows_loginds_locked_hint() {
+        let followed = Followed::new(FakeLogindSession {
+            active: Some(true),
+            locked_hint: false,
+        });
+        assert!(!followed.read("SessionIsLocked"));
+        for locked in [true, false] {
+            followed.logind_sets("LockedHint", locked);
+            assert_eq!(
+                followed.next_change(),
+                [("SessionIsLocked".to_owned(), locked)]
+            );
+            assert_eq!(followed.read("SessionIsLocked"), locked);
+            assert!(followed.read("SessionIsActive"));
+        }
+        followed.logind_sets("LockedHint", true);
+        followed.next_change();
+        for active in [false, true] {
+            followed.logind_sets("Active", active);
+            assert_eq!(
+                followed.next_change(),
+                [("SessionIsActive".to_owned(), active)]
+            );
+            assert_eq!(followed.read("SessionIsActive"), active);
+            assert!(followed.read("SessionIsLocked"));
+        }
+        // The same value again is no change: the next signal is the unlock's.
+        followed.logind_sets("LockedHint", true);
+        followed.logind_sets("LockedHint", false);
+        assert_eq!(
+            followed.next_change(),
+            [("SessionIsLocked".to_owned(), false)]
+        );
+    }
+
+    /// The lock logind already holds counts at once, and an unreadable
+    /// `Active` neither hides it nor stops later changes.
+    #[test]
+    fn a_lock_from_before_the_follower_counts_even_when_active_is_unreadable() {
+        let followed = Followed::new(FakeLogindSession {
+            active: None,
+            locked_hint: true,
+        });
+        assert!(followed.read("SessionIsLocked"));
+        assert!(followed.read("SessionIsActive"));
+        assert_eq!(
+            followed.next_change(),
+            [("SessionIsLocked".to_owned(), true)]
+        );
+        followed.logind_sets("LockedHint", false);
+        assert_eq!(
+            followed.next_change(),
+            [("SessionIsLocked".to_owned(), false)]
+        );
+    }
+
+    #[test]
+    fn can_shutdown_answers_like_gnome_session_51() {
+        let yes = |a: &str| vec!["no".to_owned(), a.to_owned()];
+        // disable-log-out answers false whatever logind can do.
+        assert!(!can_shutdown(true, &yes("yes")));
+        assert!(can_shutdown(false, &yes("yes")));
+        assert!(can_shutdown(false, &yes("challenge")));
+        assert!(!can_shutdown(false, &yes("na")));
+        // No logind answer: nothing can stop the machine.
+        assert!(!can_shutdown(false, &[]));
     }
 
     #[test]
@@ -2568,6 +3035,39 @@ mod tests {
         assert_eq!(performed.lock().unwrap()[3], Act::End(EndSession::Logout));
     }
 
+    /// V-SUSPEND-MENU names logind's caller by its bus connection after
+    /// the wake, so the connection must outlive the call.
+    #[test]
+    fn logind_calls_share_one_connection_until_it_closes() {
+        let slot = Mutex::new(None);
+        let mut peers = Vec::new();
+        let mut connect = || {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            let guid = zbus::Guid::generate();
+            zbus::block_on(async {
+                let (ours, theirs) = futures_lite::future::try_zip(
+                    zbus::connection::Builder::unix_stream(ours).p2p().build(),
+                    zbus::connection::Builder::unix_stream(theirs)
+                        .server(guid)
+                        .p2p()
+                        .build(),
+                )
+                .await?;
+                peers.push(theirs);
+                zbus::Result::Ok(ours)
+            })
+        };
+        let first = kept_connection(&slot, &mut connect).unwrap();
+        drop(first);
+        let kept = kept_connection(&slot, &mut connect).unwrap();
+        assert!(!kept.is_closed());
+        zbus::block_on(kept.close()).unwrap();
+        // A lost bus is not kept: the next request connects again.
+        let again = kept_connection(&slot, &mut connect).unwrap();
+        assert!(!again.is_closed());
+        assert_eq!(peers.len(), 2, "one connection, and one after it closed");
+    }
+
     #[test]
     fn registered_clients_are_asked_before_the_dialog_and_may_object() {
         let bus = TestBus::spawn();
@@ -2681,7 +3181,137 @@ mod tests {
         assert!(clients.is_empty());
     }
 
+    /// #1472: a caller cannot size the manager's state: long ids and more
+    /// than 32 clients are refused, and an objection's reason is cut.
+    #[test]
+    fn a_bus_caller_cannot_register_or_answer_without_bound() {
+        let bus = TestBus::spawn();
+        let service = bus.connect();
+        let (perform, _performed) = recorder();
+        let policy: Policy = Arc::new(|| (false, true));
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let _watcher =
+            serve_with(&service, registry, Share::default(), true, policy, perform).unwrap();
+        zbus::block_on(service.request_name(NAME)).unwrap();
+        let (shell, opened) = fake_shell(&bus);
+
+        let client = bus.connect();
+        let manager = proxy(&client, PATH, "org.gnome.SessionManager");
+        let register = |app_id: &str, startup_id: &str| {
+            zbus::block_on(
+                manager
+                    .call::<_, _, zbus::OwnedObjectPath>("RegisterClient", &(app_id, startup_id)),
+            )
+        };
+        let long = "x".repeat(1 << 20);
+        for (app_id, startup_id) in [(long.as_str(), ""), ("org.example.A", long.as_str())] {
+            assert_eq!(
+                error_name(register(app_id, startup_id).map(|_| ())),
+                "org.gnome.SessionManager.GeneralError"
+            );
+        }
+        let ids: Vec<_> = (0..32)
+            .map(|_| register("org.example.A", "").unwrap())
+            .collect();
+        assert_eq!(
+            error_name(register("org.example.A", "").map(|_| ())),
+            "org.gnome.SessionManager.GeneralError"
+        );
+
+        // Unregistering makes room again; one client is left to object.
+        for id in &ids {
+            zbus::block_on(manager.call::<_, _, ()>("UnregisterClient", &(id,))).unwrap();
+        }
+        let id = register("org.example.A", "").unwrap();
+        let responder = client.clone();
+        std::thread::spawn(move || {
+            zbus::block_on(async {
+                let mut stream = zbus::MessageStream::from(&responder);
+                while let Some(Ok(message)) = stream.next().await {
+                    if message.header().member().map(|m| m.as_str()) == Some("QueryEndSession") {
+                        let _ = proxy(&responder, id.as_str(), CLIENT_PRIVATE_IFACE)
+                            .call::<_, _, ()>("EndSessionResponse", &(false, long.as_str()))
+                            .await;
+                    }
+                }
+            });
+        });
+        let reboot = call_in_thread(&bus, "Reboot", None);
+        wait_until("Reboot's dialog", || opened.lock().unwrap().len() == 1);
+        let listed = opened.lock().unwrap()[0].3.clone();
+        assert_eq!(listed.len(), 1, "a long reason still objects");
+        let objection = proxy(&shell, &listed[0], "org.gnome.SessionManager.Inhibitor");
+        let reason: String = zbus::block_on(objection.call("GetReason", &())).unwrap();
+        assert_eq!(reason, "x".repeat(1024));
+        answer(&shell, "Canceled");
+        assert_eq!(error_name(reboot.join().unwrap()), CANCELLED);
+    }
+
     type Heard = Arc<Mutex<Vec<(String, Option<u32>, Instant)>>>;
+
+    /// Callers that send a request and leave at once, without waiting for
+    /// the reply: the departure may be handled before the request, and what
+    /// the request then stored must go all the same.
+    #[test]
+    fn a_caller_gone_before_its_request_is_handled_leaves_nothing() {
+        let bus = TestBus::spawn();
+        let service = bus.connect();
+        let (perform, _performed) = recorder();
+        let policy: Policy = Arc::new(|| (false, true));
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let _watcher = serve_with(
+            &service,
+            registry.clone(),
+            Share::default(),
+            true,
+            policy,
+            perform,
+        )
+        .unwrap();
+        zbus::block_on(service.request_name(NAME)).unwrap();
+
+        let witness = bus.connect();
+        let manager = proxy(&witness, PATH, "org.gnome.SessionManager");
+        let mut left = Vec::new();
+        for _ in 0..100 {
+            let caller = bus.connect();
+            let requests = proxy(&caller, PATH, "org.gnome.SessionManager");
+            zbus::block_on(async {
+                for _ in 0..4 {
+                    requests
+                        .call_noreply("RegisterClient", &("org.example.Gone", ""))
+                        .await
+                        .unwrap();
+                    requests
+                        .call_noreply("Inhibit", &("org.example.Gone", 0u32, "busy", FLAG_IDLE))
+                        .await
+                        .unwrap();
+                }
+            });
+            left.push(caller.unique_name().unwrap().to_string());
+            drop(requests);
+            let _ = zbus::block_on(caller.close());
+        }
+        // Answered after everything sent before it was at least received.
+        let _: bool = zbus::block_on(manager.call("IsInhibited", &(FLAG_IDLE,))).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        wait_until("nothing kept for callers that left", || {
+            let registry = registry.lock().unwrap();
+            !left.iter().any(|name| registry.holds(name))
+        });
+        let clients: Vec<zbus::OwnedObjectPath> =
+            zbus::block_on(manager.call("GetClients", &())).unwrap();
+        assert!(clients.is_empty());
+        assert!(!zbus::block_on(manager.call::<_, _, bool>("IsInhibited", &(FLAG_IDLE,))).unwrap());
+
+        // Nor are their objects still exported.
+        let node: String = zbus::block_on(
+            proxy(&witness, PATH, "org.freedesktop.DBus.Introspectable").call("Introspect", &()),
+        )
+        .unwrap();
+        assert!(!node.contains("node name=\"Client"), "{node}");
+        assert!(!node.contains("node name=\"Inhibitor"), "{node}");
+    }
 
     /// Each end carried out: when, and whether a newcomer then saw the
     /// session running and how its `RegisterClient` failed.

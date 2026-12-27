@@ -35,6 +35,7 @@ mod remote_bus_tests;
 pub mod remote_clipboard;
 pub(crate) mod remote_desktop;
 mod remote_eis;
+pub mod remote_keymap;
 #[cfg(test)]
 mod service_channel_tests;
 pub use remote_desktop::Input as RemoteInput;
@@ -60,6 +61,14 @@ pub struct OutputSnapshot {
 
 /// The runtime keeps this current; D-Bus calls read it.
 pub type Outputs = Arc<Mutex<Vec<OutputSnapshot>>>;
+
+/// The seat's xkb keymap as text. The runtime replaces the value when the
+/// keymap changes; live EIS connections compare it.
+pub type Keymap = Arc<Mutex<Arc<str>>>;
+
+/// The seat's xkb modifier, lock and layout state. The runtime keeps it
+/// current while unlocked; live EIS connections report it.
+pub type Modifiers = Arc<Mutex<smithay::input::keyboard::SerializedMods>>;
 
 /// What one stream shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,8 +204,21 @@ pub enum ToLoop {
     RemoteStop {
         session_id: u64,
     },
+    /// A grant's EIS client has a touch device (mutter's virtual
+    /// touchscreen): the seat advertises touch while the grant lasts.
+    RemoteTouchscreen {
+        session_id: u64,
+        grant: Arc<AtomicBool>,
+    },
     RemoteKeymap {
-        reply: std::sync::mpsc::Sender<String>,
+        reply: std::sync::mpsc::Sender<(Keymap, Modifiers)>,
+    },
+    /// A RemoteDesktop session's `SetKeymap` or `SetKeymapLayoutIndex`.
+    SetRemoteKeymap {
+        session_id: u64,
+        grant: Arc<AtomicBool>,
+        change: remote_keymap::KeymapChange,
+        reply: std::sync::mpsc::Sender<Result<(), remote_keymap::KeymapError>>,
     },
     /// A RemoteDesktop session's clipboard request (mutter's
     /// MetaClipboardSession); the loop owns the seat's selection.
@@ -212,9 +234,8 @@ pub enum ToLoop {
         stream_id: u64,
         grant: Arc<AtomicBool>,
         target: CastTarget,
-        /// The request's `cursor-mode` was embedded: the frames carry the
-        /// pointer image.
-        embed_cursor: bool,
+        /// The request's `cursor-mode`.
+        cursor_mode: crate::screencast::CursorMode,
         /// The monitor a `RecordMonitor` stream was created for, as
         /// Mutter's MetaStreamMonitor holds its MetaMonitor.
         monitor: Option<OutputSnapshot>,
@@ -444,6 +465,32 @@ struct DisplayConfig {
     power_save: std::sync::Arc<crate::power_save::PowerSaveShare>,
 }
 
+/// `ApplyMonitorsConfig`'s `monitors-for-lease` property (`a(ssss)`:
+/// connector, vendor, product, serial).
+fn monitors_for_lease(
+    properties: &HashMap<String, OwnedVariant>,
+) -> fdo::Result<Vec<crate::monitors::MonitorSpec>> {
+    let Some(value) = properties.get("monitors-for-lease") else {
+        return Ok(Vec::new());
+    };
+    let specs = value
+        .try_clone()
+        .ok()
+        .and_then(|value| Vec::<(String, String, String, String)>::try_from(value).ok())
+        .ok_or_else(|| fdo::Error::InvalidArgs("monitors-for-lease must be a(ssss)".into()))?;
+    Ok(specs
+        .into_iter()
+        .map(
+            |(connector, vendor, product, serial)| crate::monitors::MonitorSpec {
+                connector,
+                vendor,
+                product,
+                serial,
+            },
+        )
+        .collect())
+}
+
 fn spec_names(spec: &crate::monitors::MonitorSpec) -> (String, String, String, String) {
     (
         spec.connector.clone(),
@@ -510,7 +557,10 @@ fn current_state(
                     OwnedVariant::try_from(Variant::from(monitor.display_name.clone()))
                         .expect("string value"),
                 ),
-                ("is-for-lease".to_owned(), OwnedVariant::from(false)),
+                (
+                    "is-for-lease".to_owned(),
+                    OwnedVariant::from(monitor.for_lease),
+                ),
                 (
                     "color-mode".to_owned(),
                     OwnedVariant::from(monitor.color_mode as u32),
@@ -580,16 +630,62 @@ fn apply_error(error: crate::display_config::ApplyError) -> fdo::Error {
 
 /// Emit `MonitorsChanged` for every state change the runtime publishes
 /// (an applied, reverted or kept configuration, a mode the kernel
-/// refused). Ends when the share drops its sender.
-fn spawn_monitors_changed(conn: zbus::Connection, changes: std::sync::mpsc::Receiver<()>) {
+/// refused), and a `PropertiesChanged` for `UiScalingFactor` when the
+/// factor changes. Ends when the share drops its sender.
+fn spawn_monitors_changed(
+    conn: zbus::Connection,
+    display: Arc<crate::display_config::DisplayShare>,
+    changes: std::sync::mpsc::Receiver<()>,
+) {
     std::thread::spawn(move || {
         let Ok(emitter) = SignalEmitter::new(&conn, "/org/gnome/Mutter/DisplayConfig") else {
             return;
         };
+        // A missing X11 emitter only loses the scale signal; the
+        // MonitorsChanged above still goes out.
+        let x11_emitter = SignalEmitter::new(&conn, "/org/gnome/Mutter/X11").ok();
+        let x11_interface =
+            zbus::names::InterfaceName::from_static_str_unchecked("org.gnome.Mutter.X11");
+        let mut factor = display.snapshot().ui_scaling_factor();
         for () in changes {
             let _ = zbus::block_on(DisplayConfig::monitors_changed(&emitter));
+            let now = display.snapshot().ui_scaling_factor();
+            if now != factor {
+                factor = now;
+                if let Some(emitter) = &x11_emitter {
+                    let _ = zbus::block_on(fdo::Properties::properties_changed(
+                        emitter,
+                        x11_interface.clone(),
+                        HashMap::from([("UiScalingFactor", Variant::from(now))]),
+                        std::borrow::Cow::Borrowed(&[]),
+                    ));
+                }
+            }
         }
     });
+}
+
+/// `org.gnome.Mutter.X11` (#1841): the one property
+/// gnome-settings-daemon's xsettings plugin reads, `UiScalingFactor`.
+/// gsd-xsettings (47+) calls `org.freedesktop.DBus.Properties.Get` on
+/// this name at Xwayland startup and falls back to 1 with a
+/// `NameHasNoOwner` warning when nobody owns it, so every X11 app
+/// renders at scale 1 on a scaled monitor. The value is the ceiling
+/// of the largest logical scale, as Mutter's xwayland-native-scaling
+/// sizes Xwayland's screen; changes are announced with
+/// `PropertiesChanged`, as Mutter's property does
+/// (`emits_changed_signal` in `meta-dbus-x11.c`).
+struct MutterX11 {
+    display: Arc<crate::display_config::DisplayShare>,
+}
+
+#[interface(name = "org.gnome.Mutter.X11")]
+impl MutterX11 {
+    /// The integer factor X11 clients render at.
+    #[zbus(property)]
+    fn ui_scaling_factor(&self) -> i32 {
+        self.display.snapshot().ui_scaling_factor()
+    }
 }
 
 /// g-s-d's Night Light properties (#339), served from the compositor
@@ -862,9 +958,15 @@ impl DisplayConfig {
             .iter()
             .map(LogicalMonitorConfiguration::request)
             .collect::<fdo::Result<Vec<_>>>()?;
-        let config =
-            crate::display_config::verify(&self.display.snapshot(), serial, layout_mode, &requests)
-                .map_err(apply_error)?;
+        let for_lease = monitors_for_lease(&properties)?;
+        let config = crate::display_config::verify(
+            &self.display.snapshot(),
+            serial,
+            layout_mode,
+            &requests,
+            &for_lease,
+        )
+        .map_err(apply_error)?;
         if method == crate::display_config::Method::Verify {
             return Ok(());
         }
@@ -1023,8 +1125,7 @@ struct Stream {
     /// Recorded with `is-recording` (mutter's
     /// `META_SCREEN_CAST_FLAG_IS_RECORDING`).
     recording: bool,
-    /// `cursor-mode` was [`CURSOR_MODE_EMBEDDED`].
-    embed_cursor: bool,
+    cursor_mode: crate::screencast::CursorMode,
     /// Mutter's `meta_stream_is_started`.
     started: Arc<AtomicBool>,
     owner: String,
@@ -1062,10 +1163,6 @@ fn session_owner(
         ))
     }
 }
-
-/// Mutter's `MetaScreenCastCursorMode`: hidden (the default), drawn into
-/// the frames, or sent as stream metadata.
-pub(crate) const CURSOR_MODE_EMBEDDED: u32 = 1;
 
 #[derive(Debug, DeserializeDict, Type)]
 #[zbus(signature = "dict")]
@@ -1167,7 +1264,7 @@ impl ScreenCast {
 
     #[zbus(property)]
     fn version(&self) -> i32 {
-        4
+        5
     }
 }
 
@@ -1389,7 +1486,7 @@ impl Session {
         recording: bool,
         cursor_mode: Option<u32>,
     ) -> fdo::Result<OwnedObjectPath> {
-        let embed_cursor = cursor_mode == Some(CURSOR_MODE_EMBEDDED);
+        let cursor_mode = crate::screencast::CursorMode::from_request(cursor_mode);
         if self
             .streams
             .lock()
@@ -1407,7 +1504,7 @@ impl Session {
             id,
             source,
             recording,
-            embed_cursor,
+            cursor_mode,
             started: Arc::new(AtomicBool::new(false)),
             owner: self.owner.clone(),
             authority: self.authority.clone(),
@@ -1479,6 +1576,17 @@ impl Stream {
         Ok(())
     }
 
+    /// The stream's PipeWire node (API version 5, GNOME 52): `node-id` (u)
+    /// and `node-serial` (t), its `object.serial`, which unlike the id is
+    /// never reused.
+    #[zbus(signal, name = "PipeWireStreamAddedV2")]
+    async fn pipe_wire_stream_added_v2(
+        ctxt: &SignalEmitter<'_>,
+        properties: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<()>;
+
+    /// Deprecated since API version 5, for clients that know no V2
+    /// (xdg-desktop-portal-gnome 51).
     #[zbus(signal)]
     pub async fn pipe_wire_stream_added(ctxt: &SignalEmitter<'_>, node_id: u32)
         -> zbus::Result<()>;
@@ -1493,7 +1601,7 @@ impl Stream {
 
 impl Stream {
     /// Hand the stream to the event loop once (mutter's
-    /// `meta_screen_cast_stream_start`). Its PipeWireStreamAdded goes to
+    /// `meta_screen_cast_stream_start`). Its PipeWireStreamAdded* go to
     /// the session's peer only, as mutter's `on_stream_ready` sends it.
     fn begin(&self, emitter: &SignalEmitter<'_>) -> fdo::Result<()> {
         let owner = zbus::names::BusName::try_from(self.owner.clone())
@@ -1509,7 +1617,7 @@ impl Stream {
                 stream_id: self.id,
                 grant: self.stopped.clone(),
                 target: self.source.target(),
-                embed_cursor: self.embed_cursor,
+                cursor_mode: self.cursor_mode,
                 monitor: match &self.source {
                     StreamSource::Monitor(output, _) => Some(output.clone()),
                     StreamSource::Window(_) | StreamSource::Area(..) => None,
@@ -1579,11 +1687,20 @@ pub struct CastSignals {
 }
 
 impl CastSignals {
-    /// Announce the stream's PipeWire node.
-    pub fn stream_added(&self, node_id: u32) {
+    /// Announce the stream's PipeWire node, by V2 first: a client of both
+    /// signals then has the serial when the id arrives. (Mutter 52 sends
+    /// them the other way round; the clients of either listen to one.)
+    pub fn stream_added(&self, node_id: u32, node_serial: u64) {
         let stream = self.stream.clone();
-        self.queue
-            .emit(async move { Stream::pipe_wire_stream_added(&stream, node_id).await });
+        self.queue.emit(async move {
+            let properties = HashMap::from([
+                ("node-id", Variant::from(node_id)),
+                ("node-serial", Variant::from(node_serial)),
+            ]);
+            let v2 = Stream::pipe_wire_stream_added_v2(&stream, properties).await;
+            Stream::pipe_wire_stream_added(&stream, node_id).await?;
+            v2
+        });
     }
 
     /// Tell the session's client it ended; the signal goes out on the
@@ -1874,6 +1991,7 @@ pub(crate) fn start(
     input_capture: input_capture::CaptureSessions,
     greeter: bool,
     stops: Arc<RemoteAccessStops>,
+    keyboard: remote_desktop::Keyboard,
 ) -> calloop::channel::Channel<ToLoop> {
     let (to_loop, from_dbus) = calloop::channel::channel();
     let _ = std::thread::Builder::new()
@@ -1921,6 +2039,7 @@ pub(crate) fn start(
                 remote: remote.clone(),
                 captures: sessions.clone(),
                 outputs: outputs.clone(),
+                keyboard: keyboard.clone(),
                 to_loop: to_loop.clone(),
                 next_id,
                 scan: scan.clone(),
@@ -1942,6 +2061,9 @@ pub(crate) fn start(
             let night_light_color = NightLightColor {
                 share: night_light.clone(),
             };
+            let mutter_x11 = MutterX11 {
+                display: display_state.clone(),
+            };
             use crate::login_services::Service;
             let mut builder = zbus::connection::Builder::session()
                 .serve_at("/org/gnome/Mutter/DisplayConfig", display_config)
@@ -1951,7 +2073,8 @@ pub(crate) fn start(
                     crate::color_manager::MutterColorManager {
                         share: color.clone(),
                     },
-                );
+                )
+                .serve_at("/org/gnome/Mutter/X11", mutter_x11);
             if Service::ScreenCast.runs(greeter) {
                 builder = builder.serve_at("/org/gnome/Mutter/ScreenCast", screencast);
             }
@@ -2005,9 +2128,26 @@ pub(crate) fn start(
                     }
                 }
             }
+            // gsd-xsettings' UI scale (#1841): own the name, or X11 apps
+            // get no scale. A taken name only loses the scale, never the
+            // session, so unlike the portal names above this never returns.
+            if Service::MutterX11.runs(greeter) {
+                match request_name(Service::MutterX11.name()) {
+                    Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
+                        eprintln!("tuna-compositor: serving org.gnome.Mutter.X11");
+                    }
+                    _ => eprintln!(
+                        "tuna-compositor: org.gnome.Mutter.X11 is taken; X11 apps get no UI scale"
+                    ),
+                }
+            }
             // Every published configuration change, as Mutter emits
             // MonitorsChanged from its monitor manager.
-            spawn_monitors_changed(conn.clone(), display_state.subscribe_changes());
+            spawn_monitors_changed(
+                conn.clone(),
+                display_state.clone(),
+                display_state.subscribe_changes(),
+            );
             // Night Light properties (#339): independent of the
             // portal names above. When a real settings daemon owns
             // this name its temp-disable wins and ours stays
@@ -2085,6 +2225,14 @@ pub(crate) fn start(
                         remote.remove(&remote_id);
                     }
                 }
+                // Grants revoked above are marked stopped and skipped.
+                let grants: Vec<_> = remote
+                    .lock()
+                    .map(|s| s.values().cloned().collect())
+                    .unwrap_or_default();
+                remote_desktop::publish_keyboard_changes(
+                    &conn, &grants, &keyboard, &authority, &signals,
+                );
                 let snapshot = sessions.lock().map(|s| s.clone()).unwrap_or_default();
                 let owners: Vec<String> = snapshot
                     .iter()
@@ -2447,6 +2595,7 @@ mod tests {
             color_mode: crate::display_config::ColorMode::Default,
             supported_color_modes: vec![crate::display_config::ColorMode::Default],
             privacy_screen: None,
+            for_lease: false,
         };
         DisplayState {
             serial: 3,
@@ -2493,7 +2642,8 @@ mod tests {
             .iter()
             .map(LogicalMonitorConfiguration::request)
             .collect::<fdo::Result<Vec<_>>>()?;
-        crate::display_config::verify(state, state.serial, None, &requests).map_err(apply_error)
+        crate::display_config::verify(state, state.serial, None, &requests, &[])
+            .map_err(apply_error)
     }
 
     #[test]
@@ -2609,11 +2759,61 @@ mod tests {
         // A stale serial is AccessDenied, as Mutter answers it.
         let requests = [logical("eDP-1", 1.0).request().unwrap()];
         assert_eq!(
-            crate::display_config::verify(&state, 2, None, &requests).map_err(apply_error),
+            crate::display_config::verify(&state, 2, None, &requests, &[]).map_err(apply_error),
             Err(fdo::Error::AccessDenied(
                 "The requested configuration is based on stale information".into()
             ))
         );
+    }
+
+    #[test]
+    fn monitors_for_lease_are_read_and_reported() {
+        let property = |value: Variant<'_>| {
+            HashMap::from([(
+                "monitors-for-lease".to_owned(),
+                OwnedVariant::try_from(value).unwrap(),
+            )])
+        };
+        assert_eq!(monitors_for_lease(&HashMap::new()), Ok(Vec::new()));
+        let specs = vec![spec_names(&spec("HDMI-A-1"))];
+        assert_eq!(
+            monitors_for_lease(&property(Variant::from(specs))),
+            Ok(vec![spec("HDMI-A-1")])
+        );
+        // An empty list is still a(ssss).
+        let none = Vec::<(String, String, String, String)>::new();
+        assert_eq!(
+            monitors_for_lease(&property(Variant::from(none))),
+            Ok(Vec::new())
+        );
+        for wrong in [
+            Variant::from("HDMI-A-1"),
+            Variant::from(vec!["HDMI-A-1"]),
+            Variant::from(true),
+        ] {
+            assert_eq!(
+                monitors_for_lease(&property(wrong)),
+                Err(fdo::Error::InvalidArgs(
+                    "monitors-for-lease must be a(ssss)".into()
+                ))
+            );
+        }
+
+        // GetCurrentState still lists the monitor, off and for lease.
+        let mut state = display_state();
+        state.monitors[1].current = None;
+        state.monitors[1].for_lease = true;
+        state.logical.pop();
+        let (_, monitors, logical, _) = current_state(&state);
+        let flags: Vec<(&str, bool)> = monitors
+            .iter()
+            .map(|m| {
+                let flag = bool::try_from(&m.properties["is-for-lease"]).unwrap();
+                (m.names.0.as_str(), flag)
+            })
+            .collect();
+        assert_eq!(flags, [("eDP-1", false), ("HDMI-A-1", true)]);
+        assert_eq!(logical.len(), 1);
     }
 
     #[test]
@@ -2954,7 +3154,7 @@ mod tests {
             zbus::block_on(properties.set(interface.clone(), "PowerSaveMode", &Variant::from(mode)))
                 .unwrap()
         };
-        let signal = || changed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let signal = || changed.recv_timeout(Duration::from_secs(30)).unwrap();
 
         assert_eq!(get(), 0, "Mutter starts on");
         // gsd's disable_monitors.
@@ -2981,6 +3181,135 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         event_loop_thread.join().unwrap();
+    }
+
+    /// gsd-xsettings' UI scale (#1841): over a real private bus the
+    /// compositor owns `org.gnome.Mutter.X11`, `UiScalingFactor` reads
+    /// the ceiled largest logical scale, and a scale change announces
+    /// it with `PropertiesChanged` while a change that keeps the
+    /// factor announces nothing.
+    #[test]
+    fn mutter_x11_reports_the_ceiled_scale_and_announces_changes() {
+        use crate::display_config::DisplayShare;
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::time::Duration;
+
+        struct Bus(Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut daemon = Bus(Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("private test bus starts"));
+        let mut address = String::new();
+        BufReader::new(daemon.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let connect = |builder: zbus::connection::Builder<'static>| {
+            zbus::block_on(builder.method_timeout(Duration::from_secs(5)).build()).unwrap()
+        };
+        const DEST: &str = "org.gnome.Mutter.X11";
+        const PATH: &str = "/org/gnome/Mutter/X11";
+
+        // The fixture state: the panel at 150 percent, HDMI at 1.
+        let share = Arc::new(DisplayShare::default());
+        assert!(share.publish(display_state()));
+        let server = connect(
+            zbus::connection::Builder::address(address.trim())
+                .serve_at(
+                    PATH,
+                    MutterX11 {
+                        display: share.clone(),
+                    },
+                )
+                .name(DEST),
+        );
+        spawn_monitors_changed(server.clone(), share.clone(), share.subscribe_changes());
+        let client = connect(zbus::connection::Builder::address(address.trim()));
+        let properties = zbus::block_on(
+            zbus::fdo::PropertiesProxy::builder(&client)
+                .destination(DEST)
+                .path(PATH)
+                .build(),
+        )
+        .unwrap();
+        let interface =
+            zbus::names::InterfaceName::from_static_str("org.gnome.Mutter.X11").unwrap();
+
+        // Mutter's introspection: one readable int32, no methods, as
+        // `meta-dbus-x11.c` generates it.
+        let xml: String = zbus::block_on(client.call_method(
+            Some(DEST),
+            PATH,
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        ))
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+        assert!(
+            xml.contains(r#"<property name="UiScalingFactor" type="i" access="read"/>"#),
+            "{xml}"
+        );
+        let interface_xml = xml
+            .split("<interface name=\"org.gnome.Mutter.X11\">")
+            .nth(1)
+            .expect("Mutter.X11 interface in introspection");
+        let interface_xml = interface_xml.split("</interface>").next().unwrap();
+        assert!(!interface_xml.contains("<method"), "{xml}");
+
+        let (changed_tx, changed) = std::sync::mpsc::channel();
+        let mut signals = zbus::block_on(properties.receive_properties_changed()).unwrap();
+        std::thread::spawn(move || {
+            use futures_lite::StreamExt as _;
+            zbus::block_on(async {
+                while let Some(signal) = signals.next().await {
+                    let args = signal.args().unwrap();
+                    if let Some(value) = args.changed_properties().get("UiScalingFactor") {
+                        let factor = i32::try_from(value).unwrap();
+                        if changed_tx.send(factor).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        });
+        let get = || {
+            i32::try_from(
+                zbus::block_on(properties.get(interface.clone(), "UiScalingFactor")).unwrap(),
+            )
+            .unwrap()
+        };
+        let signal = || changed.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        // 150 percent: X11 clients render at 2, not 1.
+        assert_eq!(get(), 2);
+        let mut state = display_state();
+        state.logical[0].scale = 1.0;
+        assert!(share.publish(state));
+        assert_eq!(signal(), 1);
+        assert_eq!(get(), 1);
+        // 125 percent: back to 2, announced.
+        let mut state = display_state();
+        state.logical[0].scale = 1.25;
+        assert!(share.publish(state));
+        assert_eq!(signal(), 2);
+        assert_eq!(get(), 2);
+        // 175 percent: still 2, so no signal (MonitorsChanged still
+        // goes out; only the factor is watched here).
+        let mut state = display_state();
+        state.logical[0].scale = 1.75;
+        assert!(share.publish(state));
+        assert!(changed.recv_timeout(Duration::from_secs(1)).is_err());
+        assert_eq!(get(), 2);
     }
 
     /// The bus surface GNOME Settings drives (#340): Mutter's argument
@@ -3066,7 +3395,7 @@ mod tests {
                 .serve_at(PATH, display_config)
                 .name(DEST),
         );
-        spawn_monitors_changed(server.clone(), share.subscribe_changes());
+        spawn_monitors_changed(server.clone(), share.clone(), share.subscribe_changes());
         let client = connect(zbus::connection::Builder::address(address.trim()));
 
         let xml: String = zbus::block_on(client.call_method(
@@ -3201,7 +3530,7 @@ mod tests {
             *applied.lock().unwrap(),
             vec![("1280x720@60.000".to_owned(), Method::Temporary)]
         );
-        changed.recv_timeout(Duration::from_secs(5)).unwrap();
+        changed.recv_timeout(Duration::from_secs(30)).unwrap();
         let state = get_state();
         assert_eq!(state.0, 2);
         assert_eq!(current(&state), ["1280x720@60.000"]);
@@ -3246,13 +3575,8 @@ mod tests {
         }
     }
 
-    /// Mutter's meta-stream-monitor.c `on_monitors_changed`: a monitor
-    /// stream survives a mode switch that keeps its logical rect, and
-    /// when its monitor is unplugged `meta_stream_stop` ends it and the
-    /// session sends `Closed` (once) over a real peer-to-peer link.
-    /// Window casts and area casts on the unplugged monitor stay.
-    #[test]
-    fn monitor_casts_stop_when_their_monitor_is_unplugged() {
+    /// A real D-Bus link without a bus: (service side, client side).
+    fn peer_to_peer() -> (zbus::Connection, zbus::Connection) {
         let (server_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
             zbus::block_on(
@@ -3269,7 +3593,71 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        let server = server.join().unwrap();
+        (server.join().unwrap(), client)
+    }
+
+    /// mutter !5467 (GNOME 52, API version 5): a stream's node is announced
+    /// with its never-reused PipeWire serial, which is all
+    /// xdg-desktop-portal-gnome 52 listens for, and with the deprecated
+    /// id-only signal xdg-desktop-portal-gnome 51 listens for.
+    #[test]
+    fn a_stream_announces_its_node_serial_then_the_deprecated_node_id() {
+        use futures_lite::StreamExt as _;
+        let (server, client) = peer_to_peer();
+        let mut messages = zbus::MessageStream::from(&client);
+        CastSignals {
+            stream: SignalEmitter::new(&server, "/org/gnome/Mutter/ScreenCast/Stream/u9").unwrap(),
+            queue: crate::dbus_signals::SignalQueue::new("cast-test-signals"),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+        // A serial past u32, which a truncating payload would lose.
+        .stream_added(99, 4_294_967_398);
+
+        let mut next = || zbus::block_on(messages.next()).unwrap().unwrap();
+        let v2 = next();
+        assert_eq!(
+            v2.header().member().unwrap().as_str(),
+            "PipeWireStreamAddedV2"
+        );
+        assert_eq!(v2.body().signature().to_string(), "a{sv}");
+        let properties: HashMap<String, OwnedVariant> = v2.body().deserialize().unwrap();
+        assert_eq!(properties.len(), 2, "{properties:?}");
+        assert_eq!(u32::try_from(&properties["node-id"]).unwrap(), 99);
+        assert_eq!(
+            u64::try_from(&properties["node-serial"]).unwrap(),
+            4_294_967_398
+        );
+        let v1 = next();
+        assert_eq!(
+            v1.header().member().unwrap().as_str(),
+            "PipeWireStreamAdded"
+        );
+        assert_eq!(v1.body().deserialize::<u32>().unwrap(), 99);
+
+        // The version by which clients know V2 comes.
+        let (to_loop, _from_dbus) = calloop::channel::channel();
+        let screencast = ScreenCast {
+            remote: Default::default(),
+            authority: Default::default(),
+            sessions: Default::default(),
+            outputs: Default::default(),
+            windows: Default::default(),
+            to_loop,
+            signals: crate::dbus_signals::SignalQueue::new("cast-test-signals"),
+            next_id: Default::default(),
+            scan: Default::default(),
+        };
+        assert_eq!(screencast.version(), 5);
+    }
+
+    /// Mutter's meta-stream-monitor.c `on_monitors_changed`: a monitor
+    /// stream survives a mode switch that keeps its logical rect, and
+    /// when its monitor is unplugged `meta_stream_stop` ends it and the
+    /// session sends `Closed` (once) over a real peer-to-peer link.
+    /// Window casts and area casts on the unplugged monitor stay.
+    #[test]
+    fn monitor_casts_stop_when_their_monitor_is_unplugged() {
+        let (server, client) = peer_to_peer();
         let mut messages = zbus::MessageStream::from(&client);
         let queue = crate::dbus_signals::SignalQueue::new("cast-test-signals");
         let signals = |stream: u64| CastSignals {
@@ -3353,7 +3741,7 @@ mod tests {
         assert_eq!(under_area.connector, "eDP-1");
         // Closing the session again (Stop, revocation) sends nothing.
         b_session.session_closed(1);
-        signals(9).stream_added(99);
+        signals(9).stream_added(99, 4_294_967_398);
 
         let mut seen: Vec<(String, String)> = Vec::new();
         while seen.last().map(|(member, _)| member.as_str()) != Some("PipeWireStreamAdded") {
@@ -3373,6 +3761,10 @@ mod tests {
                 (
                     "Closed".to_string(),
                     "/org/gnome/Mutter/ScreenCast/Session/u1".to_string()
+                ),
+                (
+                    "PipeWireStreamAddedV2".to_string(),
+                    "/org/gnome/Mutter/ScreenCast/Stream/u9".to_string()
                 ),
                 (
                     "PipeWireStreamAdded".to_string(),

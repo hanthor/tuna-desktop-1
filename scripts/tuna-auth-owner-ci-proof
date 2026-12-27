@@ -14,7 +14,7 @@ git rev-parse HEAD > "$out/source.txt"
 git rev-parse --show-toplevel > "$out/root.txt"
 git diff --quiet
 git diff --cached --quiet
-sha256sum Cargo.lock crates/compositor/Cargo.toml scripts/lib/auth-owner-admission.py scripts/lib/auth-display-readiness.py scripts/tuna-auth-owner-ci-proof crates/compositor/src/auth_owner.rs crates/compositor/src/main.rs crates/compositor/src/lib.rs crates/compositor/src/control.rs crates/compositor/src/runtime.rs crates/compositor/src/runtime/auth.rs crates/compositor/src/sleep.rs crates/compositor/src/pam.rs crates/compositor/src/pam_backend.rs crates/compositor/src/pam_helper.rs crates/compositor/src/unlock.rs crates/compositor/src/fprintd.rs crates/compositor/tests/fixtures/pam_conversation.c crates/compositor/tests/auth_owner_runtime.rs crates/compositor/examples/native-auth-owner-probe.rs > "$out/source-sha256.txt"
+sha256sum Cargo.lock crates/compositor/Cargo.toml scripts/lib/auth-owner-admission.py scripts/lib/auth-display-readiness.py scripts/tuna-auth-owner-ci-proof crates/compositor/src/auth_owner.rs crates/compositor/src/main.rs crates/compositor/src/lib.rs crates/compositor/src/control.rs crates/compositor/src/runtime.rs crates/compositor/src/runtime/auth.rs crates/compositor/src/sleep.rs crates/compositor/src/pam.rs crates/compositor/src/pam_backend.rs crates/compositor/src/pam_helper.rs crates/compositor/src/unlock.rs crates/compositor/src/fprintd.rs crates/compositor/src/logind_session.rs crates/compositor/tests/fixtures/pam_conversation.c crates/compositor/tests/fixtures/pam_confdir.c crates/compositor/tests/auth_owner_runtime.rs crates/compositor/examples/native-auth-owner-probe.rs > "$out/source-sha256.txt"
 cargo metadata --locked --no-deps --format-version=1 > "$out/metadata.json"
 pretest_phase=test_build
 cargo test --locked -p tuna-compositor --test auth_owner_runtime --no-run --message-format=json > "$out/build.json"
@@ -75,6 +75,16 @@ DISPLAY=":$display_num" TUNA_REQUIRE_AUTH_OWNER_RUNTIME=1 TUNA_AUTH_OWNER_ARTIFA
     "$test_executable" --exact actual_main_runtime_fingerprint_setting_enforced --nocapture 2>&1 | tee "$out/test-fingerprint-setting.log"
 grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$out/test-fingerprint-setting.log"
 grep -q '^auth owner fingerprint-setting runtime receipt: ' "$out/test-fingerprint-setting.log"
+DISPLAY=":$display_num" TUNA_REQUIRE_AUTH_OWNER_RUNTIME=1 TUNA_AUTH_OWNER_ARTIFACTS="$out/runtime-smartcard" \
+    timeout --kill-after=3s 45s \
+    "$test_executable" --exact actual_main_runtime_smartcard_through_pam --nocapture 2>&1 | tee "$out/test-smartcard.log"
+grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$out/test-smartcard.log"
+grep -q '^auth owner smartcard runtime receipt: ' "$out/test-smartcard.log"
+DISPLAY=":$display_num" TUNA_REQUIRE_AUTH_OWNER_RUNTIME=1 TUNA_AUTH_OWNER_ARTIFACTS="$out/runtime-smartcard-setting" \
+    timeout --kill-after=3s 45s \
+    "$test_executable" --exact actual_main_runtime_smartcard_setting_enforced --nocapture 2>&1 | tee "$out/test-smartcard-setting.log"
+grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$out/test-smartcard-setting.log"
+grep -q '^auth owner smartcard-setting runtime receipt: ' "$out/test-smartcard-setting.log"
 python3 - "$out" <<'PY'
 import hashlib,importlib.util,json,pathlib,sys
 sys.dont_write_bytecode=True
@@ -96,7 +106,7 @@ pam_receipt=json.loads((out/'runtime-pam/success.json').read_text())
 for key in ['closed_origin_canceled_retired','origin_loss_wakes_private_pam_without_fixture_release','fresh_origin_success','held_self_path_replaced']:assert pam_receipt[key] is True
 assert pam_receipt['compositor_sha256']==r['executables'][r['compositor']],'actual PAM main image differs'
 conversation=json.loads((out/'runtime-conversation/success.json').read_text())
-for key in ['fingerprint_unavailable_denied','second_password_conversation_denied','stale_sequence_dropped','distinct_answers_per_question','info_and_error_relayed','wrong_pin_denied_with_problem','cancel_denied_silently','fresh_answers_unlock','unlock_restores_session_intact']:assert conversation[key] is True,key
+for key in ['fingerprint_unavailable_denied','second_password_conversation_denied','stale_sequence_dropped','distinct_answers_per_question','info_and_error_relayed','wrong_pin_denied_with_problem','cancel_denied_silently','parental_limit_refuses_right_answers','parental_limit_refuses_logind_unlock','fresh_answers_unlock','unlock_restores_session_intact']:assert conversation[key] is True,key
 assert conversation['compositor_sha256']==r['executables'][r['compositor']],'actual conversation main image differs'
 fingerprint=json.loads((out/'runtime-fingerprint/success.json').read_text())
 for key in ['expired_account_match_denied','max_tries_unavailable','timed_out_unavailable','lock_budget_refuses_before_pam','password_unaffected','retry_then_match_unlocks']:assert fingerprint[key] is True,key
@@ -104,6 +114,12 @@ assert fingerprint['compositor_sha256']==r['executables'][r['compositor']],'actu
 setting=json.loads((out/'runtime-fingerprint-setting/success.json').read_text())
 assert setting['setting_off_refused_before_pam'] is True
 assert setting['compositor_sha256']==r['executables'][r['compositor']],'actual fingerprint-setting main image differs'
+smartcard=json.loads((out/'runtime-smartcard/success.json').read_text())
+for key in ['no_card_unavailable','blocked_card_unavailable','wrong_pin_denied','password_is_no_pin','expired_account_denied','cancel_denied_silently','stale_origin_stays_locked','password_answer_never_reaches_the_card','right_pin_unlocks','emulated']:assert smartcard[key] is True,key
+assert smartcard['compositor_sha256']==r['executables'][r['compositor']],'actual smartcard main image differs'
+card_setting=json.loads((out/'runtime-smartcard-setting/success.json').read_text())
+assert card_setting['setting_off_refused_before_pam'] is True
+assert card_setting['compositor_sha256']==r['executables'][r['compositor']],'actual smartcard-setting main image differs'
 pam_lines=[l.removeprefix('auth owner pam sha256: ') for l in (out/'test-pam.log').read_text().splitlines() if l.startswith('auth owner pam sha256: ')]
 assert len(pam_lines)==1 and pam_lines[0]==r['executables'][r['compositor']],'PAM source admission differs'
 

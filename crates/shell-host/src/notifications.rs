@@ -26,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::body_markup;
 use crate::notification_policy::{self, LockSource, PolicyStore, SourcePolicy};
 
 /// GNOME's `MAX_NOTIFICATIONS_IN_QUEUE`: how many banners may wait,
@@ -130,6 +131,58 @@ pub struct GtkButton {
     pub action: String,
     /// Its `target`, D-Bus encoded as a variant.
     pub target: Option<Vec<u8>>,
+    /// Its `purpose` asks for a typed reply
+    /// ([`crate::gtk_notifications::REPLY_PURPOSE`]).
+    pub reply: bool,
+}
+
+impl GtkOrigin {
+    /// The conversation the app's own id names, if any
+    /// ([`gtk_thread_prefix`]).
+    pub fn thread_prefix(&self) -> Option<&str> {
+        gtk_thread_prefix(&self.id)
+    }
+
+    /// Whether the action `key` is a button that takes a typed reply.
+    pub fn takes_reply(&self, key: &str) -> bool {
+        self.button(key).is_some_and(|button| button.reply)
+    }
+
+    /// The button whose action key is `key`.
+    pub(crate) fn button(&self, key: &str) -> Option<&GtkButton> {
+        let index = (0..self.buttons.len()).find(|n| gtk_button_key(*n) == key)?;
+        self.buttons.get(index)
+    }
+}
+
+/// The conversation an `org.gtk.Notifications` id names: everything
+/// before its last `:` or `/`, when something follows that separator
+/// and the prefix is more than separators (`room-7:42` is in `room-7`).
+fn gtk_thread_prefix(id: &str) -> Option<&str> {
+    const SEPARATORS: [char; 2] = [':', '/'];
+    let (prefix, rest) = id.rsplit_once(SEPARATORS)?;
+    let named = prefix.contains(|c| !SEPARATORS.contains(&c));
+    (named && !rest.is_empty()).then_some(prefix)
+}
+
+/// The conversation a `Notify` sender files a notification under. Two
+/// notifications of one source share it when both fields match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    /// The `category` hint; empty when absent.
+    pub category: String,
+    /// The `x-tuna-thread` hint, never empty.
+    pub id: String,
+}
+
+impl Thread {
+    /// The conversation these hints name. `None` without an id, and when
+    /// either is longer than [`MAX_NAME_BYTES`]: cut short, it could name
+    /// another conversation.
+    pub fn new(category: String, id: String) -> Option<Self> {
+        let fits = category.len() <= MAX_NAME_BYTES && id.len() <= MAX_NAME_BYTES;
+        (fits && !id.is_empty()).then_some(Self { category, id })
+    }
 }
 
 /// The action key of a GTK notification's button `n`.
@@ -146,8 +199,13 @@ pub struct Notification {
     app: String,
     /// Summary line.
     title: String,
-    /// Body text.
+    /// Body as sent, cut to [`MAX_BODY_BYTES`].
     body: String,
+    /// The body is freedesktop `body-markup`. Only a `Notify` call sets
+    /// it: notices the shell files itself (which quote window titles) and
+    /// `org.gtk.Notifications` bodies are plain text. A first-party sender
+    /// that goes through `Notify` escapes its text.
+    markup: bool,
     /// Source icon: the sender's `app_icon` (icon name, path or file
     /// URI), shown when no desktop entry names the app (GNOME's
     /// notificationDaemon.js). Empty for none.
@@ -180,16 +238,25 @@ pub struct Notification {
     /// on the lock screen.
     system_scope: bool,
     /// Filed by the shell itself, not over the bus: its action keys run
-    /// the shell's own callbacks. Not kept across restarts, since those
-    /// callbacks are not either.
+    /// the shell's own callbacks. Kept across restarts, where those
+    /// callbacks are not: its card then still offers no button.
     shell_owned: bool,
     /// The notification's own icon (GNOME's `Notification.gicon`, drawn
     /// as the message's icon beside its text): an icon name, path or
-    /// file URI; empty for none. Only `org.gtk.Notifications` sets it.
+    /// file URI; empty for none. An `org.gtk.Notifications` `icon` or a
+    /// freedesktop image hint sets it.
     image: String,
     /// Filed through `org.gtk.Notifications`: its actions activate the
     /// app, not `ActionInvoked` on the freedesktop interface.
     gtk: Option<GtkOrigin>,
+    /// The conversation its `Notify` hints name.
+    thread: Option<Thread>,
+    /// Sent with the `resident` hint (GNOME's `Notification.resident`): its
+    /// actions can be used again and leave it where it is, for the sender
+    /// to update in place.
+    resident: bool,
+    /// Unix process ID of the `Notify` D-Bus sender (runtime-only).
+    sender_pid: Option<u32>,
 }
 
 impl Notification {
@@ -198,9 +265,28 @@ impl Notification {
         &self.title
     }
 
-    /// Body text (the banner paints this; empty means no body line).
+    /// Body as sent, markup included. Views draw
+    /// [`body_pango`](Self::body_pango) or [`body_text`](Self::body_text).
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    /// The body as Pango markup, always valid (see [`body_markup`]).
+    pub fn body_pango(&self) -> String {
+        if self.markup {
+            body_markup::to_pango(&self.body)
+        } else {
+            body_markup::escape(&self.body)
+        }
+    }
+
+    /// The body as plain text (empty means no body line).
+    pub fn body_text(&self) -> String {
+        if self.markup {
+            body_markup::to_text(&self.body)
+        } else {
+            self.body.clone()
+        }
     }
 
     /// Sending application name.
@@ -248,6 +334,17 @@ impl Notification {
         &self.actions
     }
 
+    /// Whether the shell filed it itself, so its action keys run the
+    /// shell's own callbacks.
+    pub fn shell_owned(&self) -> bool {
+        self.shell_owned
+    }
+
+    /// Whether an action leaves the notification in place.
+    pub fn resident(&self) -> bool {
+        self.resident
+    }
+
     /// Action keys still available (never the consumed ones).
     pub fn pending_actions(&self) -> Vec<&str> {
         self.actions
@@ -275,6 +372,18 @@ impl Notification {
     /// Where an `org.gtk.Notifications` notification came from.
     pub fn gtk(&self) -> Option<&GtkOrigin> {
         self.gtk.as_ref()
+    }
+
+    /// The conversation its `Notify` hints name. An
+    /// `org.gtk.Notifications` one is in [`GtkOrigin::thread_prefix`].
+    pub fn thread(&self) -> Option<&Thread> {
+        self.thread.as_ref()
+    }
+
+    /// Unix process ID of the `Notify` D-Bus sender, when known in this
+    /// session (never persisted across restarts).
+    pub fn sender_pid(&self) -> Option<u32> {
+        self.sender_pid
     }
 }
 
@@ -335,6 +444,38 @@ fn clip(text: &str, max: usize) -> &str {
 fn bound_name(name: &mut String) {
     if name.len() > MAX_NAME_BYTES {
         name.clear();
+    }
+}
+
+fn bound_target(target: &mut Option<Vec<u8>>) {
+    if target
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_NAME_BYTES)
+    {
+        *target = None;
+    }
+}
+
+/// Apply [`MAX_ACTIONS`] and [`MAX_NAME_BYTES`] to a GTK notification origin.
+fn bound_gtk(origin: &mut GtkOrigin) {
+    bound_name(&mut origin.app_id);
+    bound_name(&mut origin.id);
+    if origin
+        .default_action
+        .as_ref()
+        .is_some_and(|action| action.len() > MAX_NAME_BYTES)
+    {
+        origin.default_action = None;
+        origin.default_target = None;
+    }
+    bound_target(&mut origin.default_target);
+    origin.buttons.truncate(MAX_ACTIONS);
+    for button in &mut origin.buttons {
+        if button.action.len() > MAX_NAME_BYTES {
+            button.action.clear();
+            button.target = None;
+        }
+        bound_target(&mut button.target);
     }
 }
 
@@ -426,6 +567,11 @@ fn decode_notification(item: &serde_json::Value) -> Option<Notification> {
             MAX_BODY_BYTES,
         )
         .to_owned(),
+        // Files from before body-markup hold plain bodies.
+        markup: item
+            .get("body_markup")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         actions,
         urgency: Urgency::from_str(item.get("urgency").and_then(|v| v.as_str()).unwrap_or("")),
         expanded: item
@@ -438,9 +584,18 @@ fn decode_notification(item: &serde_json::Value) -> Option<Notification> {
             .get("privacy_scope")
             .and_then(serde_json::Value::as_str)
             == Some("system"),
-        shell_owned: false,
+        shell_owned: item
+            .get("shell_owned")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         image: text("image"),
         gtk: item.get("gtk").and_then(decode_gtk),
+        thread: item.get("thread").and_then(decode_thread),
+        resident: item
+            .get("resident")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        sender_pid: None,
     })
 }
 
@@ -469,6 +624,7 @@ fn encode_gtk(origin: &GtkOrigin) -> serde_json::Value {
         "buttons": origin.buttons.iter().map(|b| serde_json::json!({
             "action": b.action,
             "target": target(&b.target),
+            "reply": b.reply,
         })).collect::<Vec<_>>(),
     })
 }
@@ -479,7 +635,13 @@ fn decode_gtk(item: &serde_json::Value) -> Option<GtkOrigin> {
     let target = |v: Option<&serde_json::Value>| -> Option<Option<Vec<u8>>> {
         match v {
             None | Some(serde_json::Value::Null) => Some(None),
-            Some(v) => Some(Some(from_hex(v.as_str()?)?)),
+            Some(v) => {
+                let hex = v.as_str()?;
+                if hex.len() > MAX_NAME_BYTES * 2 {
+                    return Some(None);
+                }
+                Some(Some(from_hex(hex)?))
+            }
         }
     };
     let buttons = item
@@ -487,16 +649,21 @@ fn decode_gtk(item: &serde_json::Value) -> Option<GtkOrigin> {
         .and_then(serde_json::Value::as_array)
         .map(|rows| {
             rows.iter()
+                .take(MAX_ACTIONS)
                 .map(|row| {
                     Some(GtkButton {
                         action: row.get("action")?.as_str()?.to_owned(),
                         target: target(row.get("target"))?,
+                        reply: row
+                            .get("reply")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect::<Option<Vec<_>>>()
         })
         .unwrap_or(Some(Vec::new()))?;
-    Some(GtkOrigin {
+    let mut origin = GtkOrigin {
         app_id: item.get("app_id")?.as_str()?.to_owned(),
         id: item.get("id")?.as_str()?.to_owned(),
         default_action: item
@@ -505,7 +672,16 @@ fn decode_gtk(item: &serde_json::Value) -> Option<GtkOrigin> {
             .map(str::to_owned),
         default_target: target(item.get("default_target"))?,
         buttons,
-    })
+    };
+    bound_gtk(&mut origin);
+    Some(origin)
+}
+
+/// A queue file's conversation; `None` drops a malformed or oversized
+/// one (the notification then groups with its app).
+fn decode_thread(item: &serde_json::Value) -> Option<Thread> {
+    let text = |key: &str| Some(item.get(key)?.as_str()?.to_owned());
+    Thread::new(text("category")?, text("id")?)
 }
 
 /// `$XDG_STATE_HOME/tuna-shell` (default `~/.local/state/tuna-shell`),
@@ -538,6 +714,8 @@ pub struct Incoming {
     pub icon: String,
     pub title: String,
     pub body: String,
+    /// `body` is freedesktop `body-markup`, not plain text.
+    pub markup: bool,
     pub actions: Vec<NotificationAction>,
     pub urgency: Urgency,
     pub replaces_id: Option<u64>,
@@ -546,10 +724,17 @@ pub struct Incoming {
     pub sound: Sound,
     /// `x-gnome-privacy-scope` is `system`.
     pub system_scope: bool,
-    /// The notification's own icon (`org.gtk.Notifications` only).
+    /// The notification's own picture, apart from the app icon: an
+    /// `org.gtk.Notifications` `icon` or a freedesktop image hint.
     pub image: String,
     /// Filed through `org.gtk.Notifications`.
     pub gtk: Option<GtkOrigin>,
+    /// The conversation the `category` and `x-tuna-thread` hints name.
+    pub thread: Option<Thread>,
+    /// The `resident` hint: its actions do not close it.
+    pub resident: bool,
+    /// Unix process ID of the `Notify` D-Bus sender (runtime-only).
+    pub sender_pid: Option<u32>,
 }
 
 /// The policy store behind a center (none: everything generic with the
@@ -586,6 +771,8 @@ pub struct NotificationCenter {
     /// Set by [`NotificationCenter::load`], so a restored center
     /// keeps persisting to the file it came from.
     queue_path: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) icon_dir_override: Option<PathBuf>,
     /// GNOME Settings' notification policy.
     policy: PolicySlot,
     /// In-place replacements so far: a view that keys its drawn list on
@@ -656,9 +843,12 @@ impl NotificationCenter {
                 }
             }
         }
+        let mut dropped_images = Vec::new();
         for store in [&mut history, &mut hidden] {
             while store.len() > MAX_HISTORY {
-                store.pop_front();
+                if let Some(dropped) = store.pop_front() {
+                    dropped_images.push(dropped.image);
+                }
             }
         }
         // Ids must keep moving forward even when the file was edited
@@ -672,6 +862,7 @@ impl NotificationCenter {
         center.next_id = center.next_id.max(high);
         center.history = history;
         center.hidden = hidden;
+        center.remove_unused_icons(dropped_images);
         let live: HashSet<u64> = center.history.iter().map(|n| n.id).collect();
         let mut banners = VecDeque::new();
         if let Some(ids) = doc.get("banners").and_then(|v| v.as_array()) {
@@ -707,17 +898,24 @@ impl NotificationCenter {
                 "received": n.received,
                 "title": n.title,
                 "body": n.body,
+                "body_markup": n.markup,
                 "actions": n.actions.iter().map(|a| serde_json::json!({
                     "id": a.id,
                     "label": a.label,
                 })).collect::<Vec<_>>(),
+                "shell_owned": n.shell_owned,
                 "urgency": n.urgency.as_str(),
                 "expanded": n.expanded,
                 "consumed": n.consumed.iter().collect::<Vec<_>>(),
                 "privacy_scope": if n.system_scope { "system" } else { "user" },
+                "resident": n.resident,
                 "hidden": hidden,
                 "image": n.image,
                 "gtk": n.gtk.as_ref().map(encode_gtk),
+                "thread": n.thread.as_ref().map(|t| serde_json::json!({
+                    "category": t.category,
+                    "id": t.id,
+                })),
             })
         };
         let items: Vec<serde_json::Value> = self
@@ -826,10 +1024,12 @@ impl NotificationCenter {
         urgency: Urgency,
         replaces_id: Option<u64>,
     ) -> u64 {
-        let id = self.file(false, app, title, body, actions, urgency, replaces_id);
+        let (id, dropped) = self.file(false, app, title, body, actions, urgency, replaces_id);
         if let Some(entry) = self.history.iter_mut().find(|n| n.id == id) {
             entry.shell_owned = true;
+            entry.sender_pid = None;
         }
+        self.remove_unused_icons(dropped);
         self.queue_banner(id, urgency);
         self.persist();
         id
@@ -856,6 +1056,7 @@ impl NotificationCenter {
             icon: icon.to_owned(),
             title: title.to_owned(),
             body: body.to_owned(),
+            markup: false,
             actions,
             urgency: Urgency::Normal,
             replaces_id: None,
@@ -864,6 +1065,9 @@ impl NotificationCenter {
             system_scope: false,
             image: String::new(),
             gtk: None,
+            thread: None,
+            resident: false,
+            sender_pid: None,
         });
         if let Some(entry) = self
             .history
@@ -891,6 +1095,7 @@ impl NotificationCenter {
         };
         entry.title = clip(title, MAX_TEXT_BYTES).to_owned();
         entry.body = clip(body, MAX_BODY_BYTES).to_owned();
+        entry.markup = false;
         // The list keys its redraw on in-place changes.
         self.replacements += 1;
         self.persist();
@@ -899,7 +1104,10 @@ impl NotificationCenter {
 
     /// Store a notification in history, or with `hidden` among the
     /// disabled apps' ones, replacing `replaces_id` in place when it names
-    /// an entry there; banners are left to the caller.
+    /// an entry there; banners are left to the caller. Returns the stored
+    /// id and the images of what it replaced or pruned, for
+    /// [`remove_unused_icons`](Self::remove_unused_icons) once the caller
+    /// has set the new entry's own image.
     #[allow(clippy::too_many_arguments)]
     fn file(
         &mut self,
@@ -910,7 +1118,7 @@ impl NotificationCenter {
         actions: Vec<NotificationAction>,
         urgency: Urgency,
         replaces_id: Option<u64>,
-    ) -> u64 {
+    ) -> (u64, Vec<String>) {
         let (app, title, body) = (
             clip(app, MAX_TEXT_BYTES),
             clip(title, MAX_TEXT_BYTES),
@@ -924,9 +1132,11 @@ impl NotificationCenter {
         };
         if let Some(replaces) = replaces_id {
             if let Some(entry) = store.iter_mut().find(|n| n.id == replaces) {
+                let old_image = std::mem::take(&mut entry.image);
                 entry.app = app.to_owned();
                 entry.title = title.to_owned();
                 entry.body = body.to_owned();
+                entry.markup = false;
                 entry.actions = actions;
                 entry.urgency = urgency;
                 entry.received = now_secs();
@@ -935,17 +1145,18 @@ impl NotificationCenter {
                 entry.consumed.clear();
                 entry.sound = Sound::default();
                 entry.system_scope = false;
-                entry.image = String::new();
                 entry.gtk = None;
+                entry.thread = None;
+                entry.resident = false;
                 self.replacements += 1;
-                return replaces;
+                return (replaces, vec![old_image]);
             }
         }
         self.alloc_fresh(hidden, app, title, body, actions, urgency)
     }
 
     /// Append a fresh entry to history (or, with `hidden`, to the
-    /// disabled apps' store), pruning it.
+    /// disabled apps' store), pruning it. Returns as [`file`](Self::file).
     fn alloc_fresh(
         &mut self,
         hidden: bool,
@@ -954,7 +1165,7 @@ impl NotificationCenter {
         body: &str,
         actions: Vec<NotificationAction>,
         urgency: Urgency,
-    ) -> u64 {
+    ) -> (u64, Vec<String>) {
         self.next_id += 1;
         let id = self.next_id;
         let entry = Notification {
@@ -967,6 +1178,7 @@ impl NotificationCenter {
             app: app.to_owned(),
             title: title.to_owned(),
             body: body.to_owned(),
+            markup: false,
             actions,
             urgency,
             expanded: false,
@@ -976,28 +1188,69 @@ impl NotificationCenter {
             shell_owned: false,
             image: String::new(),
             gtk: None,
+            thread: None,
+            resident: false,
+            sender_pid: None,
         };
         if hidden {
             self.hidden.push_back(entry);
         } else {
             self.history.push_back(entry);
         }
-        self.prune();
-        id
+        (id, self.prune())
+    }
+
+    /// Where the `bytes` icons this center cleans up are written.
+    pub(crate) fn icon_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.icon_dir_override {
+            return Some(dir.clone());
+        }
+        crate::gtk_notifications::icon_dir()
+    }
+
+    /// Remove cached `bytes` icon files under the runtime notification-icons
+    /// directory once no remaining notification references them.
+    fn remove_unused_icons(&self, images: impl IntoIterator<Item = String>) {
+        let Some(dir) = self.icon_dir() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        for image in images {
+            if image.is_empty() || !seen.insert(image.clone()) {
+                continue;
+            }
+            if Path::new(&image).parent() != Some(dir.as_path()) {
+                continue;
+            }
+            if !self
+                .history
+                .iter()
+                .chain(&self.hidden)
+                .any(|n| n.image == image)
+            {
+                let _ = fs::remove_file(&image);
+            }
+        }
     }
 
     /// Hold history and the hidden store to [`MAX_HISTORY`] each, oldest
-    /// dropping first, with no banner left for a dropped one.
-    fn prune(&mut self) {
+    /// dropping first, with no banner left for a dropped one. Returns the
+    /// dropped notifications' images.
+    fn prune(&mut self) -> Vec<String> {
+        let mut dropped_images = Vec::new();
         while self.history.len() > MAX_HISTORY {
-            let dropped = self.history.pop_front().map(|n| n.id);
-            if let Some(dropped) = dropped {
-                self.banners.retain(|b| *b != dropped);
+            if let Some(dropped) = self.history.pop_front() {
+                self.banners.retain(|b| *b != dropped.id);
+                dropped_images.push(dropped.image);
             }
         }
         while self.hidden.len() > MAX_HISTORY {
-            self.hidden.pop_front();
+            if let Some(dropped) = self.hidden.pop_front() {
+                dropped_images.push(dropped.image);
+            }
         }
+        dropped_images
     }
 
     /// Queue a banner unless the DND gate holds (critical always
@@ -1056,6 +1309,10 @@ impl NotificationCenter {
         ] {
             bound_name(name);
         }
+        if let Some(gtk) = n.gtk.as_mut() {
+            bound_gtk(gtk);
+        }
+        n.thread = n.thread.and_then(|t| Thread::new(t.category, t.id));
         // A sender never rewrites a notice the shell filed itself: its
         // action keys run shell callbacks, which would stay armed under
         // the sender's text. Such an update is filed as a new arrival.
@@ -1095,7 +1352,7 @@ impl NotificationCenter {
                 self.banners.retain(|b| *b != replaces);
             }
         }
-        let id = self.file(
+        let (id, dropped) = self.file(
             hidden,
             &n.app,
             &n.title,
@@ -1110,6 +1367,7 @@ impl NotificationCenter {
             &mut self.history
         };
         if let Some(entry) = store.iter_mut().find(|e| e.id == id) {
+            entry.markup = n.markup;
             entry.icon = n.icon;
             entry.desktop_entry = n.desktop_entry.trim_end_matches(".desktop").to_owned();
             entry.app_id = app_id.unwrap_or_default();
@@ -1118,7 +1376,11 @@ impl NotificationCenter {
             entry.system_scope = n.system_scope;
             entry.image = n.image;
             entry.gtk = n.gtk;
+            entry.thread = n.thread;
+            entry.resident = n.resident;
+            entry.sender_pid = entry.sender_pid.or(n.sender_pid);
         }
+        self.remove_unused_icons(dropped);
         if delivery.is_some_and(|d| d.banner) {
             self.push_banner(id, n.urgency);
         } else {
@@ -1170,7 +1432,8 @@ impl NotificationCenter {
                 self.banners.retain(|b| *b != id);
             }
         }
-        self.prune();
+        let dropped = self.prune();
+        self.remove_unused_icons(dropped);
         self.persist();
     }
 
@@ -1213,8 +1476,8 @@ impl NotificationCenter {
         }
     }
 
-    /// What the lock screen shows, by the current policy: one entry per
-    /// source with unseen notifications that may show while locked
+    /// The lock screen's sources by the current policy: one entry per
+    /// enabled source, `visible` when its box shows
     /// (see [`notification_policy::lock_screen`]).
     pub fn lock_screen(&self) -> Vec<LockSource> {
         notification_policy::lock_screen(self.history.iter(), |n| {
@@ -1245,13 +1508,20 @@ impl NotificationCenter {
     /// Invoke one action key. Single-use per notification: a second
     /// invocation of the same key fails with
     /// [`NotificationError::ActionReplayed`], like an activation-token
-    /// replay. Invoking dismisses the banner (history keeps the entry).
+    /// replay. Invoking dismisses the banner; history keeps the entry for
+    /// the dispatch, after which the shell [`remove`](Self::remove)s it.
+    ///
+    /// A resident notification's actions are not spent and its banner
+    /// stays, as messageTray.js returns before destroying it.
     pub fn invoke_action(&mut self, id: u64, action: &str) -> Result<(), NotificationError> {
         let Some(entry) = self.history.iter_mut().find(|n| n.id == id) else {
             return Err(NotificationError::UnknownNotification);
         };
         if !entry.actions.iter().any(|a| a.id == action) {
             return Err(NotificationError::UnknownAction);
+        }
+        if entry.resident {
+            return Ok(());
         }
         if !entry.consumed.insert(action.to_owned()) {
             return Err(NotificationError::ActionReplayed);
@@ -1264,6 +1534,12 @@ impl NotificationCenter {
     /// The notification an app filed through `org.gtk.Notifications`
     /// under its own `id`, shown or hidden by its app's policy.
     pub fn gtk_notification(&self, app_id: &str, id: &str) -> Option<u64> {
+        let app_id = if app_id.len() > MAX_NAME_BYTES {
+            ""
+        } else {
+            app_id
+        };
+        let id = if id.len() > MAX_NAME_BYTES { "" } else { id };
         self.history
             .iter()
             .chain(&self.hidden)
@@ -1279,10 +1555,33 @@ impl NotificationCenter {
     /// or its source destroyed): history, banner, and the disabled apps'
     /// store. Unknown ids are ignored.
     pub fn remove(&mut self, id: u64) {
-        self.history.retain(|n| n.id != id);
-        self.hidden.retain(|n| n.id != id);
-        self.banners.retain(|b| *b != id);
+        let dropped = self.take(id);
+        self.remove_unused_icons(dropped);
         self.persist();
+    }
+
+    /// [`remove`](Self::remove) without cleaning up: the images dropped.
+    fn take(&mut self, id: u64) -> Vec<String> {
+        let mut dropped = Vec::new();
+        for store in [&mut self.history, &mut self.hidden] {
+            store.retain_mut(|n| {
+                if n.id == id {
+                    dropped.push(std::mem::take(&mut n.image));
+                }
+                n.id != id
+            });
+        }
+        self.banners.retain(|b| *b != id);
+        dropped
+    }
+
+    /// File `n` in place of the notification `old`, which goes as
+    /// [`remove`](Self::remove) takes it; an icon file both use stays.
+    pub fn supersede(&mut self, old: Option<u64>, n: Incoming) -> u64 {
+        let dropped = old.map(|old| self.take(old)).unwrap_or_default();
+        let id = self.deliver(n);
+        self.remove_unused_icons(dropped);
+        id
     }
 
     /// An app closed its own notification (freedesktop
@@ -1306,8 +1605,9 @@ impl NotificationCenter {
 
     /// Drop all history (and with it, every banner).
     pub fn clear_history(&mut self) {
-        self.history.clear();
+        let dropped_images: Vec<String> = self.history.drain(..).map(|n| n.image).collect();
         self.banners.clear();
+        self.remove_unused_icons(dropped_images);
         self.persist();
     }
 }
@@ -1663,10 +1963,10 @@ mod tests {
             Some(&[("Invoice".to_owned(), "Invoice body".to_owned())][..])
         );
         store.global.lock().unwrap().show_in_lock_screen = false;
-        assert!(c.lock_screen().is_empty());
+        assert!(c.lock_screen().iter().all(|s| !s.visible));
         store.global.lock().unwrap().show_in_lock_screen = true;
         c.acknowledge(&[mail]);
-        assert!(c.lock_screen().is_empty());
+        assert!(c.lock_screen().iter().all(|s| !s.visible));
     }
 
     #[test]
@@ -1828,6 +2128,14 @@ mod tests {
             c.invoke_action(id + 99, "open"),
             Err(NotificationError::UnknownNotification)
         );
+        // The shell removes what was acted on once it is dispatched: no
+        // key of it works again.
+        c.remove(id);
+        assert!(c.history().is_empty());
+        assert_eq!(
+            c.invoke_action(id, "default"),
+            Err(NotificationError::UnknownNotification)
+        );
     }
 
     #[test]
@@ -1893,10 +2201,12 @@ mod tests {
                 GtkButton {
                     action: "app.reply".into(),
                     target: None,
+                    reply: true,
                 },
                 GtkButton {
                     action: "snooze".into(),
                     target: Some(vec![1, b's', 0, 0, 1, 0, 0, 0, b'x', 0]),
+                    reply: false,
                 },
             ],
         };
@@ -1924,6 +2234,126 @@ mod tests {
             ..Incoming::default()
         });
         assert_eq!(c.gtk_notification("org.example.Notes", "n1"), None);
+    }
+
+    /// A queue file from before reply buttons has no `reply` field.
+    #[test]
+    fn a_gtk_button_without_a_reply_flag_loads_as_a_plain_one() {
+        let mut origin = GtkOrigin {
+            app_id: "org.example.Notes".into(),
+            id: "n1".into(),
+            buttons: vec![GtkButton {
+                action: "app.reply".into(),
+                target: None,
+                reply: true,
+            }],
+            ..GtkOrigin::default()
+        };
+        let mut saved = encode_gtk(&origin);
+        assert_eq!(decode_gtk(&saved).as_ref(), Some(&origin));
+        saved["buttons"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reply")
+            .expect("the flag is saved");
+        origin.buttons[0].reply = false;
+        assert_eq!(decode_gtk(&saved), Some(origin));
+    }
+
+    fn thread(category: &str, id: &str) -> Option<Thread> {
+        Thread::new(category.to_owned(), id.to_owned())
+    }
+
+    #[test]
+    fn gtk_ids_name_a_conversation_by_their_prefix() {
+        for (id, prefix) in [
+            ("room-7:42", Some("room-7")),
+            ("chat/alice/9", Some("chat/alice")),
+            ("chat/alice:9", Some("chat/alice")),
+            (":room:4", Some(":room")),
+            ("caf\u{e9}:\u{e9}", Some("caf\u{e9}")),
+            ("new-mail", None),
+            (":4", None),
+            ("//4", None),
+            ("room:", None),
+            ("", None),
+        ] {
+            assert_eq!(gtk_thread_prefix(id), prefix, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_sets_and_clears_the_conversation() {
+        let mut c = center();
+        let send = |c: &mut NotificationCenter, replaces_id, thread: Option<Thread>| {
+            let id = c.deliver(Incoming {
+                app: "Chat".to_owned(),
+                replaces_id,
+                thread,
+                ..Incoming::default()
+            });
+            let n = c.history().iter().find(|n| n.id == id).expect("filed");
+            (id, n.thread().cloned())
+        };
+        let room = thread("im.received", "room-7");
+        let (id, first) = send(&mut c, None, None);
+        assert_eq!(first, None);
+        assert_eq!(send(&mut c, Some(id), room.clone()), (id, room.clone()));
+        assert_eq!(send(&mut c, Some(id), None), (id, None));
+        // The shell's own replacement clears it too.
+        send(&mut c, Some(id), room);
+        c.notify("Chat", "", "", vec![], Urgency::Normal, Some(id));
+        assert_eq!(c.history()[0].thread(), None);
+    }
+
+    #[test]
+    fn an_oversized_conversation_is_dropped_whole() {
+        let (fits, long) = ("t".repeat(MAX_NAME_BYTES), "t".repeat(MAX_NAME_BYTES + 1));
+        assert!(thread(&fits, &fits).is_some());
+        assert_eq!(thread("im", &long), None);
+        assert_eq!(thread(&long, "room-7"), None);
+        // However it was built, the store keeps none over the bound.
+        let mut c = center();
+        c.deliver(Incoming {
+            thread: Some(Thread {
+                category: long,
+                id: "room-7".to_owned(),
+            }),
+            ..Incoming::default()
+        });
+        assert_eq!(c.history()[0].thread(), None);
+    }
+
+    #[test]
+    fn conversations_survive_a_restart_and_old_queue_files_have_none() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(QUEUE_FILE);
+        let mut c = NotificationCenter::load(&path);
+        for thread in [thread("im.received", "room-7"), thread("", "room-7"), None] {
+            c.deliver(Incoming {
+                app: "Chat".to_owned(),
+                thread,
+                ..Incoming::default()
+            });
+        }
+        let threads = |c: &NotificationCenter| -> Vec<Option<Thread>> {
+            c.history().iter().map(|n| n.thread().cloned()).collect()
+        };
+        assert_eq!(
+            threads(&NotificationCenter::load(&path)),
+            [thread("im.received", "room-7"), thread("", "room-7"), None]
+        );
+        // A file from before conversations, and one edited past the bound.
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let items = doc["notifications"].as_array_mut().unwrap();
+        items[0].as_object_mut().unwrap().remove("thread");
+        items[1]["thread"]["id"] = "t".repeat(MAX_NAME_BYTES + 1).into();
+        std::fs::write(&path, doc.to_string()).unwrap();
+        assert_eq!(
+            threads(&NotificationCenter::load(&path)),
+            [None, None, None]
+        );
     }
 
     #[test]
@@ -2410,5 +2840,402 @@ mod tests {
         assert_eq!(updated, own);
         assert_eq!(c.replacements(), 2);
         assert_eq!(c.history().len(), 2);
+    }
+
+    /// The shell's callbacks end with it: after a restart its notices are
+    /// still known as its own, so no card offers a button that does nothing.
+    #[test]
+    fn a_restart_remembers_which_notices_are_the_shells() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("queue.json");
+        let mut c = center();
+        let own = c.notify(
+            "Shell",
+            "Own",
+            "",
+            vec![action("undo")],
+            Urgency::Normal,
+            None,
+        );
+        let sent = c.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "Sent".to_owned(),
+            actions: vec![action("open")],
+            ..Incoming::default()
+        });
+        c.save(&path).expect("saved");
+        let back = NotificationCenter::load(&path);
+        let owned = |id: u64| {
+            let n = back.history().iter().find(|n| n.id == id);
+            n.expect("kept").shell_owned()
+        };
+        assert_eq!((owned(own), owned(sent)), (true, false));
+    }
+
+    /// messageTray.js returns before `destroy()` for a resident
+    /// notification: its actions work again and again, also after a
+    /// restart, until the sender updates it to be an ordinary one.
+    #[test]
+    fn a_resident_notifications_actions_are_not_spent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("queue.json");
+        let mut c = center();
+        let player = |resident, replaces_id| Incoming {
+            app: "Player".to_owned(),
+            title: "Song".to_owned(),
+            actions: vec![action("next")],
+            resident,
+            replaces_id,
+            ..Incoming::default()
+        };
+        let id = c.deliver(player(true, None));
+        for _ in 0..2 {
+            assert_eq!(c.invoke_action(id, "next"), Ok(()));
+            assert_eq!(c.banners().len(), 1, "its banner stays");
+        }
+        assert_eq!(
+            c.invoke_action(id, "nope"),
+            Err(NotificationError::UnknownAction)
+        );
+        c.save(&path).expect("saved");
+        let mut c = NotificationCenter::load(&path);
+        assert!(c.history()[0].resident());
+        assert_eq!(c.history()[0].pending_actions(), ["next"]);
+        assert_eq!(c.deliver(player(false, Some(id))), id);
+        assert_eq!(c.invoke_action(id, "next"), Ok(()));
+        assert!(c.banners().is_empty());
+        assert_eq!(
+            c.invoke_action(id, "next"),
+            Err(NotificationError::ActionReplayed)
+        );
+    }
+
+    #[test]
+    fn only_a_senders_marked_up_body_is_read_as_markup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(QUEUE_FILE);
+        let mut c = center();
+        c.set_queue_path(path.clone());
+        let body = "<b>Ada</b> &amp; co";
+        let sent = Incoming {
+            app: "Chat".to_owned(),
+            body: body.to_owned(),
+            markup: true,
+            ..Incoming::default()
+        };
+        let marked = c.deliver(sent.clone());
+        // A GTK notification's body, and a window title in the shell's own.
+        let plain = c.deliver(Incoming {
+            markup: false,
+            ..sent.clone()
+        });
+        let own = c.notify("Windows", "", body, vec![], Urgency::Normal, None);
+        let drawn = |c: &NotificationCenter, id: u64| {
+            let n = c.history().iter().find(|n| n.id == id).expect("filed");
+            (n.body_pango(), n.body_text())
+        };
+        let interpreted = ("<b>Ada</b> &amp; co".to_owned(), "Ada & co".to_owned());
+        let literal = (
+            "&lt;b&gt;Ada&lt;/b&gt; &amp;amp; co".to_owned(),
+            body.to_owned(),
+        );
+        // Kept across a restart.
+        for c in [&c, &NotificationCenter::load(&path)] {
+            assert_eq!(drawn(c, marked), interpreted);
+            assert_eq!(drawn(c, plain), literal);
+            assert_eq!(drawn(c, own), literal);
+        }
+        // An update brings its own kind of body.
+        c.deliver(Incoming {
+            replaces_id: Some(plain),
+            ..sent
+        });
+        assert_eq!(drawn(&c, plain), interpreted);
+        c.retext(plain, "", body);
+        assert_eq!(drawn(&c, plain), literal);
+    }
+
+    #[test]
+    fn an_oversized_marked_up_body_is_cut_then_sanitized() {
+        let mut c = center();
+        c.deliver(Incoming {
+            body: format!("<b>a</b><i>{}</i>", "b".repeat(MAX_BODY_BYTES)),
+            markup: true,
+            ..Incoming::default()
+        });
+        let n = &c.history()[0];
+        assert_eq!(n.body().len(), MAX_BODY_BYTES);
+        // The cut took `</i>`, so `<i>` is unbalanced.
+        assert!(n.body_pango().starts_with("<b>a</b>&lt;i&gt;bbb"));
+        assert_eq!(n.body_text().len(), MAX_BODY_BYTES - "<b></b>".len());
+    }
+
+    #[test]
+    fn gtk_origin_bounds_apply_on_deliver_and_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(QUEUE_FILE);
+        let mut c = center();
+        c.set_queue_path(path.clone());
+        let big_target = vec![0xabu8; MAX_NAME_BYTES + 1];
+        let buttons = (0..MAX_ACTIONS + 4)
+            .map(|i| GtkButton {
+                reply: false,
+                action: if i == 0 {
+                    "x".repeat(MAX_NAME_BYTES + 1)
+                } else {
+                    format!("app.b{i}")
+                },
+                target: if i == 1 {
+                    Some(big_target.clone())
+                } else {
+                    Some(vec![1, 2, 3])
+                },
+            })
+            .collect();
+        c.deliver(Incoming {
+            app: "Notes".to_owned(),
+            title: "T".to_owned(),
+            gtk: Some(GtkOrigin {
+                app_id: "a".repeat(MAX_NAME_BYTES + 1),
+                id: "i".repeat(MAX_NAME_BYTES + 1),
+                default_action: Some("d".repeat(MAX_NAME_BYTES + 1)),
+                default_target: Some(big_target.clone()),
+                buttons,
+            }),
+            ..Incoming::default()
+        });
+        let gtk = c.history()[0].gtk().expect("gtk");
+        assert!(gtk.app_id.is_empty());
+        assert!(gtk.id.is_empty());
+        assert_eq!(gtk.default_action, None);
+        assert_eq!(gtk.default_target, None);
+        assert_eq!(gtk.buttons.len(), MAX_ACTIONS);
+        assert!(gtk.buttons[0].action.is_empty());
+        assert_eq!(gtk.buttons[0].target, None);
+        assert_eq!(gtk.buttons[1].target, None);
+        assert_eq!(gtk.buttons[2].target, Some(vec![1, 2, 3]));
+
+        // Also enforce on load from an unbounded queue file.
+        let huge_hex = "ab".repeat(MAX_NAME_BYTES + 1);
+        let buttons_json: Vec<_> = (0..MAX_ACTIONS + 4)
+            .map(|i| {
+                serde_json::json!({
+                    "action": if i == 0 { "x".repeat(MAX_NAME_BYTES + 1) } else { format!("app.b{i}") },
+                    "target": if i == 1 { serde_json::Value::String(huge_hex.clone()) } else { serde_json::Value::String("0102".to_owned()) },
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "version": 1,
+            "next_id": 1,
+            "dnd": false,
+            "banners": [],
+            "notifications": [{
+                "id": 1,
+                "app": "Notes",
+                "title": "T",
+                "body": "",
+                "actions": [],
+                "urgency": "normal",
+                "gtk": {
+                    "app_id": "a".repeat(MAX_NAME_BYTES + 1),
+                    "id": "i".repeat(MAX_NAME_BYTES + 1),
+                    "default_action": "d".repeat(MAX_NAME_BYTES + 1),
+                    "default_target": huge_hex,
+                    "buttons": buttons_json,
+                }
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+        let loaded = NotificationCenter::load(&path);
+        let gtk = loaded.history()[0].gtk().expect("loaded gtk");
+        assert!(gtk.app_id.is_empty());
+        assert!(gtk.id.is_empty());
+        assert_eq!(gtk.default_action, None);
+        assert_eq!(gtk.default_target, None);
+        assert_eq!(gtk.buttons.len(), MAX_ACTIONS);
+        assert!(gtk.buttons[0].action.is_empty());
+        assert_eq!(gtk.buttons[1].target, None);
+    }
+
+    #[test]
+    fn runtime_bytes_icon_is_removed_with_last_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let icon_dir = dir.path().join("notification-icons");
+        std::fs::create_dir_all(&icon_dir).unwrap();
+        let shared = icon_dir.join("0123456789abcdef-4");
+        let extra = dir.path().join("user-file.png");
+        std::fs::write(&shared, b"icon").unwrap();
+        std::fs::write(&extra, b"keep").unwrap();
+
+        let mut c = center();
+        c.icon_dir_override = Some(icon_dir.clone());
+        let first = c.deliver(Incoming {
+            app: "Notes".to_owned(),
+            title: "One".to_owned(),
+            image: shared.to_str().unwrap().to_owned(),
+            ..Incoming::default()
+        });
+        let second = c.deliver(Incoming {
+            app: "Notes".to_owned(),
+            title: "Two".to_owned(),
+            image: shared.to_str().unwrap().to_owned(),
+            ..Incoming::default()
+        });
+        let outside = c.deliver(Incoming {
+            app: "Notes".to_owned(),
+            title: "Outside".to_owned(),
+            image: extra.to_str().unwrap().to_owned(),
+            ..Incoming::default()
+        });
+        c.remove(first);
+        assert!(shared.exists(), "still used by second");
+        c.remove(second);
+        assert!(!shared.exists(), "removed with last notice");
+        c.remove(outside);
+        assert!(extra.exists(), "files outside icon_dir are never deleted");
+
+        // Pruning past MAX_HISTORY also removes an icon file.
+        let pruned_icon = icon_dir.join("fedcba9876543210-4");
+        std::fs::write(&pruned_icon, b"old!").unwrap();
+        c.deliver(Incoming {
+            app: "Notes".to_owned(),
+            title: "Old".to_owned(),
+            image: pruned_icon.to_str().unwrap().to_owned(),
+            ..Incoming::default()
+        });
+        for i in 0..MAX_HISTORY {
+            c.deliver(Incoming {
+                app: "Notes".to_owned(),
+                title: format!("New {i}"),
+                ..Incoming::default()
+            });
+        }
+        assert!(!pruned_icon.exists(), "removed when pruned from history");
+
+        // A new notice with the icon of the one it pushes out keeps the file.
+        c.clear_history();
+        let icon = icon_dir.join("00000000000000aa-4");
+        std::fs::write(&icon, b"same").unwrap();
+        for image in [icon.to_str().unwrap()]
+            .into_iter()
+            .chain(std::iter::repeat_n("", MAX_HISTORY - 1))
+            .chain([icon.to_str().unwrap()])
+        {
+            c.deliver(Incoming {
+                app: "Notes".to_owned(),
+                title: "Full".to_owned(),
+                image: image.to_owned(),
+                ..Incoming::default()
+            });
+        }
+        assert_eq!(c.history().back().unwrap().image(), icon.to_str().unwrap());
+        assert!(icon.exists(), "the newest notice still shows it");
+    }
+
+    #[test]
+    fn sender_pid_is_runtime_only_and_preserved_on_replace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(QUEUE_FILE);
+        let mut c = center();
+        c.set_queue_path(path.clone());
+
+        let first = c.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "First".to_owned(),
+            sender_pid: Some(4242),
+            ..Incoming::default()
+        });
+        assert_eq!(
+            c.history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            Some(4242)
+        );
+
+        let replaced = c.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "Updated".to_owned(),
+            replaces_id: Some(first),
+            sender_pid: Some(5353),
+            ..Incoming::default()
+        });
+        assert_eq!(replaced, first);
+        assert_eq!(
+            c.history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            Some(4242)
+        );
+
+        let failed_lookup = c.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "Lookup failed".to_owned(),
+            replaces_id: Some(first),
+            sender_pid: None,
+            ..Incoming::default()
+        });
+        assert_eq!(failed_lookup, first);
+        assert_eq!(
+            c.history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            Some(4242)
+        );
+
+        let shell_own = c.notify("Shell", "Own", "", Vec::new(), Urgency::Normal, None);
+        let shell_app = c.notify_for_app("org.example.App", "App", "", "ForApp", "", Vec::new());
+        assert_eq!(
+            c.history()
+                .iter()
+                .find(|n| n.id == shell_own)
+                .unwrap()
+                .sender_pid(),
+            None
+        );
+        assert_eq!(
+            c.history()
+                .iter()
+                .find(|n| n.id == shell_app)
+                .unwrap()
+                .sender_pid(),
+            None
+        );
+
+        let mut loaded = NotificationCenter::load(&path);
+        assert_eq!(
+            loaded
+                .history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            None
+        );
+        let saved = std::fs::read_to_string(&path).expect("queue file");
+        assert!(!saved.contains("sender_pid"));
+
+        loaded.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "After restart".to_owned(),
+            replaces_id: Some(first),
+            sender_pid: Some(6464),
+            ..Incoming::default()
+        });
+        assert_eq!(
+            loaded
+                .history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            Some(6464)
+        );
     }
 }

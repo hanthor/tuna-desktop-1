@@ -2,6 +2,7 @@
 """Source/helper controls only; these tests do not execute GTK or IBus."""
 import ast
 from pathlib import Path
+import re
 import sys
 import unittest
 sys.dont_write_bytecode = True
@@ -21,7 +22,8 @@ SOURCE = ROOT / "scripts/lib/tuna-ibus-properties-proof.py"
 module = ast.parse(SOURCE.read_text(), filename=str(SOURCE))
 selected = [n for n in module.body if (isinstance(n, ast.FunctionDef)
             and n.name in {"validate_traffic", "live", "walk", "matching",
-                           "application_gone", "owned_application", "child_failure"})
+                           "application_gone", "owned_application", "child_failure",
+                           "submenu_settles"})
             or (isinstance(n, ast.ClassDef) and n.name == "Transient")
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "INDICATOR" for t in n.targets))]
 
@@ -39,7 +41,7 @@ class GLib:
             self.message, self.domain, self.code = message, domain, code
 
 
-namespace = {"Atspi": Atspi, "GLib": GLib}
+namespace = {"Atspi": Atspi, "GLib": GLib, "re": re}
 exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), "exec"), namespace)
 
 
@@ -246,6 +248,7 @@ class Controls(unittest.TestCase):
         self.assertIn('menu.activate(&token)', gtk)
         self.assertIn('token.epoch != self.epoch', host)
         self.assertIn('trusted_sender(self.peer.borrow().as_ref(), sender)', gtk)
+        self.assertIn('Peer::bind(conn)', gtk)
         self.assertRegex(gtk, r'conn\s*\.stream\(\)')
         self.assertIn('credentials.unix_user()', gtk)
         self.assertIn('same_file(&self.expected, &actual)', gtk)
@@ -259,11 +262,32 @@ class Controls(unittest.TestCase):
         self.assertIn('expose_toggle_action(&button);', gtk)
         self.assertIn('button.insert_action_group("property", Some(&actions));', gtk)
 
+    def test_only_a_completed_250_ms_popup_submenu_counts_as_settled(self):
+        line = "tuna-shell-gtk: transient popup-submenu settled after 262 ms of 250 ms"
+        count = namespace["submenu_settles"]
+        self.assertEqual(count(f"noise\n{line}\n{line}\n"), 2)
+        for other in ("tuna-shell-gtk: transient popup-submenu frame extent=1.0000 angle=90.00",
+                      "tuna-shell-gtk: transient message settled after 100 ms of 100 ms",
+                      line.replace("of 250", "of 400"), line + " trailing"):
+            self.assertEqual(count(other), 0, other)
+
+    def test_the_submenu_must_settle_anew_before_its_action_is_pressed(self):
+        source = SOURCE.read_text()
+        main = source[source.index("    press(*INDICATOR)\n    wait(lambda: len(node(\"Input Mode\")) == 1)\n    if node("):]
+        counted = main.index("settled = submenu_settles(gtk_log.read_text())")
+        opened = main.index('press("Proof Submenu")')
+        waited = main.index("wait(lambda: submenu_settles(gtk_log.read_text()) > settled)")
+        self.assertLess(counted, opened)
+        self.assertLess(opened, waited)
+        self.assertLess(waited, main.index('press("Proof Action")'))
+        self.assertIn('"${IME_PIDS%% *}" "" "$LOG"', proof_text())
+        self.assertIn("if len(sys.argv) > 6 and sys.argv[6] else None", source)
+
     def test_property_activate_state_is_unsigned(self):
         # ibus-daemon reads PropertyActivate as (&su); an (si) body reaches
         # the engine as a NULL key (journey 38726161191).
         host = (ROOT / "crates/ibus/src/ibus_properties.rs").read_text()
-        panel = (ROOT / "crates/shell-gtk/src/ibus_panel.rs").read_text()
+        panel = (ROOT / "crates/shell-gtk/src/ibus_lookup.rs").read_text()
         self.assertIn('pub fn activate(&mut self, token: &Token) -> Vec<(String, u32)>', host)
         self.assertIn('<signal name="PropertyActivate"><arg type="s"/><arg type="u"/></signal>', panel)
 

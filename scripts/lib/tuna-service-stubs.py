@@ -7,7 +7,8 @@ Serves, on the bus at $DBUS_SYSTEM_BUS_ADDRESS (a private bus the proof
 starts), just enough of each daemon behind GNOME 51's quick settings:
 
 - NetworkManager: WirelessEnabled (rw), WwanEnabled (rw, writes
-  timestamped to $TUNA_STUB_NM_LOG), Connectivity (full) and
+  timestamped to $TUNA_STUB_NM_LOG), Connectivity (full, or the number in
+  $TUNA_STUB_CONNECTIVITY: 2 is behind a login page), ConnectivityCheckUri and
   PrimaryConnection, GetDevices with one ethernet, one wifi and one
   modem device (wwan0, up on its ExampleTel gsm profile with APN
   internet.example; org.tuna.Proof.Network.WwanPresent toggles it).
@@ -36,13 +37,15 @@ starts), just enough of each daemon behind GNOME 51's quick settings:
   POWER_LOG as "METHOD ARG pid=CALLER_PID", and a suspend emits
   PrepareForSleep(true) first, as logind does. ListSessions lists this
   session ($XDG_SESSION_ID, else c1, which GetSessionByPID returns;
-  no GetSession, so GNOME's reference shell monitors no session) with
+  GetSession only with TUNA_STUB_LOGIND_GET_SESSION=1, else GNOME's
+  reference shell monitors no session) with
   five others: alice's graphical c2, bob's
   console c3, carol's remote c4, the greeter's c5 and dave's closing c6.
   CanRebootToBootLoaderMenu answers "yes"; SetRebootToBootLoaderMenu is
   logged to POWER_LOG like the power calls.
 - AccountsService (opt-in, "accounts"): FindUserByName for this user
   (RealName "Proof Person") and bob ("Bob Builder"); others are unknown.
+  The users' SetRealName and SetIconFile emit Changed, as accounts-daemon.
 
 - polkit: the Authority's RegisterAuthenticationAgent, recording the
   agent's bus name and object path in $TUNA_STUB_POLKIT_LOG (one line,
@@ -90,6 +93,7 @@ XML = """
     <property name="WwanEnabled" type="b" access="readwrite"/>
     <property name="NetworkingEnabled" type="b" access="read"/>
     <property name="Connectivity" type="u" access="read"/>
+    <property name="ConnectivityCheckUri" type="s" access="read"/>
     <property name="PrimaryConnection" type="o" access="read"/>
   </interface>
   <interface name="org.tuna.Proof.Network">
@@ -100,6 +104,7 @@ XML = """
   </interface>
   <interface name="org.freedesktop.NetworkManager.Connection.Active">
     <property name="Connection" type="o" access="read"/>
+    <property name="Id" type="s" access="read"/>
     <property name="State" type="u" access="read"/>
   </interface>
   <interface name="org.freedesktop.NetworkManager.AgentManager">
@@ -188,6 +193,7 @@ XML = """
     <property name="State" type="s" access="read"/>
     <property name="Type" type="s" access="read"/>
     <property name="Remote" type="b" access="read"/>
+    <property name="Active" type="b" access="read"/>
   </interface>
   <interface name="org.freedesktop.Accounts">
     <method name="FindUserByName">
@@ -198,6 +204,9 @@ XML = """
     <property name="UserName" type="s" access="read"/>
     <property name="RealName" type="s" access="read"/>
     <property name="IconFile" type="s" access="read"/>
+    <method name="SetRealName"><arg type="s" direction="in"/></method>
+    <method name="SetIconFile"><arg type="s" direction="in"/></method>
+    <signal name="Changed"/>
   </interface>
   <interface name="org.freedesktop.PolicyKit1.Authority">
     <method name="RegisterAuthenticationAgent">
@@ -216,6 +225,9 @@ XML = """
     <method name="ListSessions"><arg type="a(susso)" direction="out"/></method>
     <method name="GetSessionByPID">
       <arg type="u" direction="in"/><arg type="o" direction="out"/>
+    </method>
+    <method name="GetSession">
+      <arg type="s" direction="in"/><arg type="o" direction="out"/>
     </method>
     <method name="Inhibit">
       <arg type="s" direction="in"/><arg type="s" direction="in"/>
@@ -291,7 +303,8 @@ state = {
         "WirelessEnabled": GLib.Variant("b", True),
         "WwanEnabled": GLib.Variant("b", True),
         "NetworkingEnabled": GLib.Variant("b", True),
-        "Connectivity": GLib.Variant("u", 4),
+        "Connectivity": GLib.Variant("u", int(os.environ.get("TUNA_STUB_CONNECTIVITY", "4"))),
+        "ConnectivityCheckUri": GLib.Variant("s", "http://check.example/"),
         "PrimaryConnection": GLib.Variant("o", WIRED_ACTIVE)},
     (DEV_WWAN, "org.freedesktop.NetworkManager.Device"): {
         "DeviceType": GLib.Variant("u", 8), "Interface": GLib.Variant("s", "wwan0"), "State": GLib.Variant("u", 100),
@@ -305,7 +318,8 @@ state = {
         "OperatorCode": GLib.Variant("s", "310260"),
         "Apn": GLib.Variant("s", "internet.example")},
     (WWAN_ACTIVE, "org.freedesktop.NetworkManager.Connection.Active"): {
-        "Connection": GLib.Variant("o", WWAN_CONN), "State": GLib.Variant("u", 2)},
+        "Connection": GLib.Variant("o", WWAN_CONN), "Id": GLib.Variant("s", "ExampleTel"),
+        "State": GLib.Variant("u", 2)},
     (DEV_ETH, "org.freedesktop.NetworkManager.Device"): {
         "DeviceType": GLib.Variant("u", 1), "Interface": GLib.Variant("s", "enp1s0"), "State": GLib.Variant("u", 100),
         "Udi": GLib.Variant("s", "/sys/devices/pci0000:00/enp1s0"),
@@ -316,7 +330,8 @@ state = {
         "Udi": GLib.Variant("s", "/sys/devices/pci0000:00/enp2s0"),
         "AvailableConnections": GLib.Variant("ao", []), "ActiveConnection": GLib.Variant("o", "/")},
     (WIRED_ACTIVE, "org.freedesktop.NetworkManager.Connection.Active"): {
-        "Connection": GLib.Variant("o", WIRED_CONN), "State": GLib.Variant("u", 2)},
+        "Connection": GLib.Variant("o", WIRED_CONN), "Id": GLib.Variant("s", "Wired connection 1"),
+        "State": GLib.Variant("u", 2)},
     (DEV_WIFI, "org.freedesktop.NetworkManager.Device"): {
         "DeviceType": GLib.Variant("u", 2), "Interface": GLib.Variant("s", "wlp1s0"), "State": GLib.Variant("u", 30),
         "Udi": GLib.Variant("s", "/sys/devices/pci0000:00/wlp1s0"),
@@ -354,6 +369,7 @@ state = {
         "Id": GLib.Variant("s", sid), "Name": GLib.Variant("s", user),
         "Class": GLib.Variant("s", cls), "State": GLib.Variant("s", st),
         "Type": GLib.Variant("s", kind), "Remote": GLib.Variant("b", remote),
+        "Active": GLib.Variant("b", sid == OWN_SESSION),
     } for sid, _, user, _, path, cls, st, kind, remote in SESSIONS},
     **{(path, "org.freedesktop.Accounts.User"): {
         "UserName": GLib.Variant("s", user), "RealName": GLib.Variant("s", real),
@@ -572,6 +588,14 @@ def method_call(c, sender, path, iface, method, params, invocation):
             [(sid, uid, user, seat, path) for sid, uid, user, seat, path, *_ in SESSIONS],)))
     elif method == "GetSessionByPID":
         invocation.return_value(GLib.Variant("(o)", (SESSION,)))
+    elif method == "GetSession" and os.environ.get("TUNA_STUB_LOGIND_GET_SESSION") == "1":
+        # Opt-in: the share prompter follows its session's Active, and no
+        # other proof has a session monitored. Only this session is known.
+        if params.unpack()[0] == OWN_SESSION:
+            invocation.return_value(GLib.Variant("(o)", (SESSION,)))
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.login1.NoSuchSession", "no such session")
     elif method == "Inhibit" and params.unpack()[3] == "block-weak":
         # gnome-session's weak inhibitor (the session manager's logout and
         # suspend flags). The caller holds the write end of a pipe; its
@@ -607,6 +631,10 @@ def method_call(c, sender, path, iface, method, params, invocation):
             invocation.return_dbus_error("org.freedesktop.Accounts.Error.Failed", "unknown user")
             return
         invocation.return_value(GLib.Variant("(o)", (found[0],)))
+    elif method in ("SetRealName", "SetIconFile"):
+        state[(path, iface)][method.removeprefix("Set")] = params.get_child_value(0)
+        c.emit_signal(None, path, iface, "Changed", None)
+        invocation.return_value(None)
     elif method in ("Suspend", "SuspendWithFlags", "Reboot", "PowerOff", "SetRebootToBootLoaderMenu"):
         if method.startswith("Suspend"):
             c.emit_signal(None, "/org/freedesktop/login1", "org.freedesktop.login1.Manager",

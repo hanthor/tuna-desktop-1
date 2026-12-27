@@ -2,7 +2,7 @@
 //! package tooling.
 //!
 //! `scripts/tuna-release` must stay an executable fail-fast script that
-//! stamps `TUNA_VERSION`, stages the seven binaries plus the session entry,
+//! stamps `TUNA_VERSION`, stages the release binaries plus the session entry,
 //! generates the control metadata from the stamp, and builds via
 //! `dpkg-deb`. `docs/release.md` must keep the checklist and the
 //! notes-template sections; `docs/install.md` must keep the package-install
@@ -56,7 +56,6 @@ fn release_script_stages_layout_and_metadata_from_the_stamp() {
         "tuna-compositor",
         "tuna-session",
         "tuna-shell-gtk",
-        "tuna-shell-host",
         "tuna-ibus-bridge",
         "tuna-x11-frames",
         "tuna.desktop",
@@ -245,7 +244,6 @@ fn arch_package_stamps_and_checks_the_version() {
         "TUNA_VERSION",
         "tuna-compositor",
         "tuna-session",
-        "tuna-shell-host",
         "tuna-shell-gtk",
         "tuna-ibus-bridge",
         "tuna-x11-frames",
@@ -316,11 +314,24 @@ fn packages_ship_the_login_screen_inactive() {
         "Requisite=gnome-session-initialized.target",
         "PartOf=gnome-session-initialized.target",
         "Before=gnome-session-initialized.target",
+        "AssertEnvironment=XDG_SESSION_TYPE=wayland",
+        "AssertEnvironment=RUNNING_UNDER_GDM=true",
         "Restart=no",
     ] {
         assert!(
             unit.lines().any(|l| l == line),
             "tuna-greeter.service: {line}"
+        );
+    }
+    let initial_setup = read_workspace("share/systemd/user/tuna-initial-setup.service");
+    for line in [
+        "ExecStart=/usr/bin/tuna-compositor --initial-setup",
+        "AssertEnvironment=XDG_SESSION_TYPE=wayland",
+        "AssertEnvironment=RUNNING_UNDER_GDM=true",
+    ] {
+        assert!(
+            initial_setup.lines().any(|l| l == line),
+            "tuna-initial-setup.service: {line}"
         );
     }
     let drop_in = read_workspace("share/greeter/gnome-login.session.conf");

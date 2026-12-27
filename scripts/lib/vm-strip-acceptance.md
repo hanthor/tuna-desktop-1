@@ -15,12 +15,18 @@ width preset, navigation, continuous pointer width, pointer reorder, actual VT
 cancellation, and independent floating geometry restoration. Strip columns
 follow stacking, so the focus click leaves Alpha last; after strip enable, actual
 Super+Shift+arrow column moves carry it, one observed slot at a time, until Beta
-is its right neighbor. Endpoint captures
+is its right neighbor. A dragged window leaves the strip after 8px and the other
+columns close up (`move-leaves-layout`, on by default), so each drag's drop
+target is computed from the settled strip observed after its first 12px, never
+from the layout before the press. During the title drag two right clicks toggle
+the drop to the floating layer and back (niri's, #1668): the insert hint goes and
+returns while the left button keeps the drag. Endpoint captures
 are not kernel presentation or completed-action latency measurements.
 Between the column consume and height captures, uncaptured endpoints walk
 niri's remaining column chords on actual keys (V-STRIP-COLUMN-CHORDS):
-Super+Up/Down inside the shared column, Super+[ expel left, Super+, take the
-next column's top window, Super+. send the bottom one right, Super+] consume.
+Super+Up/Down inside the shared column, Super+Shift+[ expel left, Super+I take
+the next column's top window, Super+O send the bottom one right, Super+Shift+]
+consume (the scroll-mode keys since #1989).
 
 This source does not yet establish the full issue #582 acceptance: stacked rows,
 all cross-workspace/output behavior, offscreen drag edge scrolling, and installed

@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use smithay::backend::renderer::element::Id;
-use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::wayland_protocols::ext::background_effect::v1::server::{
     ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
     ext_background_effect_surface_v1::{self, ExtBackgroundEffectSurfaceV1},
@@ -34,10 +34,21 @@ use smithay::wayland::compositor::{
     get_region_attributes, with_states, Cacheable, RectangleKind, RegionAttributes,
 };
 
+use tuna_shell_control::features::refraction_lighting::RefractionLighting;
+use tuna_shell_control::features::refraction_sampling::RefractionSampling;
+use tuna_shell_control::features::refraction_shape::RefractionShape;
+use tuna_shell_control::features::static_blur::StaticBlur;
+use tuna_shell_control::{BlurPart, BlurPartStyle};
+
+use crate::wallpaper::StillLook;
 use crate::State;
 
 /// `META_EXT_BACKGROUND_EFFECT_V1_VERSION` in meta-wayland-versions.h.
 pub const VERSION: u32 = 1;
+
+/// A window blurred behind as a whole: its toplevel surface and its
+/// frame's region, surface-local.
+type WindowRegion = (Weak<WlSurface>, Vec<Rectangle<i32, Logical>>);
 
 /// The global, and every surface that ever took an effect object.
 pub(crate) struct BackgroundEffects {
@@ -47,11 +58,23 @@ pub(crate) struct BackgroundEffects {
     blur_supported: bool,
     /// Windows blurred behind as a whole though their clients asked for
     /// nothing (Blur my Shell's applications, [`WindowBlurPolicy`]): each
-    /// toplevel surface with its window frame, surface-local.
-    windows: Vec<(Weak<WlSurface>, Rectangle<i32, Logical>)>,
+    /// toplevel surface with its window frame's region, surface-local.
+    windows: Vec<WindowRegion>,
     /// The shell's own surfaces, which take [`BlurStyle`] too.
-    shell: Vec<Weak<WlSurface>>,
+    shell: Vec<(Weak<WlSurface>, BlurPart)>,
     style: BlurStyle,
+    /// Styles of single shell parts, over `style`.
+    parts: std::collections::HashMap<BlurPart, BlurStyle>,
+    /// The parts whose blur is static; none until the shell says so.
+    still: StaticBlur,
+    /// Where each part's lens looks up the backdrop.
+    sampling: RefractionSampling,
+    /// How each part's lens is shaped.
+    shape: RefractionShape,
+    /// Whether `windows` stay blurred in their overview previews.
+    overview_windows: bool,
+    /// How each part's glass is lit.
+    lighting: RefractionLighting,
 }
 
 /// Blur my Shell's `sigma` and `brightness`, for the shell's surfaces and
@@ -63,6 +86,8 @@ pub struct BlurStyle {
     pub radius: f64,
     /// What the blurred backdrop is multiplied by.
     pub brightness: f32,
+    /// Saturation, grain and colour tint of the composite.
+    pub effects: crate::background_blur::EffectParams,
 }
 
 impl Default for BlurStyle {
@@ -71,6 +96,7 @@ impl Default for BlurStyle {
         Self {
             radius: crate::background_blur::BLUR_RADIUS,
             brightness: 1.0,
+            effects: crate::background_blur::EffectParams::default(),
         }
     }
 }
@@ -83,7 +109,20 @@ impl BlurStyle {
         Self {
             radius: f64::from(sigma.min(100)) * 2.0,
             brightness: (brightness_milli.min(2000) as f32) / 1000.0,
+            effects: crate::background_blur::EffectParams::default(),
         }
+    }
+}
+
+impl BlurStyle {
+    /// The wallpaper copy that shows this style at `scale`, for the static
+    /// blur. `None` when a copy cannot show it: brighter than the
+    /// wallpaper, or with effects only the live blur's composite draws.
+    pub(crate) fn still_look(&self, scale: f64) -> Option<StillLook> {
+        (self.brightness <= 1.0 && self.effects.is_neutral()).then_some(StillLook {
+            sigma: (self.radius / 2.0 * scale) as f32,
+            brightness: self.brightness,
+        })
     }
 }
 
@@ -117,6 +156,56 @@ impl WindowBlurPolicy {
     }
 }
 
+/// The corner radius of a client-decorated window's frame: libadwaita's
+/// `$window_radius` (`window.csd`, 15px since libadwaita 1.6), which
+/// Blueshell and Ghostty draw.
+pub const WINDOW_CORNER_RADIUS: i32 = 15;
+
+/// The blur region of a window blurred behind as a whole: its `frame`,
+/// with the corners rounded at `radius` when the client draws them
+/// rounded (a floating or strip window; maximized, tiled and fullscreen
+/// windows are square). A square region under a rounded window showed
+/// the blurred backdrop in a square around each corner, so the window
+/// read as square-cornered (#1871).
+///
+/// Like GTK 4.24's own rounded blur regions, each corner row is a
+/// rectangle; a row starts where the arc crosses the row's centre,
+/// rounded inward, so no blur reaches past the arc.
+pub fn frame_region(frame: Rectangle<i32, Logical>, radius: i32) -> Vec<Rectangle<i32, Logical>> {
+    let radius = radius.min(frame.size.w / 2).min(frame.size.h / 2).max(0);
+    if radius == 0 {
+        return vec![frame];
+    }
+    let r = f64::from(radius);
+    let inset = |row: i32| {
+        let dy = r - (f64::from(row) + 0.5);
+        (r - (r * r - dy * dy).max(0.0).sqrt()).ceil() as i32
+    };
+    let (x, y, w, h) = (frame.loc.x, frame.loc.y, frame.size.w, frame.size.h);
+    let mut top: Vec<Rectangle<i32, Logical>> = Vec::new();
+    for row in 0..radius {
+        let i = inset(row);
+        match top.last_mut() {
+            Some(last) if last.loc.x == x + i => last.size.h += 1,
+            _ => top.push(Rectangle::new(
+                (x + i, y + row).into(),
+                (w - 2 * i, 1).into(),
+            )),
+        }
+    }
+    let bottom = top.iter().rev().map(|band| {
+        let row = band.loc.y - y;
+        Rectangle::new((band.loc.x, y + h - row - band.size.h).into(), band.size)
+    });
+    let middle = Rectangle::new((x, y + radius).into(), (w, h - 2 * radius).into());
+    let mut region = top.clone();
+    if middle.size.h > 0 {
+        region.push(middle);
+    }
+    region.extend(bottom);
+    region
+}
+
 /// A committed blur region, as the renderer reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct Blurred {
@@ -124,15 +213,25 @@ pub(crate) struct Blurred {
     pub id: Id,
     /// Damage-tracking id of the area the blur samples.
     pub marker: Id,
-    /// Changes whenever the committed region does.
-    pub commit: CommitCounter,
+    /// Changes whenever the committed region or the style does.
+    pub commit: usize,
+    /// Whether Blur my Shell's static blur is on for this surface's part.
+    pub still: bool,
+    /// The shell part or application style, when this surface takes one.
+    pub style: Option<BlurStyle>,
     /// Surface-local, clipped to the surface's size.
     pub rects: Vec<Rectangle<i32, Logical>>,
     /// The surface's size (its viewport destination).
     pub size: Size<i32, Logical>,
-    /// The shell's own surface, or a window blurred behind as a whole:
-    /// drawn with the [`BlurStyle`].
+    /// Whether this surface takes a shell-specified style, for consumers
+    /// that don't need the per-part style.
     pub styled: bool,
+    /// The render element ids of the surface and its subsurfaces, for a
+    /// window blurred behind as a whole (empty: the blur sits under the
+    /// surface's own element). GTK offloads a maximized window's content
+    /// to a subsurface below the toplevel, so the blur goes beneath the
+    /// tree's back-most element (`background_blur::back_most`).
+    pub tree: Vec<Id>,
 }
 
 impl BackgroundEffects {
@@ -145,17 +244,118 @@ impl BackgroundEffects {
             windows: Vec::new(),
             shell: Vec::new(),
             style: BlurStyle::default(),
+            parts: std::collections::HashMap::new(),
+            still: StaticBlur::default(),
+            sampling: RefractionSampling::default(),
+            shape: RefractionShape::default(),
+            overview_windows: false,
+            lighting: RefractionLighting::default(),
         }
     }
 
     /// The shell's surfaces now (they take the [`BlurStyle`]).
-    pub(crate) fn set_shell_surfaces(&mut self, surfaces: Vec<WlSurface>) {
-        self.shell = surfaces.iter().map(|s| s.downgrade()).collect();
+    pub(crate) fn set_shell_surfaces(&mut self, surfaces: Vec<(WlSurface, BlurPart)>) {
+        self.shell = surfaces
+            .iter()
+            .map(|(s, part)| (s.downgrade(), *part))
+            .collect();
+    }
+
+    /// The style of one shell part (`SetBlurPartStyle`).
+    pub(crate) fn set_part_style(&mut self, style: BlurPartStyle) {
+        self.parts.insert(
+            style.part,
+            BlurStyle {
+                radius: f64::from(style.sigma.min(100)) * 2.0,
+                brightness: (style.brightness_milli.min(2000) as f32) / 1000.0,
+                effects: crate::background_blur::EffectParams::from_wire(&style.effects),
+            },
+        );
+    }
+
+    /// The style `part` draws with: its own, else the one in force.
+    pub(crate) fn style_of(&self, part: BlurPart) -> BlurStyle {
+        let mut style = self.parts.get(&part).copied().unwrap_or(self.style);
+        style
+            .effects
+            .refraction
+            .set_sampling(self.sampling.of(part));
+        style.effects.refraction.set_shape(self.shape.of(part));
+        style
+            .effects
+            .refraction
+            .set_lighting(self.lighting.of(part));
+        style
+    }
+
+    /// Blur my Shell's refraction `falloff`, `rgb_fringing` and
+    /// `backdrop_zoom` (the `refraction_sampling` feature).
+    pub(crate) fn set_sampling(&mut self, sampling: RefractionSampling) {
+        self.sampling = sampling;
+    }
+
+    /// Blur my Shell's refraction `refraction_style`, `rim_width`, `reach`
+    /// and `texture_repeat` (the `refraction_shape` feature).
+    pub(crate) fn set_shape(&mut self, shape: RefractionShape) {
+        self.shape = shape;
+    }
+
+    /// Blur my Shell's `blur-on-overview` (the `overview_window_blur`
+    /// feature).
+    pub(crate) fn set_overview_windows(&mut self, on: bool) {
+        self.overview_windows = on;
+    }
+
+    /// Whether windows blurred behind as a whole are so in the overview.
+    pub(crate) fn overview_windows(&self) -> bool {
+        self.overview_windows
+    }
+
+    /// Blur my Shell's refraction lighting (the `refraction_lighting`
+    /// feature).
+    pub(crate) fn set_lighting(&mut self, lighting: RefractionLighting) {
+        self.lighting = lighting;
+    }
+
+    /// Blur my Shell's `static-blur` keys (the `static_blur` feature).
+    pub(crate) fn set_static(&mut self, still: StaticBlur) {
+        self.still = still;
+    }
+
+    /// Whether `part` shows the wallpaper blurred once.
+    fn is_still(&self, part: BlurPart) -> bool {
+        match part {
+            BlurPart::Panel => self.still.panel,
+            BlurPart::DashToDock => self.still.dash_to_dock,
+            _ => false,
+        }
+    }
+
+    /// The looks of the wallpaper copies an output at `scale` may draw: one
+    /// when the bar's and the dock's are the same.
+    pub(crate) fn still_looks(&self, scale: f64) -> Vec<StillLook> {
+        let mut looks = Vec::new();
+        for part in [BlurPart::Panel, BlurPart::DashToDock] {
+            let look = self.style_of(part).still_look(scale);
+            if let Some(look) = look.filter(|look| self.is_still(part) && !looks.contains(look)) {
+                looks.push(look);
+            }
+        }
+        looks
     }
 
     /// Blur my Shell's sigma and brightness.
     pub(crate) fn set_style(&mut self, style: BlurStyle) {
-        self.style = style;
+        // `SetBlurStyle` carries no effects: keep the ones last sent.
+        self.style = BlurStyle {
+            effects: self.style.effects,
+            ..style
+        };
+    }
+
+    /// The colour, grain and saturation the shell sent (`SetBlurEffects`).
+    pub(crate) fn set_effects(&mut self, effects: crate::background_blur::EffectParams) {
+        self.style.effects = effects;
     }
 
     /// The style in force.
@@ -164,11 +364,11 @@ impl BackgroundEffects {
     }
 
     /// The windows blurred behind as a whole now: toplevel surfaces with
-    /// their window frames, surface-local. A surface with its own
-    /// committed region keeps that instead.
+    /// their window frames' regions ([`frame_region`]), surface-local. A
+    /// surface with its own committed region keeps that instead.
     pub(crate) fn set_blurred_windows(
         &mut self,
-        windows: Vec<(WlSurface, Rectangle<i32, Logical>)>,
+        windows: Vec<(WlSurface, Vec<Rectangle<i32, Logical>>)>,
     ) {
         self.windows = windows
             .into_iter()
@@ -215,20 +415,36 @@ impl BackgroundEffects {
             .filter_map(|weak| weak.upgrade().ok())
             .filter_map(|surface| {
                 let rects = blur_region(&surface)?;
-                let styled = self
+                let style = self
                     .shell
                     .iter()
-                    .any(|weak| weak.upgrade().ok().as_ref() == Some(&surface));
-                Some((surface, rects, styled))
+                    .find(|(weak, _)| weak.upgrade().ok().as_ref() == Some(&surface))
+                    .map(|(_, part)| (self.style_of(*part), self.is_still(*part)));
+                let still = style.is_some_and(|(_, still)| still);
+                Some((surface, rects, style.map(|(style, _)| style), still))
             });
         let windows = self
             .windows
             .iter()
-            .filter_map(|(weak, frame)| Some((weak.upgrade().ok()?, vec![*frame], true)))
-            .filter(|(surface, _, _)| blur_region(surface).is_none());
+            .filter_map(|(weak, region)| {
+                Some((
+                    weak.upgrade().ok()?,
+                    region.clone(),
+                    Some(self.style_of(BlurPart::Applications)),
+                    false,
+                ))
+            })
+            .filter(|(surface, ..)| blur_region(surface).is_none());
+        let whole = |surface: &WlSurface| {
+            blur_region(surface).is_none()
+                && self
+                    .windows
+                    .iter()
+                    .any(|(weak, _)| weak.upgrade().ok().as_ref() == Some(surface))
+        };
         requested
             .chain(windows)
-            .filter_map(|(surface, rects, styled)| {
+            .filter_map(|(surface, rects, style, still)| {
                 let (size, marker) = with_states(&surface, |states| {
                     let size = states
                         .data_map
@@ -248,22 +464,51 @@ impl BackgroundEffects {
                 if rects.is_empty() {
                     return None;
                 }
+                let styled = style.is_some();
                 let mut hasher = DefaultHasher::new();
                 for rect in &rects {
                     (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h).hash(&mut hasher);
                 }
                 // A new sigma or brightness repaints the styled blur.
-                if styled {
-                    (self.style.radius.to_bits(), self.style.brightness.to_bits())
+                if let (true, Some(style)) = (styled, style) {
+                    (style.radius.to_bits(), style.brightness.to_bits()).hash(&mut hasher);
+                    let e = style.effects;
+                    (e.saturation.to_bits(), e.noise.to_bits(), e.blend_mode).hash(&mut hasher);
+                    e.color.map(f32::to_bits).hash(&mut hasher);
+                    let glass = e.refraction;
+                    (glass.strength.to_bits(), glass.edge_size.to_bits()).hash(&mut hasher);
+                    glass.tint.map(f32::to_bits).hash(&mut hasher);
+                    [glass.falloff, glass.fringing, glass.zoom]
+                        .map(f32::to_bits)
                         .hash(&mut hasher);
+                    [glass.style, glass.rim, glass.reach]
+                        .map(f32::to_bits)
+                        .hash(&mut hasher);
+                    glass.mirrored.hash(&mut hasher);
+                    glass.lighting.hash_into(&mut hasher);
                 }
                 Some(Blurred {
                     id: Id::from_wayland_resource(&surface),
+                    style,
                     marker,
-                    commit: CommitCounter::from(hasher.finish() as usize),
+                    commit: hasher.finish() as usize,
+                    still,
                     rects,
                     size,
                     styled,
+                    tree: if whole(&surface) {
+                        let mut tree = Vec::new();
+                        smithay::wayland::compositor::with_surface_tree_downward(
+                            &surface,
+                            (),
+                            |_, _, ()| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                            |child, _, ()| tree.push(Id::from_wayland_resource(child)),
+                            |_, _, ()| true,
+                        );
+                        tree
+                    } else {
+                        Vec::new()
+                    },
                 })
             })
             .collect()
@@ -489,6 +734,198 @@ impl Dispatch<ExtBackgroundEffectSurfaceV1, Weak<WlSurface>> for State {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_part_draws_with_its_own_style_and_the_rest_keep_the_global_one() {
+        use super::{BackgroundEffects, BlurStyle};
+        use tuna_shell_control::{BlurEffects, BlurPart, BlurPartStyle, BlurRefraction};
+        let display = smithay::reexports::wayland_server::Display::<crate::State>::new().unwrap();
+        let mut effects = BackgroundEffects::new(&display.handle());
+        effects.set_style(BlurStyle::from_wire(12, 1000));
+        let tint = BlurEffects {
+            color_rgba_milli: [1000, 0, 0, 500],
+            blend_mode: 3,
+            refraction: BlurRefraction {
+                strength_milli: 1000,
+                edge_size: 32,
+                tint_rgba_milli: [714, 714, 714, 100],
+            },
+            ..BlurEffects::NEUTRAL
+        };
+        effects.set_part_style(BlurPartStyle {
+            part: BlurPart::DashToDock,
+            sigma: 20,
+            brightness_milli: 600,
+            effects: tint,
+        });
+        let dock = effects.style_of(BlurPart::DashToDock);
+        assert_eq!((dock.radius, dock.brightness), (40.0, 0.6));
+        assert_eq!(dock.effects.blend_mode, 3);
+        assert_eq!(dock.effects.color[3], 0.5);
+        let glass = dock.effects.refraction;
+        assert_eq!((glass.strength, glass.edge_size), (1.0, 32.0));
+        for part in [BlurPart::Panel, BlurPart::Popup, BlurPart::Applications] {
+            assert_eq!(effects.style_of(part), effects.style(), "{part:?}");
+        }
+        // A later global style leaves the part's alone.
+        effects.set_style(BlurStyle::from_wire(30, 500));
+        assert_eq!(effects.style_of(BlurPart::DashToDock), dock);
+        assert_eq!(effects.style_of(BlurPart::Panel).radius, 60.0);
+    }
+
+    #[test]
+    fn a_parts_refraction_takes_its_own_sampling_and_a_zoom_blurs_live() {
+        use tuna_shell_control::features::refraction_sampling::{
+            GlassSampling, RefractionSampling,
+        };
+        let dh = smithay::reexports::wayland_server::Display::<State>::new().unwrap();
+        let mut effects = BackgroundEffects::new(&dh.handle());
+        effects.set_sampling(RefractionSampling {
+            dash_to_dock: GlassSampling {
+                backdrop_zoom_milli: 2000,
+                ..GlassSampling::NEUTRAL
+            },
+            ..RefractionSampling::default()
+        });
+        assert_eq!(
+            effects
+                .style_of(BlurPart::DashToDock)
+                .effects
+                .refraction
+                .zoom,
+            2.0
+        );
+        assert_eq!(effects.style_of(BlurPart::Panel), BlurStyle::default());
+        assert!(effects.style_of(BlurPart::Panel).still_look(1.0).is_some());
+        assert!(effects
+            .style_of(BlurPart::DashToDock)
+            .still_look(1.0)
+            .is_none());
+    }
+
+    #[test]
+    fn a_parts_glass_takes_its_own_shape() {
+        use tuna_shell_control::features::refraction_shape::{GlassShape, RefractionShape};
+        let dh = smithay::reexports::wayland_server::Display::<State>::new().unwrap();
+        let mut effects = BackgroundEffects::new(&dh.handle());
+        effects.set_shape(RefractionShape {
+            dash_to_dock: GlassShape {
+                reach_milli: 40_000,
+                mirrored: true,
+                ..GlassShape::NEUTRAL
+            },
+            ..RefractionShape::default()
+        });
+        let dock = effects.style_of(BlurPart::DashToDock).effects.refraction;
+        assert_eq!((dock.reach, dock.mirrored), (40.0, true));
+        assert_eq!(effects.style_of(BlurPart::Panel), BlurStyle::default());
+    }
+
+    #[test]
+    fn a_parts_glass_takes_its_own_lighting_and_blurs_live() {
+        use tuna_shell_control::features::refraction_lighting::{
+            GlassLighting, RefractionLighting,
+        };
+        let dh = smithay::reexports::wayland_server::Display::<State>::new().unwrap();
+        let mut effects = BackgroundEffects::new(&dh.handle());
+        effects.set_lighting(RefractionLighting {
+            dash_to_dock: GlassLighting {
+                shadow_milli: 300,
+                ..GlassLighting::NEUTRAL
+            },
+            ..RefractionLighting::default()
+        });
+        let dock = effects.style_of(BlurPart::DashToDock);
+        assert_eq!(dock.effects.refraction.lighting.shadow, 0.3);
+        assert!(dock.still_look(1.0).is_none());
+        assert_eq!(effects.style_of(BlurPart::Panel), BlurStyle::default());
+    }
+
+    #[test]
+    fn a_static_blur_needs_its_key_and_a_look_a_copy_can_show() {
+        use super::BackgroundEffects;
+        use tuna_shell_control::features::static_blur::StaticBlur;
+        use tuna_shell_control::{BlurEffects, BlurPart, BlurPartStyle, BlurRefraction};
+        let display = smithay::reexports::wayland_server::Display::<crate::State>::new().unwrap();
+        let mut effects = BackgroundEffects::new(&display.handle());
+        let style = |part, brightness_milli, effects| BlurPartStyle {
+            part,
+            sigma: 20,
+            brightness_milli,
+            effects,
+        };
+        for part in [BlurPart::Panel, BlurPart::DashToDock, BlurPart::Popup] {
+            effects.set_part_style(style(part, 600, BlurEffects::NEUTRAL));
+        }
+        // Live until the shell says otherwise, and in every other part.
+        assert!(effects.still_looks(1.0).is_empty());
+        let (panel, dash_to_dock) = (true, true);
+        effects.set_static(StaticBlur {
+            panel,
+            dash_to_dock,
+        });
+        for part in [BlurPart::Popup, BlurPart::AppFolder, BlurPart::Applications] {
+            assert!(!effects.is_still(part), "{part:?}");
+        }
+        // The bar and the dock share a copy while they look the same.
+        let looks = effects.still_looks(1.5);
+        assert_eq!(looks.len(), 1);
+        assert_eq!((looks[0].sigma, looks[0].brightness), (30.0, 0.6));
+        effects.set_part_style(style(BlurPart::DashToDock, 1000, BlurEffects::NEUTRAL));
+        assert_eq!(effects.still_looks(1.0).len(), 2);
+        effects.set_static(StaticBlur {
+            panel: false,
+            dash_to_dock,
+        });
+        assert_eq!(effects.still_looks(1.0)[0].brightness, 1.0);
+        // Brighter than the wallpaper, or with effects of its own: live.
+        let glass = |refraction| BlurEffects {
+            refraction,
+            ..BlurEffects::NEUTRAL
+        };
+        for (brightness, own) in [
+            (1001, BlurEffects::NEUTRAL),
+            (
+                1000,
+                BlurEffects {
+                    color_rgba_milli: [1000, 0, 0, 500],
+                    ..BlurEffects::NEUTRAL
+                },
+            ),
+            (
+                1000,
+                BlurEffects {
+                    noise_milli: 300,
+                    ..BlurEffects::NEUTRAL
+                },
+            ),
+            (
+                1000,
+                BlurEffects {
+                    saturation_milli: 1500,
+                    ..BlurEffects::NEUTRAL
+                },
+            ),
+            (
+                1000,
+                glass(BlurRefraction {
+                    strength_milli: 1000,
+                    edge_size: 32,
+                    tint_rgba_milli: [0; 4],
+                }),
+            ),
+            (
+                1000,
+                glass(BlurRefraction {
+                    strength_milli: 0,
+                    edge_size: 0,
+                    tint_rgba_milli: [714, 714, 714, 100],
+                }),
+            ),
+        ] {
+            effects.set_part_style(style(BlurPart::DashToDock, brightness, own));
+            assert!(effects.still_looks(1.0).is_empty(), "{brightness} {own:?}");
+        }
+    }
 
     #[test]
     fn window_blur_names_an_app_by_id_or_last_part_and_never_an_exception() {
@@ -516,6 +953,72 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Whether logical pixel (`px`, `py`) is in `region`.
+    fn covers(region: &[Rectangle<i32, Logical>], px: i32, py: i32) -> bool {
+        region.iter().any(|r| r.contains((px, py)))
+    }
+
+    #[test]
+    fn a_rounded_window_frame_blurs_nothing_past_its_corners() {
+        let frame = rect(26, 23, 600, 400);
+        let region = frame_region(frame, WINDOW_CORNER_RADIUS);
+        // Disjoint bands inside the frame.
+        for (i, a) in region.iter().enumerate() {
+            assert!(frame.contains_rect(*a), "{a:?} leaves the frame");
+            for b in &region[i + 1..] {
+                assert!(!a.overlaps(*b), "{a:?} overlaps {b:?}");
+            }
+        }
+        // The corner pixels themselves are not blurred (#1871) ...
+        let (right, bottom) = (26 + 600 - 1, 23 + 400 - 1);
+        for (px, py) in [(26, 23), (right, 23), (26, bottom), (right, bottom)] {
+            assert!(!covers(&region, px, py), "corner ({px}, {py}) blurred");
+        }
+        // ... nor any pixel whose centre lies outside the arc.
+        let r = f64::from(WINDOW_CORNER_RADIUS);
+        for dy in 0..WINDOW_CORNER_RADIUS {
+            for dx in 0..WINDOW_CORNER_RADIUS {
+                let (cx, cy) = (r - (f64::from(dx) + 0.5), r - (f64::from(dy) + 0.5));
+                if cx * cx + cy * cy > r * r {
+                    for (px, py) in [
+                        (26 + dx, 23 + dy),
+                        (right - dx, 23 + dy),
+                        (26 + dx, bottom - dy),
+                        (right - dx, bottom - dy),
+                    ] {
+                        assert!(!covers(&region, px, py), "({px}, {py}) past the arc");
+                    }
+                }
+            }
+        }
+        // The edges' middles and the whole interior still blur.
+        for (px, py) in [
+            (26 + 300, 23),
+            (26, 23 + 200),
+            (right, 23 + 200),
+            (26 + 300, bottom),
+        ] {
+            assert!(covers(&region, px, py), "({px}, {py}) unblurred");
+        }
+        let area: i32 = region.iter().map(|r| r.size.w * r.size.h).sum();
+        let lost = 600 * 400 - area;
+        // Four corners of 15px: a bit more than (4 - pi) r^2 = 193px.
+        assert!((193..=320).contains(&lost), "lost {lost}px");
+    }
+
+    #[test]
+    fn a_square_or_tiny_frame_stays_whole_or_bounded() {
+        let frame = rect(0, 0, 640, 480);
+        assert_eq!(frame_region(frame, 0), vec![frame]);
+        // A radius wider than half the window is bounded by it.
+        let tiny = rect(5, 5, 10, 6);
+        let region = frame_region(tiny, WINDOW_CORNER_RADIUS);
+        assert!(!region.is_empty());
+        assert!(region
+            .iter()
+            .all(|r| tiny.contains_rect(*r) && r.size.w > 0 && r.size.h > 0));
     }
 
     fn area(rects: &[Rectangle<i32, Logical>]) -> i64 {

@@ -34,22 +34,27 @@
 //!
 //! Recorded divergences:
 //! - GNOME switches from a post-paint repaint callback once the shield
-//!   is drawn; Tuna starts the switch right after the lock command is on
-//!   the control socket. The compositor engages its lock on receipt,
-//!   before the first of the switch's D-Bus round trips returns.
-//! - A lock request that cannot reach the compositor cancels the switch
-//!   (GNOME's shield cannot fail that way), so the seat never changes
-//!   hands with this session unlocked by accident. A lock declined by
-//!   `disable-lock-screen` still switches, as in GNOME.
+//!   is drawn; Tuna switches once the compositor reports the session
+//!   locked ([`LockWait`]).
+//! - A lock request that cannot reach the compositor, is refused or is
+//!   not confirmed within [`LOCK_PATIENCE`] cancels the switch (GNOME's
+//!   shield cannot fail that way); a later lock does not bring it back.
+//!   A lock declined by `disable-lock-screen` still switches, as in GNOME.
 //! - The shell has no greeter mode; only the locked state hides the row.
 //! - libsystemd's `sd_*` reads are logind D-Bus properties here: a
 //!   session that vanished between the list and the read (`-ENXIO`)
 //!   answers `UnknownObject`.
+//!
+//! Runa Tuna uses this file too (`runa/src/switch_user.rs`), so it must
+//! not name GTK.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gio::prelude::*;
+
+use crate::NAME;
 
 /// The row's label (status/system.js ShutdownItem).
 pub const LABEL: &str = "Switch User…";
@@ -103,27 +108,52 @@ pub fn switch_user_visible(allowed: bool, facts: &SeatFacts, locked: bool) -> bo
 }
 
 /// The unlock dialog's other-user button (unlockDialog.js
-/// `_otherUserButton`): its accessible name and symbolic icon.
+/// `_otherUserButton`): its accessible name; it shows [`LABEL`].
 pub const OTHER_USER_LABEL: &str = "Log in as another user";
-pub const OTHER_USER_ICON: &str = "system-users-symbolic";
 
-/// unlockDialog.js `_updateUserSwitchVisibility`: the user manager can
-/// switch, `org.gnome.desktop.screensaver user-switch-enabled` is on and
-/// `disable-user-switching` allows it (`allowed`). Unlike the power
-/// menu's row it needs neither several users nor an unlocked session.
-pub fn other_user_visible(allowed: bool, facts: &SeatFacts, user_switch_enabled: bool) -> bool {
-    allowed && can_switch(facts) && user_switch_enabled
+/// unlockDialog.js `_updateUserSwitchVisibility`, term by term. In
+/// gnome-shell 51.0 (js/ui/unlockDialog.js, SHA-256
+/// `72769ac9dc198f6e4c4671dbf50266cd5592369bf6ca0f6d7726faae72cad1b0`) the
+/// button is visible only while all five hold:
+///
+/// - line 1058: the user manager's `can_switch()`;
+/// - line 1059: the user manager's `has_multiple_users`;
+/// - line 1060: `user-switch-enabled` is on;
+/// - line 1061: `disable-user-switching` is off;
+/// - line 1062: `_promptBox` is visible.
+///
+/// <https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/51.0/js/ui/unlockDialog.js#L1057-1063>
+///
+/// `allowed` is the `disable-user-switching` term. A machine with one
+/// account has no button, however able its seat, as in GNOME; the system
+/// menu's row ([`switch_user_visible`]) has the same `has_multiple_users`
+/// term (js/misc/systemActions.js:428-438).
+pub fn other_user_visible(
+    allowed: bool,
+    facts: &SeatFacts,
+    user_switch_enabled: bool,
+    prompt_shown: bool,
+) -> bool {
+    allowed && can_switch(facts) && facts.has_multiple_users && user_switch_enabled && prompt_shown
+}
+
+/// `org.gnome.desktop.screensaver` and its `user-switch-enabled` key.
+pub const SCREENSAVER_SCHEMA: &str = "org.gnome.desktop.screensaver";
+pub const KEY_USER_SWITCH_ENABLED: &str = "user-switch-enabled";
+
+/// `org.gnome.desktop.screensaver` when installed with `user-switch-enabled`.
+pub fn screensaver_settings() -> Option<gio::Settings> {
+    gio::SettingsSchemaSource::default()
+        .and_then(|source| source.lookup(SCREENSAVER_SCHEMA, true))
+        .filter(|schema| schema.has_key(KEY_USER_SWITCH_ENABLED))
+        .map(|_| gio::Settings::new(SCREENSAVER_SCHEMA))
 }
 
 /// `org.gnome.desktop.screensaver user-switch-enabled`, true (its
 /// default) when the schema or key is absent.
 pub fn screensaver_user_switch_enabled() -> bool {
-    const SCHEMA: &str = "org.gnome.desktop.screensaver";
-    const KEY: &str = "user-switch-enabled";
-    gio::SettingsSchemaSource::default()
-        .and_then(|source| source.lookup(SCHEMA, true))
-        .filter(|schema| schema.has_key(KEY))
-        .map(|_| gio::Settings::new(SCHEMA).boolean(KEY))
+    screensaver_settings()
+        .map(|settings| settings.boolean(KEY_USER_SWITCH_ENABLED))
         .unwrap_or(true)
 }
 
@@ -336,7 +366,7 @@ async fn probe_session(bus: &gio::DBusConnection, path: &str) -> SessionProbe {
         }
         Err(e) if vanished(&e) => SessionProbe::Vanished,
         Err(e) => {
-            eprintln!("tuna-shell-gtk: switch user: reading session {path} failed: {e}");
+            eprintln!("{NAME}: switch user: reading session {path} failed: {e}");
             SessionProbe::Failed
         }
     }
@@ -364,7 +394,7 @@ async fn probe_all(bus: &gio::DBusConnection, paths: &[String]) -> Vec<SessionPr
 /// The user's sessions, newest first (`sd_uid_get_sessions`, which is
 /// logind's `User.Sessions` list).
 async fn user_sessions(bus: &gio::DBusConnection) -> Result<Vec<SessionProbe>, glib::Error> {
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     let user = object_path(
         call(
             bus,
@@ -504,7 +534,7 @@ async fn goto_login_session_async() -> Result<String, String> {
         .await
         {
             Ok(_) => return Ok(format!("activated login session {session}")),
-            Err(e) => eprintln!("tuna-shell-gtk: switch user: Unable to activate session: {e}"),
+            Err(e) => eprintln!("{NAME}: switch user: Unable to activate session: {e}"),
         }
     }
     if !plan.create_transient_display {
@@ -534,10 +564,53 @@ async fn goto_login_session_async() -> Result<String, String> {
 pub fn goto_login_session() {
     glib::spawn_future_local(async {
         match goto_login_session_async().await {
-            Ok(done) => eprintln!("tuna-shell-gtk: switch user: {done}"),
-            Err(e) => eprintln!("tuna-shell-gtk: switch user failed: {e}; staying in this session"),
+            Ok(done) => eprintln!("{NAME}: switch user: {done}"),
+            Err(e) => eprintln!("{NAME}: switch user failed: {e}; staying in this session"),
         }
     });
+}
+
+/// How long the compositor may take to lock before the switch is off.
+const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The switch that waits for the compositor to report the session locked.
+#[derive(Default)]
+pub struct LockWait {
+    /// The lock request that came first.
+    request: Cell<Option<u64>>,
+}
+
+impl LockWait {
+    /// Wait for the lock that `request` asked for, [`LOCK_PATIENCE`] long.
+    pub fn start(self: &Rc<Self>, request: u64) {
+        self.request.set(Some(request));
+        let wait = self.clone();
+        glib::timeout_add_local_once(LOCK_PATIENCE, move || {
+            wait.give_up(request, "the session was not locked in time");
+        });
+    }
+
+    /// The compositor answered a request. `Applied` is not yet a lock:
+    /// [`LockWait::confirmed`] is.
+    pub fn answered(&self, request: u64, applied: bool) {
+        if !applied {
+            self.give_up(request, "the compositor refused to lock");
+        }
+    }
+
+    /// Hears the session's lock state from the compositor. True, once,
+    /// when that is the lock the switch waited for.
+    pub fn confirmed(&self, locked: bool) -> bool {
+        locked && self.request.take().is_some()
+    }
+
+    /// End the wait for `request`, unless a newer one replaced it.
+    fn give_up(&self, request: u64, why: &str) {
+        if self.request.get() == Some(request) {
+            self.request.set(None);
+            eprintln!("tuna-shell-gtk: switch user: {why}; not switching");
+        }
+    }
 }
 
 /// The user manager's live facts for the row, re-read as the daemon
@@ -668,6 +741,34 @@ mod tests {
     }
 
     #[test]
+    fn the_login_screen_waits_for_the_lock_and_comes_once() {
+        let wait = LockWait::default();
+        assert!(!wait.confirmed(true), "a lock nobody switched for");
+        wait.request.set(Some(7));
+        assert!(!wait.confirmed(false));
+        wait.answered(7, true);
+        assert!(!wait.confirmed(false), "an answer is not yet a lock");
+        assert!(wait.confirmed(true));
+        assert!(!wait.confirmed(true), "once");
+    }
+
+    #[test]
+    fn a_refused_or_late_lock_does_not_switch() {
+        let wait = LockWait::default();
+        wait.request.set(Some(7));
+        wait.answered(7, false);
+        assert!(!wait.confirmed(true), "refused");
+        wait.request.set(Some(8));
+        wait.give_up(8, "too late");
+        assert!(!wait.confirmed(true), "given up");
+        // What an older request comes to says nothing of the newer one.
+        wait.request.set(Some(9));
+        wait.answered(8, false);
+        wait.give_up(8, "too late");
+        assert!(wait.confirmed(true));
+    }
+
+    #[test]
     fn switch_user_needs_multiple_users_and_multi_session() {
         assert!(switch_user_visible(true, &switchable(), false));
         let single_user = SeatFacts {
@@ -705,27 +806,35 @@ mod tests {
 
     #[test]
     fn the_unlock_dialog_offers_another_user_when_the_seat_can_switch() {
-        // One user is enough, and the session is locked by definition.
+        // Each term of GNOME 51's condition hides it alone.
+        assert!(other_user_visible(true, &switchable(), true, true));
         let single_user = SeatFacts {
             has_multiple_users: false,
             ..switchable()
         };
-        assert!(other_user_visible(true, &single_user, true));
         assert!(
-            !other_user_visible(false, &single_user, true),
+            !other_user_visible(true, &single_user, true, true),
+            "one user, on a seat that can switch: `has_multiple_users`"
+        );
+        assert!(
+            !other_user_visible(false, &switchable(), true, true),
             "disable-user-switching"
         );
         assert!(
-            !other_user_visible(true, &single_user, false),
+            !other_user_visible(true, &switchable(), false, true),
             "user-switch-enabled off"
+        );
+        assert!(
+            !other_user_visible(true, &switchable(), true, false),
+            "the clock is up"
         );
         let single_session_seat = SeatFacts {
             can_multi_session: false,
             ..switchable()
         };
-        assert!(!other_user_visible(true, &single_session_seat, true));
+        assert!(!other_user_visible(true, &single_session_seat, true, true));
         assert!(
-            !other_user_visible(true, &SeatFacts::default(), true),
+            !other_user_visible(true, &SeatFacts::default(), true, true),
             "not loaded"
         );
     }

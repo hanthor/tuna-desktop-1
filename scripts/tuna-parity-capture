@@ -2,7 +2,7 @@
 # Capture Tuna Desktop in the states scripts/tuna-gnome-reference captures GNOME
 # 51 in, at the same size and with the same service stubs.
 #
-# Usage: tuna-parity-capture [--out DIR] [--workspace-insertion-only]
+# Usage: tuna-parity-capture [--out DIR] [--workspace-insertion-only | --close-dialog-only | --keyring-prompt-only | --notifications-only]
 #
 # Runs the nested compositor and GTK shell on a private Xvfb and buses,
 # then writes DIR/<state>.png for: 00-startup-overview, 01-desktop, 02-calendar,
@@ -12,6 +12,16 @@
 # 14-screenshot-ui, 15-workspace-popup, 16-overview-workspaces, 17-tile-preview,
 # 18-overview-search, 19-app-popover,
 # 11-lock-screen, 11b-unlock-prompt.
+# --close-dialog-only writes just 24-close-dialog: the "not responding" dialog
+# over a client held with SIGSTOP, alone on the desktop, the pair of
+# scripts/tuna-gnome-reference --close-dialog.
+# --keyring-prompt-only writes just 25-keyring-unlock, 25b-keyring-wrong and
+# 25c-keyring-new: the keyring dialog as the real gnome-keyring asks for it, the
+# pair of scripts/tuna-gnome-reference --keyring-prompt. Each also gets
+# DIR/<state>.a11y.json, the shell's accessible tree with its rectangles.
+# --notifications-only writes just the banner and lock-screen states
+# 26-notify-collapsed to 27c-notify-lock-excluded, the pair of
+# scripts/tuna-gnome-reference --notifications.
 # Run scripts/tuna-gnome-reference first: it exports GNOME's wallpapers.
 # Compare with scripts/lib/tuna-parity-compare.py.
 set -eu
@@ -19,15 +29,25 @@ if [ -z "${TUNA_PARITY_PRIVATE_BUS:-}" ]; then
     TUNA_PARITY_PRIVATE_BUS=1 exec "$(dirname -- "$0")/lib/tuna-proof-session" --bus -- "$0" "$@"
 fi
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+# Settings writes wait until the shell has seen them; source before the
+# shell starts (it exports TUNA_SETTINGS_PROBE).
+# shellcheck source=scripts/lib/tuna-settings.sh
+. "$ROOT/scripts/lib/tuna-settings.sh"
 OUT="$ROOT/target/tuna-parity"
 INSERTION_ONLY=0
+CLOSE_DIALOG_ONLY=0
+KEYRING_ONLY=0
+NOTIFY_ONLY=0
 WIDTH=1280
 HEIGHT=800
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
         --workspace-insertion-only) INSERTION_ONLY=1; shift ;;
-        --help|-h) sed -n '2,11p' "$0"; exit 0 ;;
+        --close-dialog-only) CLOSE_DIALOG_ONLY=1; shift ;;
+        --keyring-prompt-only) KEYRING_ONLY=1; shift ;;
+        --notifications-only) NOTIFY_ONLY=1; shift ;;
+        --help|-h) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "tuna-parity-capture: unknown argument $1" >&2; exit 1 ;;
     esac
 done
@@ -37,7 +57,14 @@ WORK="$(mktemp -d)"
 PY=/usr/bin/python3
 [ -x "$PY" ] || PY=python3
 PIDS=""
+HUNG_PID=""
 cleanup() {
+    if [ -n "$HUNG_PID" ]; then
+        # Stopped, it would hold any other signal until it continues.
+        kill -CONT "$HUNG_PID" 2>/dev/null || true
+        kill -KILL "$HUNG_PID" 2>/dev/null || true
+        HUNG_PID=""
+    fi
     if [ -n "$PIDS" ]; then
         # shellcheck disable=SC2086
         kill $PIDS 2>/dev/null || true
@@ -45,6 +72,25 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
+# capture_fail <cause>: exit 1, naming the cause.
+capture_fail() {
+    [ "$CLOSE_DIALOG_ONLY$KEYRING_ONLY$NOTIFY_ONLY" = 000 ] || close_dialog_fail "$1"
+    echo "tuna-parity-capture: $1" >&2
+    exit 1
+}
+if [ "$CLOSE_DIALOG_ONLY$KEYRING_ONLY$NOTIFY_ONLY" != 000 ]; then
+    # shellcheck source=scripts/lib/tuna-parity-close-dialog.sh
+    . "$ROOT/scripts/lib/tuna-parity-close-dialog.sh"
+    # An earlier run's files would pass for this one's: every file this mode writes.
+    rm -f "$OUT/24-close-dialog.png" "$OUT/24-close-dialog.json" "$OUT/close-dialog-failure.png" \
+        "$OUT/nested.log" "$OUT/window-Hung.log" "$OUT/compositor-state.json"
+    [ "$KEYRING_ONLY" = 0 ] || rm -f "$OUT"/25*-keyring-*.png "$OUT"/25*-keyring-*.json "$OUT/keyring-client.log"
+    # Exit on a signal: cleanup then runs once, from the EXIT trap.
+    trap 'close_dialog_exit $?' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 
 # The session's sockets and runtime files (wallpaper, control socket,
 # AT-SPI bus) are fixed names below XDG_RUNTIME_DIR; a private one keeps
@@ -57,7 +103,7 @@ export XDG_RUNTIME_DIR
     3>"$WORK/xvfb-display" >"$WORK/xvfb.log" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 30); do [ -s "$WORK/xvfb-display" ] && break; sleep 0.5; done
-[ -s "$WORK/xvfb-display" ] || { echo "tuna-parity-capture: Xvfb did not allocate a display" >&2; exit 1; }
+[ -s "$WORK/xvfb-display" ] || capture_fail "Xvfb did not allocate a display"
 DISPLAY=":$(cat "$WORK/xvfb-display")"
 export DISPLAY
 for _ in $(seq 1 30); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.5; done
@@ -109,6 +155,8 @@ if [ -d "$REF/share" ]; then
     XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:$WORK/gnome51"
     export XDG_DATA_DIRS
 fi
+# The two apps of the notification states, installed before the shell starts.
+[ "$NOTIFY_ONLY" = 0 ] || "$PY" "$ROOT/scripts/lib/tuna-notify-capture-client.py" apps "$XDG_DATA_HOME/applications"
 # GNOME's reference runs as a GNOME session; so does this one, so
 # OnlyShowIn and NotShowIn decide the same way.
 XDG_CURRENT_DESKTOP=GNOME
@@ -143,26 +191,32 @@ PIDS="$PIDS $!"
 for _ in $(seq 1 20); do grep -q ready "$WORK/calendar.log" 2>/dev/null && break; sleep 0.5; done
 
 # GNOME 51's defaults: the reference run exports its wallpapers.
-gsettings set org.gnome.desktop.background primary-color '#023c88'
+tuna_gsettings_set org.gnome.desktop.background primary-color '#023c88'
 # GNOME's defaults where the host's schemas may differ (Ubuntu: Yaru).
-gsettings set org.gnome.desktop.interface icon-theme Adwaita
+tuna_gsettings_set org.gnome.desktop.interface icon-theme Adwaita
 # GNOME 51's interface fonts (the host's schema may still say Cantarell),
 # so apps render text as they do under GNOME.
-gsettings set org.gnome.desktop.interface font-name 'Adwaita Sans 11'
-gsettings set org.gnome.desktop.interface document-font-name 'Adwaita Sans 11'
-gsettings set org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 11'
-gsettings set org.gnome.shell favorite-apps "['org.mozilla.firefox.desktop', 'org.gnome.Calendar.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Software.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Calculator.desktop']"
+tuna_gsettings_set org.gnome.desktop.interface font-name 'Adwaita Sans 11'
+tuna_gsettings_set org.gnome.desktop.interface document-font-name 'Adwaita Sans 11'
+tuna_gsettings_set org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 11'
+tuna_gsettings_set org.gnome.shell favorite-apps "['org.mozilla.firefox.desktop', 'org.gnome.Calendar.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Software.desktop', 'org.gnome.TextEditor.desktop', 'org.gnome.Calculator.desktop']"
+# No first-login welcome dialog over the session: GNOME's reference marks it
+# as shown too.
+tuna_gsettings_set org.gnome.shell welcome-dialog-last-shown-version "'99999'"
 # Search shows apps only, as in GNOME's reference (the host and the image
 # have different search providers).
-gsettings set org.gnome.desktop.search-providers disable-external true
-gsettings set org.gnome.desktop.background picture-options zoom
+tuna_gsettings_set org.gnome.desktop.search-providers disable-external true
+tuna_gsettings_set org.gnome.desktop.background picture-options zoom
+# GNOME's shell entries show a caret that does not blink; GTK's would be in
+# some frames and not in others.
+[ "$KEYRING_ONLY" = 0 ] || tuna_gsettings_set org.gnome.desktop.interface cursor-blink false
 for variant in l d; do
     key=picture-uri
     [ "$variant" = d ] && key=picture-uri-dark
     if [ -f "$REF/adwaita-$variant.jxl" ]; then
-        gsettings set org.gnome.desktop.background "$key" "file://$REF/adwaita-$variant.jxl"
+        tuna_gsettings_set org.gnome.desktop.background "$key" "file://$REF/adwaita-$variant.jxl"
     else
-        gsettings set org.gnome.desktop.background "$key" ''
+        tuna_gsettings_set org.gnome.desktop.background "$key" ''
     fi
 done
 
@@ -182,11 +236,11 @@ for _ in $(seq 1 60); do
     [ -n "$WID" ] && break
     sleep 1
 done
-[ -n "$WID" ] || { echo "tuna-parity-capture: no nested window" >&2; exit 1; }
+[ -n "$WID" ] || capture_fail "no nested window"
 xdotool windowfocus --sync "$WID"
 xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
 "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$WORK/a11y.json" 60 >/dev/null ||
-    { echo "tuna-parity-capture: shell never came up" >&2; exit 1; }
+    capture_fail "shell never came up"
 SOCKET_NAME="$(sed -n 's/.*nested session on \([^ ]*\) .*/\1/p' "$LOG" | head -1)"
 
 shot() {
@@ -214,6 +268,102 @@ window_menu() {
 
 # A fresh wallpaper decodes once (then comes from the cache): wait for it.
 for _ in $(seq 1 60); do grep -q "wallpaper decoded" "$LOG" 2>/dev/null && break; sleep 0.5; done
+state_wait() {
+    # state_wait <jq filter> <what>: fail unless the compositor state
+    # matches within 20 s.
+    end=$(($(date +%s) + 20))
+    while [ "$(date +%s)" -le "$end" ]; do
+        jq -e "$1" "$TUNA_COMPOSITOR_STATE" >/dev/null 2>&1 && return 0
+        sleep 0.3
+    done
+    capture_fail "$2"
+}
+if [ "$CLOSE_DIALOG_ONLY" = 1 ]; then
+    close_dialog_close_overview
+    park
+    state_wait '(.overview_open | not) and (.windows | length) == 0' "the startup overview did not close"
+    close_dialog_check_welcome
+    WAYLAND_DISPLAY="$SOCKET_NAME" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" Hung '#1a5fb4' \
+        >"$OUT/window-Hung.log" 2>&1 &
+    HUNG_PID=$!
+    close_dialog_wait_focus
+    CLOSE_DIALOG_STEP="stopping the Hung window's process"
+    sleep 2
+    kill -STOP "$HUNG_PID"
+    hung_xy="$(jq -er '.focused_rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$TUNA_COMPOSITOR_STATE")" ||
+        capture_fail "the stopped Hung window has no focused rectangle"
+    close_dialog_provoke "${hung_xy% *}" "${hung_xy#* }"
+    CLOSE_DIALOG_STEP="taking the close dialog's frame"
+    park
+    shot 24-close-dialog
+    jq -e 'any(.layers[]; .namespace == "tuna-close-dialog")' "$OUT/24-close-dialog.json" >/dev/null ||
+        capture_fail "the close dialog went away before its frame"
+    echo "tuna-parity-capture: close dialog frame in $OUT"
+    exit 0
+fi
+if [ "$NOTIFY_ONLY" = 1 ]; then
+    # The lock screen's wallpaper, as GNOME's: the desktop's.
+    tuna_gsettings_set org.gnome.desktop.screensaver picture-uri "$(gsettings get org.gnome.desktop.background picture-uri)"
+    # shellcheck source=scripts/lib/tuna-parity-notifications.sh
+    . "$ROOT/scripts/lib/tuna-parity-notifications.sh"
+    notify_capture
+    echo "tuna-parity-capture: notification frames in $OUT"
+    exit 0
+fi
+# keyring_wait <state> <jq filter> <what>: until the shell's accessible tree,
+# kept as DIR/<state>.a11y.json, matches; its nodes are the filter's input.
+keyring_wait() {
+    CLOSE_DIALOG_STEP="waiting for $1"
+    end=$(($(date +%s) + 30))
+    while [ "$(date +%s)" -le "$end" ]; do
+        "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$OUT/$1.a11y.json" 10 >/dev/null 2>&1 &&
+            jq -e "$2" "$OUT/$1.a11y.json" >/dev/null 2>&1 && return 0
+        sleep 0.3
+    done
+    capture_fail "$3 (client: $(tail -n 3 "$OUT/keyring-client.log" | tr '\n' ' '))"
+}
+if [ "$KEYRING_ONLY" = 1 ]; then
+    close_dialog_close_overview
+    park
+    state_wait '(.overview_open | not) and all(.layers[]; .namespace != "tuna-welcome")' \
+        "the startup overview or the welcome dialog is still open"
+    keyring_open='any(.layers[]; .namespace == "tuna-keyring-prompt")'
+    keyring_client() {
+        TUNA_KEYRING_PYTHON="$PY" "$ROOT/scripts/lib/tuna-keyring-prompt-client.sh" "$1" "$XDG_RUNTIME_DIR" \
+            >>"$OUT/keyring-client.log" 2>&1 &
+        PIDS="$PIDS $!"
+    }
+    for _ in $(seq 1 100); do
+        gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner org.gnome.keyring.SystemPrompter | grep -q true && break
+        sleep 0.1
+    done
+    keyring_client unlock
+    state_wait "$keyring_open" "no dialog for the locked login keyring"
+    keyring_wait 25-keyring-unlock 'any(.[]; .showing and (.name | contains("login keyring")))' \
+        "the dialog does not ask for the login keyring"
+    shot 25-keyring-unlock
+    xdotool type --delay 40 wrong-pass
+    xdotool key Return
+    keyring_wait 25b-keyring-wrong 'any(.[]; .showing and (.name | contains("password was incorrect")))' \
+        "no warning after a wrong password"
+    shot 25b-keyring-wrong
+    xdotool key Escape
+    state_wait "$keyring_open | not" "Escape did not close the dialog"
+    keyring_client create
+    state_wait "$keyring_open" "no dialog for the new keyring"
+    keyring_wait 25c-keyring-new 'any(.[]; .showing and .name == "Confirm Password") and any(.[]; .showing and (.name | contains("Proof keyring")))' \
+        "the dialog does not ask for the new keyring's password twice"
+    shot 25c-keyring-new
+    for state in 25-keyring-unlock 25b-keyring-wrong 25c-keyring-new; do
+        jq -e "$keyring_open" "$OUT/$state.json" >/dev/null ||
+            capture_fail "the keyring dialog went away before the $state frame"
+    done
+    xdotool key Escape
+    state_wait "$keyring_open | not" "Escape did not close the new keyring's dialog"
+    echo "tuna-parity-capture: keyring dialog frames in $OUT"
+    exit 0
+fi
 # A login opens on the overview, as GNOME's does; Escape leaves it.
 shot 00-startup-overview 3
 xdotool key Escape
@@ -451,7 +601,7 @@ park
 sleep 1
 # Record the lock state with an explicit URI, using the same exported
 # reference wallpaper so the comparison keeps its visual baseline.
-gsettings set org.gnome.desktop.screensaver picture-uri "$(gsettings get org.gnome.desktop.background picture-uri)"
+tuna_gsettings_set org.gnome.desktop.screensaver picture-uri "$(gsettings get org.gnome.desktop.background picture-uri)"
 gsettings get org.gnome.desktop.screensaver picture-uri >"$OUT/lock-background-uri.txt"
 sleep 0.5
 press "Lock Screen"

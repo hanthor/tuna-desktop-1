@@ -4,8 +4,9 @@ pull request reaches them with the `self-hosted` label, and the rest of the
 repository's own runs only while CI_RUNNERS is `karnataka`. Fork pull
 requests never reach them, and drafts and bot pull requests only with the label.
 
-One job is the exception: gtk-shell always runs on the pool, because its
-shellcheck of the monolith proof starves GitHub-hosted runners. Its
+One job is the exception: gtk-shell-shard (the gtk-shell lane's shards)
+always runs on the pool, because its shellcheck of the monolith proof
+starves GitHub-hosted runners. Its
 dedicated expression keeps the same safeguards (no fork pull requests, no
 merge groups, CI_RUNNERS=hosted still keeps it hosted) and is evaluated
 against its own matrix below.
@@ -29,6 +30,7 @@ FORK = 'someone/tuna-desktop'
 SELF_HOSTED = ('tuna-ci-24.04', 'tuna-ci-26.04')
 CONTEXT = {
     'vars.CI_RUNNERS': 'ci_runners',
+    'vars.CI_LIGHT_RUNNERS': 'ci_light_runners',
     'github.event_name': 'event_name',
     'github.event.pull_request.head.repo.full_name': 'head_repo',
     'github.repository': 'repository',
@@ -45,7 +47,8 @@ def contains(haystack, needle):
     return needle.lower() in [item.lower() for item in haystack]
 
 
-def evaluate(expression, ci_runners, event_name, head_repo, draft=False, labels=(), author='hanthor'):
+def evaluate(expression, ci_runners, event_name, head_repo, draft=False, labels=(), author='hanthor',
+             ci_light_runners=''):
     """GitHub expression semantics for the subset used: ==, !=, !, &&, || return
     operands; contains(array, item) and fromJSON(string)."""
     body = re.fullmatch(r'\$\{\{(.*)\}\}', expression.strip()).group(1)
@@ -65,7 +68,7 @@ def evaluate(expression, ci_runners, event_name, head_repo, draft=False, labels=
         else:
             raise AssertionError(f'unexpected token {token!r} in runs-on expression')
     pull_request = event_name == 'pull_request'
-    names = {'ci_runners': ci_runners, 'event_name': event_name, 'head_repo': head_repo, 'repository': REPO,
+    names = {'ci_runners': ci_runners, 'ci_light_runners': ci_light_runners, 'event_name': event_name, 'head_repo': head_repo, 'repository': REPO,
              'draft': draft if pull_request else None, 'labels': list(labels) if pull_request else None,
              'author': author if pull_request else None, 'contains': contains, 'from_json': json.loads}
     return eval(''.join(python), {'__builtins__': {}}, names)  # tokens are whitelisted above
@@ -78,25 +81,30 @@ def runs_on_lines():
 
 def gtk_shell_runs_on():
     lines = WORKFLOW.read_text().splitlines()
-    for line in lines[lines.index('  gtk-shell:'):]:
+    for line in lines[lines.index('  gtk-shell-shard:'):]:
         if line.strip().startswith('runs-on:'):
             return line.split('runs-on:', 1)[1].strip()
-    raise AssertionError('the gtk-shell job has no runs-on')
+    raise AssertionError('the gtk-shell-shard job has no runs-on')
 
 
 def expressions():
     found = {}
     for value in runs_on_lines():
-        anchor = re.match(r'&(runner-\d+) (.*)', value)
+        anchor = re.match(r'&(runner-[\w-]+) (.*)', value)
         if anchor:
             found[anchor.group(1)] = anchor.group(2)
     return found
 
 
+def pool_expressions():
+    """The CI_RUNNERS-routed aliases (runner-light has its own rules)."""
+    return {name: value for name, value in expressions().items() if name != 'runner-light'}
+
+
 class RunsOnExpression(unittest.TestCase):
     def test_every_runs_on_is_guarded_alias_or_hosted_label(self):
         anchors = expressions()
-        self.assertEqual(set(anchors), {'runner-24', 'runner-26'})
+        self.assertEqual(set(anchors), {'runner-24', 'runner-26', 'runner-light'})
         gtk_shell = gtk_shell_runs_on()
         for value in runs_on_lines():
             with self.subTest(runs_on=value):
@@ -151,8 +159,46 @@ class RunsOnExpression(unittest.TestCase):
                     evaluate(expression, 'hosted', 'pull_request', REPO, draft, labels, author),
                     hosted)
 
+    def test_light_jobs_use_the_pool_unless_forked_or_rolled_back(self):
+        # select-lanes and the gates run for seconds; in the hosted queue
+        # (60-120 queued runs, Dec 2026) they held every pull request's
+        # required ci-gate for tens of minutes. The pool takes them for every
+        # repository run whatever CI_RUNNERS, merge groups and bot or draft
+        # pull requests included; a fork never; CI_LIGHT_RUNNERS=hosted
+        # sends them back.
+        expression = expressions()['runner-light']
+        own, hosted = 'tuna-ci-24.04', 'ubuntu-24.04'
+        for ci_runners in ('', 'hosted', 'karnataka'):
+            cases = [
+                ('pull_request', REPO, '', own),
+                ('pull_request', FORK, '', hosted),
+                ('push', None, '', own),
+                ('schedule', None, '', own),
+                ('workflow_dispatch', None, '', own),
+                ('merge_group', None, '', own),
+                ('pull_request', REPO, 'hosted', hosted),
+                ('pull_request', FORK, 'hosted', hosted),
+                ('push', None, 'hosted', hosted),
+                ('merge_group', None, 'hosted', hosted),
+            ]
+            for event, head, light, label in cases:
+                with self.subTest(ci_runners=ci_runners, event=event, head=head, light=light):
+                    result = evaluate(expression, ci_runners, event, head, ci_light_runners=light)
+                    self.assertEqual(result, label)
+                    if head == FORK:
+                        self.assertNotIn(result, SELF_HOSTED)
+            for draft, labels, author in ((True, (), 'hanthor'), (False, (), 'renovate[bot]')):
+                with self.subTest(ci_runners=ci_runners, draft=draft, author=author):
+                    self.assertEqual(evaluate(expression, ci_runners, 'pull_request', REPO, draft, labels, author), own)
+        workflow = WORKFLOW.read_text()
+        for job in ('select-lanes', 'ci-gate', 'pr-gate'):
+            body = workflow.split(f'\n  {job}:\n', 1)[1]
+            runs_on = next(line for line in body.splitlines() if line.strip().startswith('runs-on:'))
+            with self.subTest(job=job):
+                self.assertIn('runner-light', runs_on)
+
     def test_dry_run_both_cases(self):
-        for name, expression in expressions().items():
+        for name, expression in pool_expressions().items():
             # runner-24's hosted label is ubuntu-24.04, the pool's own OS,
             # never ubuntu-latest (26.04 since late 2026).
             hosted = 'ubuntu-24.04' if name == 'runner-24' else 'ubuntu-26.04'
@@ -192,7 +238,7 @@ class RunsOnExpression(unittest.TestCase):
                         self.assertNotIn(result, SELF_HOSTED)
 
     def test_drafts_and_bots_stay_hosted_unless_labelled(self):
-        for name, expression in expressions().items():
+        for name, expression in pool_expressions().items():
             hosted = 'ubuntu-24.04' if name == 'runner-24' else 'ubuntu-26.04'
             own = 'tuna-ci-24.04' if name == 'runner-24' else 'tuna-ci-26.04'
             cases = [

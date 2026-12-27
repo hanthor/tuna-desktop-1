@@ -57,15 +57,20 @@ default:
     @just --list --unsorted
 
 # Format, lint and test the workspace like CI's `check` job.
-check: fmt-check crate-boundaries clippy test
+check: fmt-check crate-boundaries rerun-policy clippy test
+
+# `cargo fmt` does not follow the generated `mod` lines of the shell-control
+# features, so both recipes run rustfmt on those files too.
 
 # Fail if any file needs `cargo fmt`.
 fmt-check:
     cargo fmt --all -- --check
+    find crates/shell-control-schema/src/features -name '*.rs' -exec rustfmt --edition 2021 --check {} +
 
 # Apply `cargo fmt`.
 fmt:
     cargo fmt --all
+    find crates/shell-control-schema/src/features -name '*.rs' -exec rustfmt --edition 2021 {} +
 
 # Check relative links and repo paths in the Markdown changed since `base`, as CI's `check` job does.
 doc-refs base="origin/main":
@@ -74,6 +79,10 @@ doc-refs base="origin/main":
 # Check workspace crate layering (.crate-boundaries.toml), as CI's `check` job does.
 crate-boundaries:
     scripts/tuna-crate-boundaries
+
+# Test the CI rerun classifier and its quarantine list (.github/flaky-jobs.yml), as CI's `check-scripts` job does.
+rerun-policy:
+    python3 scripts/tests/test_ci_rerun.py
 
 # Clippy over every target with warnings as errors, as CI runs it.
 clippy: _disk _sccache
@@ -197,6 +206,11 @@ proof name *args: _disk _sccache
         echo "proof {{name}} FAILED (exit $status); artifacts kept in $art" >&2
         exit "$status"
     fi
+
+# Build packaging/dev/Containerfile (Fedora 44, build and proof dependencies)
+# and create the tuna-dev distrobox from it: `just dev-box`, `just dev-box --name x --replace`.
+dev-box *args:
+    scripts/tuna-dev-box {{args}}
 
 # Download a CI run's artifacts (optionally one by name) for inspection; they expire on `gc`.
 ci-artifacts run name="":

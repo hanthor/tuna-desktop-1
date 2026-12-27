@@ -172,12 +172,91 @@ def valid_probe_frames(frames):
         and type(frame[1]) is int and 0 < frame[1] <= 1000000 for frame in frames)
 
 
+def valid_map_tiles_record(value):
+    """web map-tiles' failure record: the failed requirement, up to four cache
+    rows, and the size and digest of the cached and fetched tile."""
+    def text(item, limit):
+        return item is None or (type(item) is str and len(item) <= limit)
+
+    def number(item):
+        return item is None or (type(item) is int and 0 <= item < 2 ** 63)
+
+    def fields(item, checks, required=()):
+        return (type(item) is dict and set(required) <= set(item) <= set(checks)
+                and all(checks[key](item[key]) for key in item))
+
+    tile = {'bytes': number, 'sha256': lambda item: text(item, 64)}
+    response = dict(tile, status=number, encoding=lambda item: text(item, 20),
+                    etag=lambda item: text(item, 80), age=lambda item: text(item, 20))
+    row = {'file': lambda item: text(item, 120), 'etag': lambda item: text(item, 80), 'mtime_ns': number}
+    record = {'failed': lambda item: text(item, 160), 'listed': number, 'started_ns': number,
+              'rows': lambda item: type(item) is list and len(item) <= 4 and all(fields(x, row, row) for x in item),
+              'cached': lambda item: item is None or fields(item, tile, tile),
+              'network': lambda item: item is None or fields(item, response)}
+    return fields(value, record, record)
+
+
+def valid_core_apps_error(value):
+    if (type(value) is not dict or not {'domain', 'operation', 'exception_type', 'sites'} <= set(value)
+            or not set(value) <= {'domain', 'operation', 'exception_type', 'sites', 'returncode', 'errno',
+                                  'stderr', 'map_tiles'}):
+        return False
+    if 'map_tiles' in value and not valid_map_tiles_record(value['map_tiles']):
+        return False
+    if 'stderr' in value and (type(value['stderr']) is not str or not 0 < len(value['stderr']) <= 2000):
+        return False
+    if (type(value['domain']) is not str
+            or value['domain'] not in {'arguments', 'desktop', 'basic', 'data', 'media', 'system', 'web', 'autotz'}):
+        return False
+    if (type(value['operation']) is not str or re.fullmatch(r'[a-z][a-z0-9-]{0,63}', value['operation']) is None
+            or type(value['exception_type']) is not str
+            or re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}', value['exception_type']) is None
+            or type(value['sites']) is not list or not 1 <= len(value['sites']) <= 4):
+        return False
+    for site in value['sites']:
+        if (type(site) is not dict or set(site) != {'module', 'line', 'function'}
+                or type(site['module']) is not str or re.fullmatch(r'[a-z_]+\.py', site['module']) is None
+                or type(site['line']) is not int or not 0 < site['line'] <= 1000000
+                or type(site['function']) is not str
+                or re.fullmatch(r'[A-Za-z_<][A-Za-z0-9_<>]{0,79}', site['function']) is None):
+            return False
+    return all(type(value[key]) is int and -4095 <= value[key] <= 4095
+               for key in ('returncode', 'errno') if key in value)
+
+
 def valid_tour_public_ui_error(value):
     """The tour observer's bounded crash record: same shape as inventory's,
     but the observer sets no stage, so only unstaged records validate."""
     if type(value) is not dict or value.get("stage") != "unstaged":
         return False
     return valid_inventory_error(value)
+
+
+def valid_explicit_sync_error(value):
+    """tuna-explicit-sync-guest's failure record: always the unstaged
+    observation-exception code, a fixed type, bounded errno/returncode and
+    the helper's own (function, line) frames and an optional message of at
+    most 200 printable-ASCII characters."""
+    oserrors = {"OSError", "FileNotFoundError", "PermissionError", "ProcessLookupError"}
+    types = oserrors | {"RuntimeError", "ValueError", "TypeError", "KeyError", "IndexError",
+                        "AttributeError", "StopIteration", "JSONDecodeError", "UnicodeDecodeError",
+                        "CalledProcessError", "TimeoutExpired", "OtherError"}
+    base = {"stage", "exception_type", "code", "frames"}
+    if type(value) is not dict or not base <= set(value) or not set(value) <= base | {"errno", "returncode", "message"}:
+        return False
+    if "message" in value and (type(value["message"]) is not str or len(value["message"]) > 200
+                               or any(not " " <= c <= "~" for c in value["message"])):
+        return False
+    if (value["stage"] != "unstaged" or value["code"] != "observation-exception"
+            or type(value["exception_type"]) is not str or value["exception_type"] not in types):
+        return False
+    if "errno" in value and (value["exception_type"] not in oserrors or type(value["errno"]) is not int
+                             or not 0 <= value["errno"] <= 4095):
+        return False
+    if "returncode" in value and (value["exception_type"] != "CalledProcessError"
+                                  or type(value["returncode"]) is not int or not -255 <= value["returncode"] <= 255):
+        return False
+    return valid_probe_frames(value["frames"])
 
 
 COLOUR_OS_ERRORS = {"OSError", "FileNotFoundError", "FileExistsError", "PermissionError",
@@ -192,7 +271,7 @@ def valid_colour_error(value):
     types = COLOUR_OS_ERRORS | {"RuntimeError", "ValueError", "TypeError", "KeyError", "IndexError",
                                 "AttributeError", "StopIteration", "JSONDecodeError",
                                 "UnicodeDecodeError", "CalledProcessError", "TimeoutExpired", "OtherError"}
-    operations = {"init", "start", "state", "ack", "finish", "cleanup", "file", "unknown"}
+    operations = {"init", "start", "state", "ack", "finish", "cleanup", "file", "hw-cursor", "unknown"}
     base = {"operation", "exception_type", "frames"}
     if type(value) is not dict or not base <= set(value) or not set(value) <= base | {"errno"}:
         return False
@@ -242,12 +321,15 @@ FAILURE_RECORDS = {"orca-read": ("orca_read_error", valid_orca_read_error),
                    "strip-stop": ("strip_stop_error", valid_strip_stop_error),
                    "delayed-auth-state": ("delayed_auth_error", valid_delayed_auth_error),
                    "inventory": ("inventory_error", valid_inventory_error),
+                   "core-apps": ("core_apps_error", valid_core_apps_error),
                    "autotz": ("autotz_error", valid_autotz_error),
                    "tour-public-ui": ("tour_public_ui_error", valid_tour_public_ui_error),
-                   "colour": ("colour_error", valid_colour_error)}
+                   "colour": ("colour_error", valid_colour_error),
+                   "explicit-sync": ("explicit_sync_error", valid_explicit_sync_error)}
 # Records that must be the whole output and are logged before raising, so a
 # caller's cleanup failure cannot hide them.
-LOGGED_FAILURE_RECORDS = {"delayed-auth-state", "inventory", "autotz", "colour"}
+LOGGED_FAILURE_RECORDS = {"delayed-auth-state", "inventory", "core-apps", "autotz", "colour",
+                          "explicit-sync"}
 def speech_failure_diagnostic(encoded):
     if not isinstance(encoded, str) or len(encoded) > 5464:
         return None
@@ -315,7 +397,12 @@ class GuestAgent:
     confirmed retired. Otherwise its guest PID stays recorded for separate
     exact-owner cleanup by the installed proof runner.
     """
-    MAX_REPLY = 1024 * 1024
+    # One reply is bounded by what QGA itself can send: guest-exec captures at
+    # most GUEST_EXEC_MAX_OUTPUT (16 MiB, qemu qga/commands.c) per stream and
+    # guest-exec-status returns both streams base64-encoded. A smaller bound
+    # rejects complete in-bound guest output, e.g. an 8192-node AT-SPI tree.
+    GUEST_EXEC_MAX_OUTPUT = 16 * 1024 * 1024
+    MAX_REPLY = 2 * 4 * -(-GUEST_EXEC_MAX_OUTPUT // 3) + 65536
     # Bounds only the retirement observation after a missed deadline, never an
     # operation's own budget or verdict (#1013).
     RETIREMENT_GRACE = 10
@@ -514,12 +601,23 @@ class GuestAgent:
             raise ValueError("finite positive guest-agent operation timeout required")
         path = "/usr/libexec/tuna-vm-lifecycle"
         argv = [action, *map(str, arguments)]
+        if action.startswith("aids-"):
+            # The keyboard input aids' probe is the same file in the lifecycle
+            # image and the paired reference images, which have no lifecycle probe.
+            path = "/usr/libexec/tuna-vm-input-aids"
+        if action.startswith("prefs-"):
+            # Only the paired reference images have this probe.
+            path = "/usr/libexec/tuna-vm-a11y-prefs"
+        if action.startswith("suite-"):
+            path = "/usr/libexec/tuna-vm-suite-search"
+        if action.startswith("settings-"):
+            path = "/usr/libexec/tuna-vm-settings-probe"
         if action == "gnome-reference":
             # Prepare alone gets headroom (240s guest budget: round-18 showed
             # GNOME Settings absent from every poll walk for 107s); all other
             # ops keep the 30s transport cap.
             timeout_cap = 250 if arguments[:1] == ("prepare",) else 30
-            if (len(arguments) != 2 or arguments[0] not in {"admit", "prepare", "observe", "file", "stop", "overview"}
+            if (len(arguments) != 2 or arguments[0] not in {"admit", "prepare", "observe", "file", "stop", "overview", "hw-cursor"}
                     or type(arguments[1]) is not str or not 0 < timeout <= timeout_cap):
                 raise ValueError("reference action requires one finite operation, JSON and at most %d seconds"
                                  % timeout_cap)
@@ -574,7 +672,8 @@ class GuestAgent:
                         diagnostic = speech_failure_diagnostic(status.get("out-data", ""))
                         if diagnostic is not None:
                             raise RuntimeError(f"guest lifecycle {action} failed: {json.dumps(diagnostic)}")
-                    if action in {"orca-shell-focus", "orca-disks-focus"} and not status.get("out-truncated"):
+                    if (action in {"orca-shell-focus", "orca-disks-focus", "orca-unlock-focus"}
+                            and not status.get("out-truncated")):
                         diagnostic = focus_failure_diagnostic(status.get("out-data", ""))
                         if diagnostic is not None:
                             raise RuntimeError(f"guest lifecycle {action} failed (exit={status.get('exitcode')}): {json.dumps(diagnostic)}")

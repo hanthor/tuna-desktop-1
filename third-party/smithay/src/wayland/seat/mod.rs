@@ -75,7 +75,7 @@ use std::{borrow::Cow, fmt, sync::Arc};
 use crate::input::{Inner, Seat, SeatHandler, SeatRc, SeatState};
 
 pub use self::{
-    keyboard::KeyboardUserData,
+    keyboard::{KeyboardDeliveryResource, KeyboardDeliverySnapshot, KeyboardUserData},
     pointer::{PointerUserData, CURSOR_IMAGE_ROLE},
     touch::TouchUserData,
 };
@@ -173,7 +173,7 @@ impl<D: SeatHandler + 'static> SeatState<D> {
     {
         let Seat { arc } = self.new_seat(name);
 
-        let global_id = display.create_global::<D, _, _>(9, SeatGlobalData { arc: arc.clone() });
+        let global_id = display.create_global::<D, _, _>(10, SeatGlobalData { arc: arc.clone() });
         arc.inner.lock().unwrap().global = Some(global_id);
 
         Seat { arc }

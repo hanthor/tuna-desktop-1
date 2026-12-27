@@ -3,7 +3,10 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
+import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +21,27 @@ _loader.exec_module(m)
 
 def load(name):
     return yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
+
+
+# The schedule gate, the only call of another repository's reusable workflow
+# (jobs.<id>.uses): gh actions-lock does not lock those.
+UNLOCKED = ("ci.yml", "gate", "tuna-os/ci/.github/workflows/reusable-schedule-gate.yml@main")
+
+
+def lockable(name, workflow):
+    """The OWNER/REPO@REF entries actions.lock must hold for workflow file NAME."""
+    entries = set()
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        refs = [step.get("uses") for step in job.get("steps") or []]
+        if (name, job_name, job.get("uses")) != UNLOCKED:
+            refs.append(job.get("uses"))
+        for ref in refs:
+            if not ref or ref.startswith(("./", "$/")):
+                continue
+            repo_path, tag = ref.split("@", 1)
+            owner, repo = repo_path.split("/")[:2]
+            entries.add(f"{owner.lower()}/{repo.lower()}@{tag}")
+    return entries
 
 
 def triggers(workflow):
@@ -42,13 +66,30 @@ class Selection(unittest.TestCase):
         self.assertEqual(m.select(["README.md"]), ["ratchet"])
 
     def test_paths_pick_their_workflow(self):
-        self.assertEqual(m.select(["crates/compositor/src/lib.rs"]), ["ratchet", "coverage"])
-        self.assertEqual(m.select(["crates/shell-control-schema/src/lib.rs"]), ["ratchet", "coverage", "fuzz"])
+        self.assertEqual(m.select(["crates/compositor/src/lib.rs"]), ["ratchet", "coverage", "runa"])
+        self.assertEqual(m.select(["crates/shell-control-schema/src/lib.rs"]),
+                         ["ratchet", "coverage", "fuzz", "runa"])
+        self.assertEqual(m.select(["runa/src/main.rs"]), ["ratchet", "runa"])
+        self.assertEqual(m.select(["scripts/lib/runa-parity-tests.py"]), ["ratchet", "runa"])
         self.assertEqual(m.select(["docs/visual-capture-matrix.md"]), ["ratchet", "visual-capture"])
         self.assertEqual(m.select(["site/index.html"]), ["ratchet", "site"])
         self.assertEqual(m.select(["scripts/tuna-vm-perf"]), ["ratchet", "perf-baseline", "corral-tools"])
-        self.assertIn("actions-security", m.select([".github/workflows/fuzz.yml"]))
+        self.assertIn("bench", m.select(["scripts/lib/bench_parity.py"]))
+        # The journey's QEMU backend (#1632) runs test_corral_qemu.py.
+        for path in ("scripts/lib/corral_qemu.py", "scripts/lib/corral_qemu_disk.go",
+                     "scripts/tests/test_corral_qemu.py", "scripts/lib/vm_firstboot_diagnosis.py",
+                     ".github/workflows/session-restore-journey.yml"):
+            with self.subTest(path=path):
+                self.assertIn("corral-tools", m.select([path]))
+        # The identity journey (#1547) runs test_corral_identity_journey.py.
+        for path in ("scripts/tuna-corral-identity-journey", "scripts/lib/identity_guest.py"):
+            with self.subTest(path=path):
+                self.assertIn("corral-tools", m.select([path]))
         self.assertIn("fuzz", m.select([".github/workflows/fuzz.yml"]))
+        self.assertIn("fuzz", m.select(["crates/ipp/src/lib.rs"]))
+
+    def test_a_rust_release_runs_the_workflows_that_build_with_it(self):
+        self.assertEqual(m.select(["rust-toolchain.toml"]), ["ratchet", "coverage", "visual-capture", "stress", "runa"])
 
     def test_the_selector_edit_runs_every_workflow(self):
         self.assertEqual(m.select(["scripts/ci-select-workflows"]), list(m.WORKFLOWS))
@@ -63,20 +104,29 @@ class WorkflowSync(unittest.TestCase):
     def setUp(self):
         self.jobs = load("ci.yml")["jobs"]
         self.callers = {name: job for name, job in self.jobs.items() if "uses" in job}
+        # The schedule gate is tuna-os/ci's (ci-select-lanes-tests.py).
+        del self.callers["gate"]
 
     def test_every_selected_workflow_has_one_caller_and_back(self):
         self.assertEqual(set(self.callers), set(m.WORKFLOWS))
 
     def test_callers_run_on_pull_requests_when_selected(self):
         for name, job in self.callers.items():
+            selected = ("github.event_name == 'pull_request' && "
+                        f"contains(fromJSON(needs.select-lanes.outputs.workflows), '{name}')")
+            if name == "ratchet":
+                # Every merge group counts too (#2744).
+                selected = f"(github.event_name == 'merge_group' || {selected})"
             with self.subTest(job=name):
                 self.assertEqual(job["needs"], "select-lanes")
                 # zizmor wants the self-repository syntax, as for ci-tool.
                 self.assertTrue(job["uses"].startswith("$/.github/workflows/"), job["uses"])
                 self.assertEqual(
                     job["if"],
-                    "${{ github.event_name == 'pull_request' && "
-                    f"contains(fromJSON(needs.select-lanes.outputs.workflows), '{name}') }}}}")
+                    # Not the implicit success(), which a failed schedule
+                    # gate above select-lanes would fail (#2105).
+                    "${{ !cancelled() && needs.select-lanes.result == 'success' && "
+                    f"{selected} }}}}")
                 self.assertIn(name, self.jobs["ci-gate"]["needs"])
 
     def test_select_lanes_outputs_the_selection(self):
@@ -128,15 +178,322 @@ class WorkflowSync(unittest.TestCase):
                         self.assertGreaterEqual(rank[granted.get(scope, "none")], rank[level])
 
     def test_no_other_workflow_triggers_on_pull_requests(self):
-        # One workflow run, one required check: ci.yml.
+        # One workflow run, one gate: ci.yml.
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
-            if path.name == "ci.yml":
+            # actions-security's checks are required by name (#2983).
+            if path.name in ("ci.yml", "actions-security.yml"):
+                continue
+            if path.name == "gnome-orca-reference.yml":
+                # The non-gating GNOME 51 Orca recorder re-records on pull
+                # requests that touch the recorder (#352). Only that path
+                # filter is allowed, and it asserts nothing.
+                on = triggers(yaml.safe_load(path.read_text())) or {}
+                self.assertEqual(set(on["pull_request"]), {"paths"})
+                continue
+            if path.name == "assist-net-pool.yml":
+                # The pool measurement of the attended-help network proof
+                # (#3114); AssistNetPool holds it to its own file.
                 continue
             with self.subTest(workflow=path.name):
                 on = triggers(yaml.safe_load(path.read_text())) or {}
                 if isinstance(on, (str, list)):
                     on = {key: None for key in ([on] if isinstance(on, str) else on)}
                 self.assertNotIn("pull_request", on)
+
+    def test_lockfile_and_zizmor_report_on_every_pull_request_and_merge_group(self):
+        # The organization ruleset requires checks named exactly `lockfile`
+        # and `zizmor` (#2983): no filter, no caller prefix, no skip.
+        workflow = load("actions-security.yml")
+        on = triggers(workflow)
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertIn(event, on)
+                self.assertIsNone(on[event])
+        self.assertNotIn("workflow_call", on)
+        for name in ("lockfile", "zizmor"):
+            with self.subTest(job=name):
+                job = workflow["jobs"][name]
+                self.assertFalse({"name", "if", "needs", "strategy"} & set(job))
+        group = workflow["concurrency"]["group"]
+        self.assertTrue(group.startswith("actions-security-"), group)
+
+    def test_only_the_schedule_gate_call_needs_no_lock_entry(self):
+        name, job, ref = UNLOCKED
+        self.assertEqual(self.jobs[job]["uses"], ref)
+        self.assertEqual(lockable(name, {"jobs": {job: {"uses": ref}}}), set())
+        # Any other reusable workflow, job or file still needs its entry.
+        other = "tuna-os/ci/.github/workflows/other.yml@main"
+        for case in ((name, job, other), (name, "other", ref), ("fuzz.yml", job, ref)):
+            with self.subTest(case=case):
+                self.assertEqual(lockable(case[0], {"jobs": {case[1]: {"uses": case[2]}}}), {"tuna-os/ci@main"})
+
+    def test_every_workflow_is_in_actions_lock(self):
+        lock = load("actions.lock")
+        locked_workflows = lock["workflows"]
+        deps = lock["dependencies"]
+        expected_keys = set()
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text()) or {}
+            uses = lockable(path.name, workflow)
+            if not uses:
+                continue
+            key = f".github/workflows/{path.name}"
+            expected_keys.add(key)
+            with self.subTest(workflow=path.name):
+                self.assertIn(key, locked_workflows)
+                entries = set(locked_workflows[key])
+                self.assertTrue(uses.issubset(entries), f"missing from actions.lock: {sorted(uses - entries)}")
+                for entry in entries:
+                    self.assertIn(entry, deps)
+        self.assertEqual(set(locked_workflows), expected_keys)
+
+
+class AssistNetPool(unittest.TestCase):
+    """assist-net-pool.yml measures the attended-help network proof on a
+    karnataka pod without a label (#3114)."""
+
+    STEP = "Verify attended-help pairing on an isolated network"
+
+    def setUp(self):
+        self.workflow = load("assist-net-pool.yml")
+        self.job, = self.workflow["jobs"].values()
+
+    def step(self, job):
+        return next(step for step in job["steps"] if step.get("name") == self.STEP)
+
+    def test_only_its_own_file_triggers_it_on_a_pull_request(self):
+        on = triggers(self.workflow)
+        self.assertEqual(set(on), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(on["pull_request"], {"paths": [".github/workflows/assist-net-pool.yml"]})
+
+    def test_it_runs_on_the_pool_with_the_gtk_shell_safeguards(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+        self.assertNotIn("secrets.", (ROOT / ".github/workflows/assist-net-pool.yml").read_text())
+        self.assertEqual(self.job["runs-on"], "tuna-ci-24.04")
+        self.assertEqual(
+            self.job["if"],
+            "${{ (vars.CI_RUNNERS != 'hosted' || (github.event_name == 'workflow_dispatch' && "
+            "inputs.ignore_hosted_switch)) && (github.event_name != 'pull_request' || "
+            "github.event.pull_request.head.repo.full_name == github.repository) }}")
+        self.assertIn("timeout-minutes", self.job)
+
+    def test_a_dispatch_ignores_the_hosted_switch_only_on_request(self):
+        inputs = triggers(self.workflow)["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"ignore_hosted_switch"})
+        self.assertEqual(inputs["ignore_hosted_switch"]["type"], "boolean")
+        self.assertIs(inputs["ignore_hosted_switch"]["default"], False)
+
+    def test_it_runs_the_proof_as_desktop_proofs_does(self):
+        lane = self.step(load("ci.yml")["jobs"]["desktop-proofs"])
+        # Without the ledger's assertion lines: this job feeds no ledger.
+        commands = lane["run"].split("\n{\n")[0].strip()
+        self.assertEqual(self.step(self.job)["run"].strip(), commands)
+        self.assertEqual(self.step(self.job)["env"], lane["env"])
+
+
+class PinnedRust(unittest.TestCase):
+    """A change to rust-toolchain.toml runs every path-filtered workflow that
+    builds with the pinned release (#2859), on its own pull request and push."""
+
+    def test_every_path_filter_of_a_rust_build_lists_the_pin(self):
+        callers = {job["uses"].removeprefix("$/.github/workflows/"): name
+                   for name, job in load("ci.yml")["jobs"].items() if "uses" in job}
+        checked = set()
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            text = path.read_text()
+            # RUSTUP_TOOLCHAIN overrides the file (fuzz's dated nightly).
+            if "RUSTUP_TOOLCHAIN:" in text or not re.search(r"\bcargo (?:build|test|clippy|llvm-cov)\b", text):
+                continue
+            filters = {}
+            push = (triggers(yaml.safe_load(text)).get("push") or {})
+            if "paths" in push:
+                filters["push"] = push["paths"]
+            if m.WORKFLOWS.get(callers.get(path.name)):
+                filters["pull_request"] = m.WORKFLOWS[callers[path.name]]
+            for event, patterns in filters.items():
+                checked.add((path.name, event))
+                with self.subTest(workflow=path.name, event=event):
+                    self.assertTrue(m.matches("rust-toolchain.toml", patterns))
+        self.assertIn(("measured-coverage.yml", "push"), checked)
+
+
+class RunaSettings(unittest.TestCase):
+    """runa/parity ignores a failed `gsettings set`, and each shell then falls
+    back to its own dash. runa.yml must install and check what it sets."""
+
+    def setUp(self):
+        self.steps = load("runa.yml")["jobs"]["runa"]["steps"]
+
+    def check(self, missing):
+        """The settings step's result where `gsettings` does not know MISSING."""
+        step = next(step for step in self.steps if step.get("id") == "settings")
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "gsettings"
+            stub.write_text('#!/bin/sh\ncase "$2 $3" in "$MISSING"*) exit 1;; esac\n')
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", MISSING=missing)
+            return subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+
+    def test_the_package_with_gnome_shells_schema_is_installed(self):
+        install = next(step["run"] for step in self.steps if "ci-apt-get install" in step.get("run", ""))
+        self.assertIn("gnome-shell-common", install.split())
+
+    def test_a_missing_schema_or_key_fails_by_name(self):
+        self.assertEqual(self.check("none").returncode, 0)
+        for missing in ("org.gnome.shell ", "org.gnome.shell favorite-apps",
+                        "org.gnome.desktop.search-providers disable-external"):
+            with self.subTest(missing=missing):
+                result = self.check(missing)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"::error::{missing}", result.stdout)
+
+    def test_the_comparison_waits_for_the_settings_check(self):
+        ids = [step.get("id") for step in self.steps]
+        self.assertIn("settings", ids)
+        self.assertLess(ids.index("settings"), ids.index("parity"))
+        self.assertIn("steps.settings.outcome == 'success'", self.steps[ids.index("parity")]["if"])
+
+
+class RunaSession(unittest.TestCase):
+    """The session job's log shows only its tail: each check keeps its output, and its status."""
+
+    def setUp(self):
+        self.steps = load("runa-gpu.yml")["jobs"]["session"]["steps"]
+
+    def test_each_check_keeps_its_output_and_fails_as_before(self):
+        checks = [step["run"] for step in self.steps
+                  if re.search(r"(runa/|runa-parity-tests)", step.get("run", ""))]
+        self.assertEqual(len(checks), 35)
+        for run in checks:
+            with tempfile.TemporaryDirectory() as tmp:
+                # The check itself is stood in for by one that fails.
+                stubbed, count = re.subn(r"^\S.* >session-report/", 'sh -c "echo FAIL: it; exit 3" '
+                                         ">session-report/", run, flags=re.M)
+                self.assertEqual(count, 1, run)
+                done = subprocess.run(["bash", "-e", "-c", stubbed], cwd=tmp,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual((done.returncode, done.stdout), (3, "FAIL: it\n"), run)
+                self.assertEqual(len(list(Path(tmp, "session-report").iterdir())), 1)
+
+    def test_what_the_checks_read_the_tree_with_is_installed(self):
+        installed = next(step["run"].split() for step in self.steps
+                         if "ci-apt-get install" in step.get("run", ""))
+        root = Path(__file__).resolve().parents[2]
+        for script in re.findall(r"runa/[a-z-]+", " ".join(s.get("run", "") for s in self.steps)):
+            if "tuna-a11y-dump.py" in (root / script).read_text():
+                self.assertIn("python3-pyatspi", installed, f"{script} imports pyatspi")
+
+    def test_the_output_is_uploaded(self):
+        upload = self.steps[-1]
+        self.assertEqual(upload["with"]["name"], "runa-session-report")
+        self.assertEqual(upload["with"]["path"], "session-report")
+        self.assertEqual(upload["if"], "always()")
+
+
+class RunaSpeech(unittest.TestCase):
+    """runa/speech is the proof that Orca reads Runa (#2562), with the GTK shell's Orca."""
+
+    def setUp(self):
+        self.job = load("runa-gpu.yml")["jobs"].get("speech", {})
+        self.steps = self.job.get("steps", [])
+
+    def test_the_speech_job_runs_the_check(self):
+        runs = [step.get("run", "") for step in self.steps]
+        self.assertIn("runa/speech bin bin/runa-tuna speech-report", runs)
+        self.assertEqual(self.job["needs"], "build")
+        self.assertNotIn("continue-on-error", str(self.job))
+
+    def test_it_installs_the_gtk_shells_orca(self):
+        def install(steps):
+            return next((step["run"] for step in steps
+                         if step.get("name") == "Build and install pinned native Orca"), None)
+
+        gtk = install(load("ci.yml")["jobs"]["orca-speech"]["steps"])
+        self.assertEqual(install(self.steps), gtk.replace("orca-speech-artifacts", "speech-report"))
+
+    def test_a_moved_toggle_is_counted_among_all_of_its_group(self):
+        """Orca says "Bluetooth, 2 of N": N is every toggle of its group that Runa has."""
+        root = Path(__file__).resolve().parents[2]
+        tiles = (root / "runa/src/tiles.rs").read_text()
+        group = len(re.findall(r'^    tile\("[^"]+", "[^"]+", CONNECTIVITY\),$', tiles, re.M))
+        script = (root / "runa/speech").read_text()
+        steps = re.search(r"^step edit-moves space\n.*?^step edit-close ", script, re.M | re.S).group(0)
+        # Night Light is one of them only where gnome-settings-daemon has its schema.
+        for schema, count in (("org.gnome.settings-daemon.plugins.color", group),
+                              ("org.gnome.desktop.interface", group - 1)):
+            with self.subTest(schema=schema):
+                stubs = (f'gsettings() {{ echo {schema}; }}\n'
+                         'step() { :; }\n'
+                         'said() { echo "$3"; }\n')
+                done = subprocess.run(["sh", "-euc", stubs + steps.rsplit("\n", 1)[0]],
+                                      check=True, capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.stdout.splitlines(),
+                                 [f"Bluetooth, 2 of {count}", f"Bluetooth, 1 of {count}"])
+
+    def test_the_reply_banner_keeps_its_buttons_on_ubuntu(self):
+        """Ubuntu's AppArmor profile for notify-send denies GetCapabilities: it drops every -A."""
+        script = (ROOT / "runa/speech").read_text()
+        send = re.search(r"^step reply\n(.*?)^said ", script, re.M | re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ("gdbus", "notify-send"):
+                stub = Path(tmp) / tool
+                stub.write_text(f'#!/bin/sh\nprintf "%s\\n" {tool} "$@" >>"{tmp}/sent"\n')
+                stub.chmod(0o755)
+            subprocess.run(["sh", "-euc", 'PIDS=\n' + send + 'wait'], check=True, timeout=30,
+                           env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
+                                "OUT": tmp, "SOCKET": "none"})
+            sent = (Path(tmp) / "sent").read_text().splitlines()
+        self.assertEqual(sent[0], "gdbus")
+        self.assertIn("org.freedesktop.Notifications.Notify", sent)
+        self.assertIn("['inline-reply', 'Answer', 'open', 'Open']", sent)
+        # gdbus takes a value that starts with "-" for an option of its own.
+        values = sent[sent.index("org.freedesktop.Notifications.Notify") + 1:]
+        self.assertEqual([value for value in values if value.startswith("-")], [])
+
+    def test_a_line_never_reached_reports_what_was_said_on_the_way(self):
+        script = (Path(__file__).resolve().parents[2] / "runa/speech").read_text()
+        go_to = re.search(r"^go_to\(\) \{\n.*?^\}$", script, re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = (
+                'sleep() { :; }\n'
+                'step() { echo "=== $1" >>"$SPOKEN"; [ $# = 1 ] || echo "Open button" >>"$SPOKEN"; }\n'
+            )
+            done = subprocess.run(
+                ["sh", "-euc", stubs + go_to + '\ngo_to reply-button Answer Tab'],
+                env={**os.environ, "SPOKEN": f"{tmp}/spoken.log", "PY": "python3",
+                     "LIB": str(ROOT / "scripts/lib/tuna-orca-speech.py")},
+                capture_output=True, text=True, check=True)
+        self.assertIn('never reached "Answer"', done.stderr)
+        self.assertEqual(done.stderr.count("Open button"), 15)
+
+
+class RunaScale2(unittest.TestCase):
+    """The scale 2 comparison fails over a limit, and prove_limits zeroes the
+    limits of both scales (#3065)."""
+
+    def setUp(self):
+        self.steps = {step["id"]: step for step in load("runa.yml")["jobs"]["runa"]["steps"] if "id" in step}
+
+    def test_the_scale_2_comparison_is_held_to_limits(self):
+        step = self.steps["parity-2x"]
+        self.assertIn("--check", step["run"].split())
+        self.assertIn("steps.limits.outcome != 'failure'", step["if"])
+
+    def test_prove_limits_zeroes_both_limits_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runa").mkdir()
+            files = [root / "runa/parity.tsv", root / "runa/parity-2x.tsv"]
+            for path in files:
+                path.write_text("# element\tlimit\nmonth\t4.0\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            env = dict(os.environ, RUNNER_TEMP=directory)
+            subprocess.run(["bash", "-e", "-c", self.steps["limits"]["run"]], cwd=root, env=env,
+                           check=True, capture_output=True)
+            for path in files:
+                with self.subTest(file=path.name):
+                    self.assertEqual(path.read_text(), "# element\tlimit\nmonth\t0\n")
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ def process(name, pid, profile='gnome', uid=1000):
 
 def payload_integrity():
     evidence = {'ready': True}
-    for key, name, count in (('stock', 'stock-payload.sha256', 4), ('current_tuna', 'current-payload.sha256', 7)):
+    for key, name, count in (('stock', 'stock-payload.sha256', 4), ('current_tuna', 'current-payload.sha256', 6)):
         evidence[key] = {'receipt_path': '/usr/share/tuna-vm/' + name,
                          'receipt_sha256': proof.digest(name.encode()), 'checked_files': count}
     original = {n: '51.1-1' for n in ('gdm', 'gnome-shell', 'nautilus', 'gnome-control-center')}
@@ -161,6 +161,9 @@ class ControlledGuest:
         self.budgets = []
         self.order = []
         self.overview_open = True
+        # A fresh Tuna profile shows the welcome dialog over the overview; it
+        # holds the keyboard until its own Escape.
+        self.welcome_open = profile == 'tuna'
         self.active, self.action, self.stamp = 'settings', 0, 0
         self.frame_count, self.stopped, self.capture_changed = 0, False, False
         self.stop_value = None
@@ -296,7 +299,10 @@ class ControlledGuest:
             key, down = event['data']['key']['data'], event['data']['down']
             self.order.append(('input', key, down))
             if key == 'esc' and down:
-                self.overview_open = False
+                if self.welcome_open:
+                    self.welcome_open = False
+                else:
+                    self.overview_open = False
             if down:
                 self.keys.add(key)
                 if key in ('tab', 'f6'):
@@ -817,6 +823,7 @@ class NativeSwitcherReferenceTests(unittest.TestCase):
         for mutate in (
             lambda a: a['payload_integrity']['stock'].update(checked_files=0),
             lambda a: a['payload_integrity']['current_tuna'].update(checked_files=8),
+            lambda a: a['payload_integrity']['current_tuna'].update(checked_files=7),
             lambda a: a['session']['native_gpu']['drm_fds'][0]['pci'].update(device='0x1111'),
             lambda a: a['session']['native_gpu']['drm_fds'][0]['connectors'][0].update(enabled='disabled'),
             lambda a: a['session']['wayland_socket'].update(peer=process('gnome-shell', 999)),

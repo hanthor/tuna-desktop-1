@@ -35,6 +35,10 @@ set -eu
 
 unset CDPATH
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+# Settings writes wait until the shell has seen them; source before the
+# shell starts (it exports TUNA_SETTINGS_PROBE).
+# shellcheck source=scripts/lib/tuna-settings.sh
+. "$ROOT/scripts/lib/tuna-settings.sh"
 WIDTH=1280
 HEIGHT=800
 
@@ -87,7 +91,7 @@ stage_ledger() {
         panel) echo "P-PN-01 P-TR-01" ;;
         calendar) echo "P-PN-02 P-NT-02" ;;
         quick-settings) echo "P-PN-03 P-SY-07 P-ST-01" ;;
-        windows) echo "P-WM-02 P-WM-04 P-WM-05 P-WM-06" ;;
+        windows) echo "P-WM-02 P-WM-04 P-WM-05 P-WM-06 P-WM-11" ;;
         x11) echo "P-SY-04" ;;
         scroll) echo "P-WM-07" ;;
         switcher) echo "P-WM-01" ;;
@@ -135,7 +139,10 @@ if [ "$MODE" = "check-matrix" ]; then
     MATRIX="$ROOT/docs/visual-capture-matrix.md"
     [ -f "$MATRIX" ] || { echo "tuna-visual-capture: no $MATRIX" >&2; exit 1; }
     gaps="$(mktemp)"
-    grep -o '^| P-[A-Z0-9-]*' "$ROOT/docs/parity-ledger.md" | cut -d' ' -f2 | sort -u | while read -r id; do
+    set -- "$ROOT"/docs/parity/P-*.md
+    [ -f "$1" ] || { echo "tuna-visual-capture: no ledger rows in docs/parity" >&2; exit 1; }
+    for id; do
+        id="$(basename "$id" .md)"
         grep -q "$id" "$MATRIX" || echo "matrix misses ledger row $id"
     done >"$gaps"
     grep -v '^#' "$ROOT/docs/walkthrough.tsv" | grep -v '^[[:space:]]*$' | cut -f1 | while read -r id; do
@@ -151,7 +158,7 @@ if [ "$MODE" = "check-matrix" ]; then
         exit 1
     fi
     rm -f "$gaps"
-    echo "tuna-visual-capture: matrix covers $(grep -c '^| P-' "$ROOT/docs/parity-ledger.md") ledger rows, $(grep -v '^#' "$ROOT/docs/walkthrough.tsv" | grep -vc '^[[:space:]]*$') walkthrough states, $(echo "$STAGES" | wc -w) stages"
+    echo "tuna-visual-capture: matrix covers $# ledger rows, $(grep -v '^#' "$ROOT/docs/walkthrough.tsv" | grep -vc '^[[:space:]]*$') walkthrough states, $(echo "$STAGES" | wc -w) stages"
     exit 0
 fi
 
@@ -473,10 +480,16 @@ XML
         GSETTINGS_SCHEMA_DIR="$ARTIFACTS/schemas${GSETTINGS_SCHEMA_DIR:+:$GSETTINGS_SCHEMA_DIR}"
         export GSETTINGS_SCHEMA_DIR
     fi
-    gsettings set org.tuna.shell.tray enabled true
+    tuna_gsettings_set org.tuna.shell.tray enabled true
+    # No card offering a layout's tour over the frames (#2015); an installed
+    # schema from before the offers has no such keys.
+    ! gsettings range org.tuna.shell.wm scrolling-tour-offer >/dev/null 2>&1 ||
+        tuna_gsettings_set org.tuna.shell.wm scrolling-tour-offer skip
+    ! gsettings range org.tuna.shell.wm mosaic-tour-offer >/dev/null 2>&1 ||
+        tuna_gsettings_set org.tuna.shell.wm mosaic-tour-offer skip
     mkdir -p "$XDG_DATA_HOME/applications"
     # The dash shows only the proof's own windows (see tuna-gtk-shell-proof).
-    gsettings set org.gnome.shell favorite-apps "['org.tuna.ProofNoFavorite.desktop']"
+    tuna_gsettings_set org.gnome.shell favorite-apps "['org.tuna.ProofNoFavorite.desktop']"
     for t in alpha beta gamma delta; do
         printf '[Desktop Entry]\nName=Tuna Desktop Test %s\nExec=true\nType=Application\nNoDisplay=true\n' "$t" \
             >"$XDG_DATA_HOME/applications/tuna-test-$t.desktop"
@@ -1109,6 +1122,34 @@ st_windows_tiled() {
     xdo key super+Down || true
     sleep 1
 }
+# P-WM-11: a client held with SIGSTOP gets the "not responding" dialog.
+st_windows_close_dialog() {
+    WAYLAND_DISPLAY="$SOCKET_NAME" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" Hung "#1a5fb4" \
+        >"$ARTIFACTS/window-Hung.log" 2>&1 &
+    hung_pid=$!
+    # This state runs in its own subshell: retire the client however it ends.
+    trap 'kill -CONT "$hung_pid" 2>/dev/null; kill -KILL "$hung_pid" 2>/dev/null' EXIT
+    cstate_wait '.focused_app_id == "tuna-test-hung"' 20 || state_fail "the Hung window never took focus"
+    sleep 2
+    hung_xy="$(jq -er '.focused_rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")" \
+        || state_fail "the Hung window has no rect"
+    log_cmd "kill -STOP tuna-test-hung"
+    kill -STOP "$hung_pid" || state_fail "could not stop the client"
+    # Pointer motion over the window pings it.
+    for step in 0 5 9; do
+        xdo mousemove --window "$WID" $((${hung_xy% *} + step)) "${hung_xy#* }" || state_fail "mouse failed"
+        sleep 0.5
+    done
+    cstate_wait 'any(.layers[]; .namespace == "tuna-close-dialog")' 20 || true
+    require_cstate 'any(.layers[]; .namespace == "tuna-close-dialog")' "close dialog layer over the hung window"
+    park
+    sleep 1
+    a11y a11y-close-dialog.json >/dev/null 2>&1
+    require_jq a11y-close-dialog.json 'any(.[]; .showing and ((.name // "") | contains("Is Not Responding")))' "dialog title"
+    require_jq a11y-close-dialog.json 'any(.[]; .showing and .name == "Force Quit")' "Force Quit button"
+    require_jq a11y-close-dialog.json 'any(.[]; .showing and .name == "Wait")' "Wait button"
+    shot windows-close-dialog || state_fail "scrot failed"
+}
 states_windows() {
     run_state three st_windows_three
     run_state popover st_windows_popover
@@ -1116,6 +1157,8 @@ states_windows() {
     run_state window-menu st_windows_menu
     run_state maximized st_windows_maximize
     run_state tiled st_windows_tiled
+    # Last: its hung client must not disturb the other states.
+    run_state close-dialog st_windows_close_dialog
 }
 
 # --- stage: x11 ---------------------------------------------------------------------

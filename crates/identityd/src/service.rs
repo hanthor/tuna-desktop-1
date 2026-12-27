@@ -12,12 +12,14 @@
 //!     publishes for it ([`crate::device`]);
 //!   - `device-key` (s): that device's Ed25519 key, unpadded base64, or
 //!     empty when the binding is not device-signed;
+//!   - `cross-signed` (b): whether the identity device is signed by our
+//!     self-signing key and our master key is signed by this device;
 //!   - `backed-up` (b): whether the account's secret storage holds the
 //!     p2panda key under its current default key ([`crate::backup`]);
 //!     false when that is not known (offline);
-//!   - `published` (b): whether the binding is the person's public
-//!     profile field (false: publishing is a follow-up, and off until the
-//!     person turns it on);
+//!   - `published` (b): whether this machine's binding is published as the
+//!     person's `org.tunaos.p2panda.keys` MSC4133 profile field (off by
+//!     default; toggled with `SetPublished`);
 //!   - `credentials-valid` (b): whether Online Accounts gave an access
 //!     token the last time the account was read.
 //!
@@ -30,27 +32,59 @@
 //!   returns a token, a recovery key or a private key.
 //! - `UseRecoveryKey(s recovery_key) -> s outcome`: opens the account's
 //!   secret storage with the person's recovery key (or passphrase) for this
-//!   one call, then restores the p2panda key from it when this machine has
-//!   none (`"restored"`), or backs this machine's key up
-//!   (`"backed-up"`, or `"up-to-date"` when it already is). The recovery
-//!   key is never stored. Fails with `…Error.NoAccount`,
-//!   `…Error.NoSecretStorage` (the account has no recovery set up: set it
-//!   up in a Matrix client), `…Error.BadRecoveryKey`, `…Error.Conflict`
-//!   (the backup holds a different p2panda key; nothing is overwritten) or
-//!   `…Error.Failed`.
-//! - `ResolveKey(s p2panda_key) -> (s user_id, b verified)` and
-//!   `ResolveUser(s user_id) -> (as p2panda_keys, b verified)`: fail with
-//!   `org.tunaos.Identity1.Error.NotImplemented` until reading peers'
-//!   profile fields and checking cross-signing land (#1547).
+//!   one call, restores or backs up the p2panda key (`"restored"`,
+//!   `"backed-up"`, or `"up-to-date"`), and when cross-signing secrets are
+//!   present in 4S, signs the identity device with the self-signing key
+//!   and signs our master key with the identity device. The recovery key is
+//!   never stored. Fails with `…Error.NoAccount`, `…Error.NoSecretStorage`,
+//!   `…Error.BadRecoveryKey`, `…Error.Conflict` or `…Error.Failed`.
+//! - `SetPublished(b publish) -> ()`: publishes or removes the binding as
+//!   the account's `org.tunaos.p2panda.keys` MSC4133 profile field. Fails
+//!   with `…Error.NoAccount`, `…Error.RestoreNeeded` or `…Error.Failed`
+//!   (refuses to publish an unsigned binding).
+//! - `ResolveKey(s p2panda_key) -> (s user_id, b verified)`: resolves a
+//!   p2panda Ed25519 key (hex) to a Matrix user ID, checking the user's
+//!   `org.tunaos.p2panda.keys` profile field and the cross-signing chain
+//!   from our own verified identity. Returns `("", false)` when unknown.
+//! - `ResolveUser(s user_id) -> (as p2panda_keys, b verified)`: resolves a
+//!   Matrix user ID's `org.tunaos.p2panda.keys` profile field and checks
+//!   its device signature and cross-signing chain.
+//! - `ListAccounts() -> as user_ids`: the Matrix IDs signed in to Online
+//!   Accounts, in object-path order, without duplicates; empty when there
+//!   are none.
+//! - `SetAccount(s user_id) -> ()`: chooses which of them to bind and
+//!   remembers the choice ([`crate::choice`]). Without a choice, or while
+//!   the chosen account is not in Online Accounts, the first is bound. The
+//!   p2panda key stays the same: it is the person's, not the account's.
+//!   Fails, leaving the stored choice alone, with `…Error.NoAccount` when
+//!   the ID is not in `ListAccounts`; `…Error.RestoreNeeded` when the
+//!   current account's backed-up p2panda key is not restored here yet
+//!   (switching first could make a second key); and `…Error.Failed` when
+//!   the current account's profile names the p2panda key (call
+//!   `SetPublished(false)` first) or cannot be read.
+//! - `SignAssistPairing(s role, ay invitation_id, ay host_endpoint,
+//!   ay helper_endpoint, ay handshake_hash, s peer_identity_key) ->
+//!   (ay signature)`: signs one pairing transcript of attended remote help
+//!   with the p2panda key (ADR 0023). It takes fields, never bytes to sign:
+//!   `role` is `host` or `helper`, the others are 16, 32, 32 and 64 bytes,
+//!   the two endpoint keys differ, and `peer_identity_key` is another
+//!   person's p2panda key in hex. Only the installed `tuna-assisted` may
+//!   call it: the sender must own `org.tunaos.Assist1` and run that
+//!   root-owned executable ([`crate::assist::CallerPolicy`]). Nothing is
+//!   installed there yet, so every caller is refused with
+//!   `…Error.AccessDenied`. Also fails with `…Error.NoAccount`,
+//!   `…Error.RestoreNeeded` or `…Error.Failed` (refused fields, or no bound
+//!   identity). Neither the fields nor the signature are logged.
 //! - `Changed(as user_ids)`: the Matrix IDs whose answers may have changed;
-//!   today the person's own, when the account, key, binding or backup
+//!   today the person's own (the old and the new one after a switch), when
+//!   the account, key, binding, backup, cross-signing or published state
 //!   changes.
 //!
 //! The service owns the bus name before it reads or creates any key, so
 //! two instances never make two identities, and one task does all the
-//! reading and writing, so a `UseRecoveryKey` never races a refresh.
+//! reading and writing, so requests never race a refresh.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,13 +92,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use event_listener::Event;
 use futures_lite::{future, StreamExt as _};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
+use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 use zbus::Variant as Value;
 use zeroize::Zeroizing;
 
+use crate::assist::{CallerPolicy, Pairing};
 use crate::backup::{self, BackupError, Outcome};
-use crate::binding::Binding;
-use crate::device::{self, DeviceState};
+use crate::binding::{self, Binding};
+use crate::choice;
+use crate::cross_signing;
+use crate::device::{self, Device, DeviceState};
 use crate::goa::{self, MatrixAccount};
 use crate::keystore::{self, KeyError, SecretStore};
 use crate::matrix::{MatrixApi, Session};
@@ -96,11 +134,30 @@ struct Bound {
     binding: String,
     device_signed: bool,
     device_key: String,
+    cross_signed: bool,
     backed_up: bool,
+    published: bool,
     credentials_valid: bool,
 }
 
 impl Snapshot {
+    /// The bound identity, or the error a caller that needs it gets.
+    fn bound(self) -> Result<Bound, Error> {
+        match self {
+            Self::Bound(bound) => Ok(bound),
+            Self::NoAccount => Err(Error::NoAccount(
+                "No Matrix account in Online Accounts".into(),
+            )),
+            Self::RestoreNeeded(account) => Err(Error::RestoreNeeded(format!(
+                "{}'s p2panda identity is backed up in secret storage; \
+                 restore it with UseRecoveryKey",
+                account.user_id
+            ))),
+            Self::Failed(reason) => Err(Error::Failed(reason)),
+            Self::Starting => Err(Error::Failed("the service is starting".into())),
+        }
+    }
+
     fn user_id(&self) -> Option<&str> {
         match self {
             Self::Bound(bound) => Some(&bound.account.user_id),
@@ -154,12 +211,12 @@ enum Error {
     #[zbus(error)]
     ZBus(zbus::Error),
     NoAccount(String),
-    NotImplemented(String),
     RestoreNeeded(String),
     NoSecretStorage(String),
     BadRecoveryKey(String),
     Conflict(String),
     Failed(String),
+    AccessDenied(String),
 }
 
 impl From<BackupError> for Error {
@@ -176,75 +233,145 @@ impl From<BackupError> for Error {
     }
 }
 
-/// A `UseRecoveryKey` call, handed to the task that owns the state.
-struct RecoveryRequest {
-    recovery_key: Zeroizing<String>,
-    reply: async_channel::Sender<Result<&'static str, Error>>,
+/// A D-Bus request handed to the task that owns the state.
+enum Request {
+    SignAssistPairing {
+        pairing: Box<Pairing>,
+        reply: async_channel::Sender<Result<Vec<u8>, Error>>,
+    },
+    UseRecoveryKey {
+        recovery_key: Zeroizing<String>,
+        reply: async_channel::Sender<Result<&'static str, Error>>,
+    },
+    SetPublished {
+        publish: bool,
+        reply: async_channel::Sender<Result<(), Error>>,
+    },
+    ListAccounts {
+        reply: async_channel::Sender<Result<Vec<String>, Error>>,
+    },
+    SetAccount {
+        user_id: String,
+        reply: async_channel::Sender<Result<(), Error>>,
+    },
+    ResolveKey {
+        p2panda_key: String,
+        reply: async_channel::Sender<Result<(String, bool), Error>>,
+    },
+    ResolveUser {
+        user_id: String,
+        reply: async_channel::Sender<Result<(Vec<String>, bool), Error>>,
+    },
 }
 
 struct Identity1 {
     shared: Arc<Shared>,
-    requests: async_channel::Sender<RecoveryRequest>,
+    requests: async_channel::Sender<Request>,
+    callers: CallerPolicy,
+}
+
+impl Identity1 {
+    async fn call_service<T>(
+        &self,
+        make: impl FnOnce(async_channel::Sender<Result<T, Error>>) -> Request,
+    ) -> Result<T, Error> {
+        let (reply, answer) = async_channel::bounded(1);
+        self.requests
+            .send(make(reply))
+            .await
+            .map_err(|_| Error::Failed("the service is stopping".into()))?;
+        answer
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(Error::Failed("the service is stopping".into())))
+    }
 }
 
 #[zbus::interface(name = "org.tunaos.Identity1")]
 impl Identity1 {
     #[zbus(name = "WhoAmI")]
     async fn who_am_i(&self) -> Result<HashMap<&'static str, Value<'static>>, Error> {
-        match self.shared.settled().await {
-            Snapshot::Bound(bound) => Ok(HashMap::from([
-                ("user-id", Value::from(bound.account.user_id)),
-                ("device-id", Value::from(bound.account.device_id)),
-                ("homeserver-url", Value::from(bound.account.homeserver_url)),
-                ("p2panda-key", Value::from(bound.key_hex)),
-                ("binding", Value::from(bound.binding)),
-                ("device-signed", Value::from(bound.device_signed)),
-                ("device-key", Value::from(bound.device_key)),
-                ("backed-up", Value::from(bound.backed_up)),
-                ("published", Value::from(false)),
-                ("credentials-valid", Value::from(bound.credentials_valid)),
-            ])),
-            Snapshot::NoAccount => Err(Error::NoAccount(
-                "No Matrix account in Online Accounts".into(),
-            )),
-            Snapshot::RestoreNeeded(account) => Err(Error::RestoreNeeded(format!(
-                "{}'s p2panda identity is backed up in secret storage; \
-                 restore it with UseRecoveryKey",
-                account.user_id
-            ))),
-            Snapshot::Failed(reason) => Err(Error::Failed(reason)),
-            Snapshot::Starting => unreachable!("settled() waits for the first snapshot"),
-        }
+        let bound = self.shared.settled().await.bound()?;
+        Ok(HashMap::from([
+            ("user-id", Value::from(bound.account.user_id)),
+            ("device-id", Value::from(bound.account.device_id)),
+            ("homeserver-url", Value::from(bound.account.homeserver_url)),
+            ("p2panda-key", Value::from(bound.key_hex)),
+            ("binding", Value::from(bound.binding)),
+            ("device-signed", Value::from(bound.device_signed)),
+            ("device-key", Value::from(bound.device_key)),
+            ("cross-signed", Value::from(bound.cross_signed)),
+            ("backed-up", Value::from(bound.backed_up)),
+            ("published", Value::from(bound.published)),
+            ("credentials-valid", Value::from(bound.credentials_valid)),
+        ]))
     }
 
     async fn use_recovery_key(&self, recovery_key: String) -> Result<String, Error> {
         let recovery_key = Zeroizing::new(recovery_key);
-        let (reply, answer) = async_channel::bounded(1);
-        self.requests
-            .send(RecoveryRequest {
-                recovery_key,
-                reply,
-            })
+        self.call_service(|reply| Request::UseRecoveryKey {
+            recovery_key,
+            reply,
+        })
+        .await
+        .map(str::to_owned)
+    }
+
+    async fn set_published(&self, publish: bool) -> Result<(), Error> {
+        self.call_service(|reply| Request::SetPublished { publish, reply })
             .await
-            .map_err(|_| Error::Failed("the service is stopping".into()))?;
-        match answer.recv().await {
-            Ok(result) => result.map(str::to_owned),
-            Err(_) => Err(Error::Failed("the service is stopping".into())),
+    }
+
+    async fn list_accounts(&self) -> Result<Vec<String>, Error> {
+        self.call_service(|reply| Request::ListAccounts { reply })
+            .await
+    }
+
+    async fn set_account(&self, user_id: String) -> Result<(), Error> {
+        self.call_service(|reply| Request::SetAccount { user_id, reply })
+            .await
+    }
+
+    async fn resolve_key(&self, p2panda_key: String) -> Result<(String, bool), Error> {
+        self.call_service(|reply| Request::ResolveKey { p2panda_key, reply })
+            .await
+    }
+
+    async fn resolve_user(&self, user_id: String) -> Result<(Vec<String>, bool), Error> {
+        self.call_service(|reply| Request::ResolveUser { user_id, reply })
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // fixed D-Bus signature plus the caller check
+    async fn sign_assist_pairing(
+        &self,
+        role: String,
+        invitation_id: Vec<u8>,
+        host_endpoint: Vec<u8>,
+        helper_endpoint: Vec<u8>,
+        handshake_hash: Vec<u8>,
+        peer_identity_key: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Vec<u8>, Error> {
+        // First, so that a refused caller learns nothing else.
+        if !self.callers.admits(connection, &header).await {
+            return Err(Error::AccessDenied(
+                "only the installed tuna-assisted may ask for a pairing signature".into(),
+            ));
         }
-    }
-
-    /// Not yet: needs peers' profile fields and cross-signing (#1547).
-    async fn resolve_key(&self, _p2panda_key: String) -> Result<(String, bool), Error> {
-        Err(Error::NotImplemented(
-            "ResolveKey needs profile publishing and cross-signing (#1547)".into(),
-        ))
-    }
-
-    /// Not yet: needs peers' profile fields and cross-signing (#1547).
-    async fn resolve_user(&self, _user_id: String) -> Result<(Vec<String>, bool), Error> {
-        Err(Error::NotImplemented(
-            "ResolveUser needs profile publishing and cross-signing (#1547)".into(),
-        ))
+        let pairing = Pairing::parse(
+            &role,
+            &invitation_id,
+            &host_endpoint,
+            &helper_endpoint,
+            &handshake_hash,
+            &peer_identity_key,
+        )
+        .map_err(|reason| Error::Failed(reason.into()))?;
+        let pairing = Box::new(pairing);
+        self.call_service(|reply| Request::SignAssistPairing { pairing, reply })
+            .await
     }
 
     #[zbus(signal)]
@@ -285,7 +412,7 @@ impl From<zbus::fdo::Error> for ServeError {
 enum Wake {
     /// Online Accounts changed, or it is time to ask the homeserver again.
     Refresh,
-    Recovery(RecoveryRequest),
+    Request(Request),
     Stop,
 }
 
@@ -295,6 +422,7 @@ pub(crate) async fn serve(
     connection: zbus::Connection,
     store: impl SecretStore,
     api: impl MatrixApi,
+    callers: CallerPolicy,
 ) -> Result<(), ServeError> {
     let shared = Arc::new(Shared {
         snapshot: Mutex::new(Snapshot::Starting),
@@ -308,6 +436,7 @@ pub(crate) async fn serve(
             Identity1 {
                 shared: shared.clone(),
                 requests,
+                callers,
             },
         )
         .await?;
@@ -337,6 +466,7 @@ pub(crate) async fn serve(
         store: &store,
         api: &api,
         shared: &shared,
+        known_keys: Mutex::new(HashMap::new()),
     };
     let mut retry = service.refresh().await;
     loop {
@@ -348,7 +478,7 @@ pub(crate) async fn serve(
         };
         let request = async {
             match incoming.recv().await {
-                Ok(request) => Wake::Recovery(request),
+                Ok(request) => Wake::Request(request),
                 Err(_) => Wake::Stop,
             }
         };
@@ -362,11 +492,42 @@ pub(crate) async fn serve(
         };
         match future::or(changed, future::or(request, timer)).await {
             Wake::Refresh => retry = service.refresh().await,
-            Wake::Recovery(request) => {
-                let result = service.use_recovery_key(&request.recovery_key).await;
-                drop(request.recovery_key);
+            Wake::Request(Request::UseRecoveryKey {
+                recovery_key,
+                reply,
+            }) => {
+                let result = service.use_recovery_key(&recovery_key).await;
+                drop(recovery_key);
                 retry = service.refresh().await;
-                let _ = request.reply.send(result).await;
+                let _ = reply.send(result).await;
+            }
+            Wake::Request(Request::SetPublished { publish, reply }) => {
+                let result = service.set_published(publish).await;
+                retry = service.refresh().await;
+                let _ = reply.send(result).await;
+            }
+            Wake::Request(Request::ListAccounts { reply }) => {
+                let _ = reply.send(service.list_accounts().await).await;
+            }
+            Wake::Request(Request::SetAccount { user_id, reply }) => {
+                let result = service.set_account(&user_id).await;
+                if result.is_ok() {
+                    retry = service.refresh().await;
+                }
+                let _ = reply.send(result).await;
+            }
+            Wake::Request(Request::ResolveKey { p2panda_key, reply }) => {
+                let result = service.resolve_key(&p2panda_key).await;
+                let _ = reply.send(result).await;
+            }
+            Wake::Request(Request::ResolveUser { user_id, reply }) => {
+                let result = service.resolve_user(&user_id).await;
+                let _ = reply.send(result).await;
+            }
+            Wake::Request(Request::SignAssistPairing { pairing, reply }) => {
+                let _ = reply
+                    .send(service.sign_assist_pairing(&pairing).await)
+                    .await;
             }
             Wake::Stop => return Ok(()),
         }
@@ -378,6 +539,9 @@ struct Service<'a, S, A> {
     store: &'a S,
     api: &'a A,
     shared: &'a Shared,
+    /// `p2panda_key` hex -> `user_id` hint from resolved users. Never
+    /// trusted without re-verifying against the homeserver.
+    known_keys: Mutex<HashMap<String, String>>,
 }
 
 /// One read of the account: what to answer, and whether to try again
@@ -415,13 +579,18 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
         retry
     }
 
-    /// The Matrix account, and a session for it when Online Accounts gives
-    /// an access token.
+    /// The signed-in Matrix accounts, in object-path order.
+    async fn accounts(&self) -> Result<Vec<MatrixAccount>, String> {
+        goa::list_matrix_accounts(self.connection)
+            .await
+            .map_err(|error| format!("Online Accounts: {error}"))
+    }
+
+    /// The Matrix account to bind ([`choice::select`]), and a session for
+    /// it when Online Accounts gives an access token.
     async fn account(&self) -> Result<Option<(MatrixAccount, Option<Session>)>, String> {
-        let account = match goa::find_matrix_account(self.connection).await {
-            Ok(Some(account)) => account,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(format!("Online Accounts: {error}")),
+        let Some(account) = choice::select(self.store, self.accounts().await?).await? else {
+            return Ok(None);
         };
         // Asking for the token also checks that the account still signs
         // in, as Online Accounts' AttentionNeeded would after a revoked
@@ -516,6 +685,7 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
             Err(error) => return failed(format!("binding: {error}"), false),
         };
         let mut device_key = String::new();
+        let mut ready_device = None;
         match device::establish(
             self.store,
             self.api,
@@ -531,6 +701,7 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
                     return failed(format!("binding: {error}"), false);
                 }
                 device_key = device.ed25519();
+                ready_device = Some(device);
             }
             Ok(DeviceState::Pending(error)) => {
                 eprintln!("tuna-identityd: device keys not published yet: {error}");
@@ -547,12 +718,47 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
             }
         }
 
+        let cross_signed = match (&session, &ready_device) {
+            (Some(session), Some(device)) => {
+                match cross_signing::own_device_cross_signed(self.api, session, device).await {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        eprintln!("tuna-identityd: cross-signing check: {error}");
+                        retry = true;
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+
+        let published = match &session {
+            Some(session) => match self
+                .api
+                .profile_field(session, &account.user_id, binding::PROFILE_FIELD)
+                .await
+            {
+                Ok(Some(value)) => {
+                    is_current_binding_published(value, &account, &identity, ready_device.as_ref())
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    eprintln!("tuna-identityd: profile field: {error}");
+                    retry = true;
+                    false
+                }
+            },
+            None => false,
+        };
+
         Read {
             snapshot: Snapshot::Bound(Bound {
                 key_hex: identity.public().to_hex(),
                 device_signed: binding.is_device_signed(),
                 device_key,
+                cross_signed,
                 backed_up,
+                published,
                 binding: binding.to_json(),
                 credentials_valid: session.is_some(),
                 account,
@@ -561,8 +767,21 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
         }
     }
 
-    async fn use_recovery_key(&self, recovery_key: &str) -> Result<&'static str, Error> {
-        let (_, session) = self
+    /// Signs `pairing` with the bound p2panda key.
+    async fn sign_assist_pairing(&self, pairing: &Pairing) -> Result<Vec<u8>, Error> {
+        let bound = self.shared.current().bound()?;
+        let identity = keystore::load(self.store)
+            .await
+            .map_err(|error| Error::Failed(format!("p2panda identity: {error}")))?
+            .filter(|identity| identity.public().to_hex() == bound.key_hex)
+            .ok_or_else(|| Error::Failed("the bound p2panda identity is not stored".into()))?;
+        pairing
+            .sign(&identity.signing)
+            .map_err(|reason| Error::Failed(reason.into()))
+    }
+
+    async fn active_session(&self) -> Result<(MatrixAccount, Session), Error> {
+        let (account, session) = self
             .account()
             .await
             .map_err(Error::Failed)?
@@ -570,14 +789,34 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
         let session = session.ok_or_else(|| {
             Error::Failed("Online Accounts gave no access token for the account".into())
         })?;
+        Ok((account, session))
+    }
+
+    async fn ready_device(&self, session: &Session) -> Option<Device> {
+        match device::establish(
+            self.store,
+            self.api,
+            &session.user_id,
+            &session.device_id,
+            Some(session),
+        )
+        .await
+        {
+            Ok(DeviceState::Ready(device)) => Some(device),
+            _ => None,
+        }
+    }
+
+    async fn use_recovery_key(&self, recovery_key: &str) -> Result<&'static str, Error> {
+        let (_, session) = self.active_session().await?;
         let key = backup::unlock(self.api, &session, recovery_key).await?;
         let local = keystore::load(self.store)
             .await
             .map_err(|error| Error::Failed(format!("p2panda identity: {error}")))?;
-        match local {
+        let outcome = match local {
             Some(identity) => match backup::back_up(self.api, &session, &key, &identity).await? {
-                Outcome::BackedUp => Ok("backed-up"),
-                Outcome::UpToDate => Ok("up-to-date"),
+                Outcome::BackedUp => "backed-up",
+                Outcome::UpToDate => "up-to-date",
             },
             None => match backup::restore(self.api, &session, &key).await {
                 Ok(restored) => {
@@ -587,7 +826,7 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
                             KeyError::Exists => Error::Conflict(error.to_string()),
                             other => Error::Failed(format!("p2panda identity: {other}")),
                         })?;
-                    Ok("restored")
+                    "restored"
                 }
                 // Nothing to restore under this key. If there is no backup
                 // under any key, this is the first machine: make the
@@ -605,12 +844,276 @@ impl<S: SecretStore, A: MatrixApi> Service<'_, S, A> {
                         .await
                         .map_err(|error| Error::Failed(format!("p2panda identity: {error}")))?;
                     backup::back_up(self.api, &session, &key, &identity).await?;
-                    Ok("backed-up")
+                    "backed-up"
                 }
-                Err(error) => Err(error.into()),
+                Err(error) => return Err(error.into()),
             },
+        };
+        if let Some(own_device) = self.ready_device(&session).await {
+            cross_signing::sign_own_identity_from_4s(self.api, &session, &key, &own_device).await?;
         }
+        Ok(outcome)
     }
+
+    async fn set_published(&self, publish: bool) -> Result<(), Error> {
+        let (account, session) = self.active_session().await?;
+        if !publish {
+            self.api
+                .delete_profile_field(&session, binding::PROFILE_FIELD)
+                .await
+                .map_err(|error| Error::Failed(error.to_string()))?;
+            return Ok(());
+        }
+        let identity = match keystore::load(self.store)
+            .await
+            .map_err(|error| Error::Failed(format!("p2panda identity: {error}")))?
+        {
+            Some(identity) => identity,
+            None => {
+                let exists = backup::status(self.api, &session)
+                    .await
+                    .map_err(|error| Error::Failed(error.to_string()))?
+                    .exists();
+                if exists {
+                    return Err(Error::RestoreNeeded(format!(
+                        "{}'s p2panda identity is backed up in secret storage; \
+                         restore it with UseRecoveryKey",
+                        account.user_id
+                    )));
+                }
+                return Err(Error::Failed("no p2panda identity yet".into()));
+            }
+        };
+        let device = match device::establish(
+            self.store,
+            self.api,
+            &account.user_id,
+            &account.device_id,
+            Some(&session),
+        )
+        .await
+        {
+            Ok(DeviceState::Ready(device)) => device,
+            Ok(DeviceState::HeldElsewhere) => {
+                return Err(Error::Failed(
+                    "cannot publish an unsigned binding: another client holds the device keys"
+                        .into(),
+                ))
+            }
+            Ok(DeviceState::Pending(error)) | Err(error) => {
+                return Err(Error::Failed(format!(
+                    "cannot publish an unsigned binding: {error}"
+                )))
+            }
+        };
+        let mut binding = Binding::issue(
+            &identity.signing,
+            identity.created,
+            &account.user_id,
+            &account.device_id,
+        )
+        .map_err(|error| Error::Failed(error.to_string()))?;
+        binding.sign_as_device(&device);
+        binding
+            .verify_device_signature(&device.verifying_key())
+            .map_err(|error| Error::Failed(error.to_string()))?;
+        self.api
+            .set_profile_field(&session, binding::PROFILE_FIELD, binding.to_value())
+            .await
+            .map_err(|error| Error::Failed(error.to_string()))
+    }
+
+    async fn list_accounts(&self) -> Result<Vec<String>, Error> {
+        let mut user_ids = Vec::new();
+        for account in self.accounts().await.map_err(Error::Failed)? {
+            if !user_ids.contains(&account.user_id) {
+                user_ids.push(account.user_id);
+            }
+        }
+        Ok(user_ids)
+    }
+
+    /// Stores the choice of account. The caller refreshes.
+    async fn set_account(&self, user_id: &str) -> Result<(), Error> {
+        let accounts = self.accounts().await.map_err(Error::Failed)?;
+        if !accounts.iter().any(|account| account.user_id == user_id) {
+            return Err(Error::NoAccount(format!(
+                "{user_id:?} is not a Matrix account in Online Accounts"
+            )));
+        }
+        let current = choice::select(self.store, accounts)
+            .await
+            .map_err(Error::Failed)?;
+        if current.is_some_and(|current| current.user_id != user_id) {
+            self.check_can_leave_account().await?;
+        }
+        choice::save(self.store, user_id)
+            .await
+            .map_err(Error::Failed)
+    }
+
+    /// Whether the bound account can be left for another: the person's one
+    /// p2panda key must not stay published under two Matrix IDs, and a key
+    /// that waits to be restored must not be replaced by a second one.
+    async fn check_can_leave_account(&self) -> Result<(), Error> {
+        let (account, session) = self.active_session().await?;
+        let user_id = &account.user_id;
+        let field = self
+            .api
+            .profile_field(&session, user_id, binding::PROFILE_FIELD)
+            .await
+            .map_err(|error| {
+                Error::Failed(format!(
+                    "cannot check whether {user_id} publishes the p2panda key: {error}"
+                ))
+            })?;
+        let identity = keystore::load(self.store)
+            .await
+            .map_err(|error| Error::Failed(format!("p2panda identity: {error}")))?;
+        let Some(identity) = identity else {
+            let backed_up = backup::status(self.api, &session)
+                .await
+                .map_err(|error| {
+                    Error::Failed(format!("checking for a backed-up identity: {error}"))
+                })?
+                .exists();
+            if backed_up {
+                return Err(Error::RestoreNeeded(format!(
+                    "{user_id}'s p2panda identity is backed up in secret storage; \
+                     restore it with UseRecoveryKey before switching accounts"
+                )));
+            }
+            return Ok(());
+        };
+        if field.is_some_and(|field| names_key(&field, &identity.public().to_hex())) {
+            return Err(Error::Failed(format!(
+                "{user_id} publishes the p2panda key; \
+                 call SetPublished(false) before switching accounts"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn resolve_user_with(
+        &self,
+        session: &Session,
+        own_device: Option<&Device>,
+        user_id: &str,
+    ) -> Result<(Vec<String>, bool), Error> {
+        let resolved = cross_signing::resolve_user(self.api, session, own_device, user_id)
+            .await
+            .map_err(|error| Error::Failed(error.to_string()))?;
+        if !resolved.keys.is_empty() {
+            let mut known = self
+                .known_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for key_hex in &resolved.keys {
+                known.insert(key_hex.clone(), user_id.to_owned());
+            }
+        }
+        Ok((resolved.keys, resolved.verified))
+    }
+
+    async fn resolve_user(&self, user_id: &str) -> Result<(Vec<String>, bool), Error> {
+        binding::check_user_id(user_id).map_err(|error| Error::Failed(error.to_string()))?;
+        let (_, session) = self.active_session().await?;
+        let own_device = self.ready_device(&session).await;
+        self.resolve_user_with(&session, own_device.as_ref(), user_id)
+            .await
+    }
+
+    async fn resolve_key(&self, p2panda_key: &str) -> Result<(String, bool), Error> {
+        let target: p2panda_core::VerifyingKey = p2panda_key
+            .parse()
+            .map_err(|_| Error::Failed(format!("bad p2panda key: {p2panda_key:?}")))?;
+        let target_hex = target.to_hex();
+        if let Snapshot::Bound(bound) = self.shared.current() {
+            if bound.key_hex == target_hex {
+                return Ok((bound.account.user_id, true));
+            }
+        }
+        let (_, session) = self.active_session().await?;
+        let own_device = self.ready_device(&session).await;
+        let cached = self
+            .known_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&target_hex)
+            .cloned();
+        let mut checked = HashSet::new();
+        if let Some(user_id) = cached {
+            checked.insert(user_id.clone());
+            let (keys, verified) = self
+                .resolve_user_with(&session, own_device.as_ref(), &user_id)
+                .await?;
+            if keys.contains(&target_hex) {
+                return Ok((user_id, verified));
+            }
+            self.known_keys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&target_hex);
+        }
+        for room_id in self
+            .api
+            .joined_rooms(&session)
+            .await
+            .map_err(|error| Error::Failed(error.to_string()))?
+        {
+            for member in self
+                .api
+                .joined_members(&session, &room_id)
+                .await
+                .map_err(|error| Error::Failed(error.to_string()))?
+            {
+                if member == session.user_id || !checked.insert(member.clone()) {
+                    continue;
+                }
+                let (keys, verified) = self
+                    .resolve_user_with(&session, own_device.as_ref(), &member)
+                    .await?;
+                if keys.contains(&target_hex) {
+                    return Ok((member, verified));
+                }
+            }
+        }
+        Ok((String::new(), false))
+    }
+}
+
+/// Whether a profile field names the p2panda key. The binding need not be
+/// valid or this machine's: another machine of the person's may have
+/// published it.
+fn names_key(field: &serde_json::Value, key_hex: &str) -> bool {
+    field["keys"].as_array().is_some_and(|keys| {
+        keys.iter().any(|key| {
+            key["p2panda"]
+                .as_str()
+                .is_some_and(|named| named.eq_ignore_ascii_case(key_hex))
+        })
+    })
+}
+
+fn is_current_binding_published(
+    value: serde_json::Value,
+    account: &MatrixAccount,
+    identity: &keystore::Identity,
+    device: Option<&Device>,
+) -> bool {
+    let Some(device) = device else {
+        return false;
+    };
+    let Ok(parsed) = Binding::from_value(value) else {
+        return false;
+    };
+    parsed.user_id() == account.user_id
+        && parsed.device_id() == account.device_id
+        && *parsed.key() == identity.public()
+        && parsed.created() == identity.created
+        && parsed
+            .verify_device_signature(&device.verifying_key())
+            .is_ok()
 }
 
 fn now() -> u64 {
@@ -788,7 +1291,8 @@ pub(crate) mod tests {
     ) -> std::thread::JoinHandle<()> {
         let connection = bus.connect();
         std::thread::spawn(move || {
-            let _ = zbus::block_on(serve(connection, store, api));
+            let callers = CallerPolicy::installed();
+            let _ = zbus::block_on(serve(connection, store, api, callers));
         })
     }
 
@@ -807,6 +1311,87 @@ pub(crate) mod tests {
                 )
                 .await?;
             reply.body().deserialize::<String>()
+        })
+    }
+
+    pub(crate) fn set_published(client: &zbus::Connection, publish: bool) -> zbus::Result<()> {
+        zbus::block_on(async {
+            client
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "SetPublished",
+                    &(publish,),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_accounts(client: &zbus::Connection) -> zbus::Result<Vec<String>> {
+        zbus::block_on(async {
+            let reply = client
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "ListAccounts",
+                    &(),
+                )
+                .await?;
+            reply.body().deserialize::<Vec<String>>()
+        })
+    }
+
+    fn set_account(client: &zbus::Connection, user_id: &str) -> zbus::Result<()> {
+        zbus::block_on(async {
+            client
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "SetAccount",
+                    &(user_id,),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn resolve_key(
+        client: &zbus::Connection,
+        p2panda_key: &str,
+    ) -> zbus::Result<(String, bool)> {
+        zbus::block_on(async {
+            let reply = client
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "ResolveKey",
+                    &(p2panda_key,),
+                )
+                .await?;
+            reply.body().deserialize::<(String, bool)>()
+        })
+    }
+
+    pub(crate) fn resolve_user(
+        client: &zbus::Connection,
+        user_id: &str,
+    ) -> zbus::Result<(Vec<String>, bool)> {
+        zbus::block_on(async {
+            let reply = client
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "ResolveUser",
+                    &(user_id,),
+                )
+                .await?;
+            reply.body().deserialize::<(Vec<String>, bool)>()
         })
     }
 
@@ -944,34 +1529,34 @@ pub(crate) mod tests {
             assert!(!shown.contains(&private));
         }
 
-        // Peer resolution is not implemented yet, and says so.
-        let resolve_key = zbus::block_on(client.call_method(
-            Some(BUS_NAME),
-            OBJECT_PATH,
-            Some(INTERFACE),
-            "ResolveKey",
-            &(key.as_str(),),
-        ));
+        // Own key resolves locally; profile field is unpublished by default.
+        assert_eq!(resolve_key(&client, &key).unwrap(), (ALICE.into(), true));
+        assert_eq!(resolve_user(&client, ALICE).unwrap(), (Vec::new(), false));
+
+        // Opting into publishing writes the signed binding to the profile.
+        let before_pub = changed.lock().unwrap().len();
+        set_published(&client, true).unwrap();
+        wait_until("Changed after SetPublished(true)", || {
+            changed.lock().unwrap().len() > before_pub
+        });
+        assert!(flag(&who_am_i(&client).unwrap(), "published"));
         assert_eq!(
-            error_name(resolve_key),
-            "org.tunaos.Identity1.Error.NotImplemented"
+            resolve_user(&client, ALICE).unwrap(),
+            (vec![key.clone()], false)
         );
-        let resolve_user = zbus::block_on(client.call_method(
-            Some(BUS_NAME),
-            OBJECT_PATH,
-            Some(INTERFACE),
-            "ResolveUser",
-            &(ALICE,),
-        ));
-        assert_eq!(
-            error_name(resolve_user),
-            "org.tunaos.Identity1.Error.NotImplemented"
-        );
+        set_published(&client, false).unwrap();
+        assert!(!flag(&who_am_i(&client).unwrap(), "published"));
+        assert_eq!(resolve_user(&client, ALICE).unwrap(), (Vec::new(), false));
 
         // A second instance does not take over or make another key.
         let second = bus.connect();
         assert!(matches!(
-            zbus::block_on(serve(second, store.clone(), server.clone())),
+            zbus::block_on(serve(
+                second,
+                store.clone(),
+                server.clone(),
+                CallerPolicy::installed()
+            )),
             Err(ServeError::AlreadyRunning)
         ));
         assert_eq!(identities(&store), 1);
@@ -1052,9 +1637,10 @@ pub(crate) mod tests {
         store: MemoryStore,
     }
 
-    fn machine(server: &MemoryHomeserver, device_id: &str) -> Machine {
+    fn machine_for(server: &MemoryHomeserver, user_id: &str, device_id: &str) -> Machine {
         let bus = TestBus::spawn();
         let matrix = StubMatrix {
+            user_id: user_id.into(),
             device_id: device_id.into(),
             ..StubMatrix::default()
         };
@@ -1069,6 +1655,60 @@ pub(crate) mod tests {
             client,
             store,
         }
+    }
+
+    fn machine(server: &MemoryHomeserver, device_id: &str) -> Machine {
+        machine_for(server, ALICE, device_id)
+    }
+
+    #[test]
+    fn no_pairing_is_signed_while_the_key_awaits_a_restore_or_cannot_be_read() {
+        let server = MemoryHomeserver::default();
+        let setup = Session {
+            homeserver_url: String::new(),
+            user_id: ALICE.into(),
+            device_id: "ELEMENT".into(),
+            token: Zeroizing::new(String::new()),
+        };
+        let recovery = zbus::block_on(backup::set_up_secret_storage(&server, &setup)).unwrap();
+        let a = machine(&server, "TUNAA");
+        use_recovery_key(&a.client, &recovery).unwrap();
+        // The request the service task handles once the caller is admitted:
+        // the caller check is the contract tests'.
+        let sign = |store: &MemoryStore, snapshot: Snapshot| {
+            let shared = Shared {
+                snapshot: Mutex::new(snapshot),
+                ready: Event::new(),
+            };
+            let service = Service {
+                connection: &a.client,
+                store,
+                api: &server,
+                shared: &shared,
+                known_keys: Mutex::default(),
+            };
+            let peer = p2panda_core::SigningKey::generate()
+                .verifying_key()
+                .to_hex();
+            let pairing =
+                Pairing::parse("host", &[1; 16], &[2; 32], &[3; 32], &[4; 64], &peer).unwrap();
+            zbus::block_on(service.sign_assist_pairing(&pairing))
+        };
+        let account = MatrixAccount {
+            user_id: ALICE.into(),
+            path: zbus::OwnedObjectPath::try_from(ACCOUNT).unwrap(),
+            homeserver_url: String::new(),
+            device_id: "TUNAA".into(),
+            account_management_url: String::new(),
+        };
+        assert!(matches!(
+            sign(&a.store, Snapshot::RestoreNeeded(account)),
+            Err(Error::RestoreNeeded(_))
+        ));
+        assert!(matches!(
+            sign(&a.store, Snapshot::Failed("locked".into())),
+            Err(Error::Failed(_))
+        ));
     }
 
     #[test]
@@ -1176,6 +1816,285 @@ pub(crate) mod tests {
         assert!(flag(&answer, "device-signed"));
         assert_eq!(identities(&store), 1);
         assert!(!changed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn two_accounts_publish_and_verify_peer_bindings_across_sas() {
+        let server = MemoryHomeserver::default();
+        let bob_id = "@bob:example.org";
+        let alice_setup = Session {
+            homeserver_url: String::new(),
+            user_id: ALICE.into(),
+            device_id: "ELEMENTA".into(),
+            token: Zeroizing::new(String::new()),
+        };
+        let bob_setup = Session {
+            homeserver_url: String::new(),
+            user_id: bob_id.into(),
+            device_id: "ELEMENTB".into(),
+            token: Zeroizing::new(String::new()),
+        };
+        let alice_rec =
+            zbus::block_on(backup::set_up_secret_storage(&server, &alice_setup)).unwrap();
+        let bob_rec = zbus::block_on(backup::set_up_secret_storage(&server, &bob_setup)).unwrap();
+        let _alice_cs = zbus::block_on(crate::cross_signing::tests::set_up_cross_signing(
+            &server,
+            &alice_setup,
+            &alice_rec,
+        ));
+        let bob_cs = zbus::block_on(crate::cross_signing::tests::set_up_cross_signing(
+            &server, &bob_setup, &bob_rec,
+        ));
+        server
+            .state
+            .lock()
+            .unwrap()
+            .room_members
+            .insert("!doc:example.org".into(), vec![ALICE.into(), bob_id.into()]);
+
+        let a = machine_for(&server, ALICE, "TUNAA");
+        let b = machine_for(&server, bob_id, "TUNAB");
+
+        assert!(!flag(&who_am_i(&a.client).unwrap(), "cross-signed"));
+        assert_eq!(
+            use_recovery_key(&a.client, &alice_rec).unwrap(),
+            "backed-up"
+        );
+        assert_eq!(use_recovery_key(&b.client, &bob_rec).unwrap(), "backed-up");
+        assert!(flag(&who_am_i(&a.client).unwrap(), "cross-signed"));
+        assert!(flag(&who_am_i(&b.client).unwrap(), "cross-signed"));
+
+        // Off by default until Alice turns publishing on.
+        assert_eq!(resolve_user(&b.client, ALICE).unwrap(), (Vec::new(), false));
+        set_published(&a.client, true).unwrap();
+        let alice_key = text(&who_am_i(&a.client).unwrap(), "p2panda-key");
+
+        // Before SAS verification: Bob sees Alice's key, unverified.
+        assert_eq!(
+            resolve_user(&b.client, ALICE).unwrap(),
+            (vec![alice_key.clone()], false)
+        );
+        assert_eq!(
+            resolve_key(&b.client, &alice_key).unwrap(),
+            (ALICE.into(), false)
+        );
+
+        // After SAS verification: Bob's user-signing key signs Alice's master key.
+        zbus::block_on(crate::cross_signing::tests::verify_peer_master_key(
+            &server, &bob_setup, &bob_cs, ALICE,
+        ));
+        assert_eq!(
+            resolve_user(&b.client, ALICE).unwrap(),
+            (vec![alice_key.clone()], true)
+        );
+        assert_eq!(
+            resolve_key(&b.client, &alice_key).unwrap(),
+            (ALICE.into(), true)
+        );
+
+        // Server-side tampering: replacing Alice's profile field with a
+        // forged key causes Bob to reject it immediately.
+        let forged_key = p2panda_core::SigningKey::generate();
+        let forged_binding = Binding::issue(&forged_key, 1_733_390_005, ALICE, "TUNAA").unwrap();
+        server.state.lock().unwrap().profile_fields.insert(
+            (ALICE.into(), binding::PROFILE_FIELD.into()),
+            forged_binding.to_value(),
+        );
+        assert_eq!(resolve_user(&b.client, ALICE).unwrap(), (Vec::new(), false));
+        assert_eq!(
+            resolve_key(&b.client, &alice_key).unwrap(),
+            (String::new(), false)
+        );
+        assert_eq!(
+            resolve_key(&b.client, &forged_key.verifying_key().to_hex()).unwrap(),
+            (String::new(), false)
+        );
+    }
+
+    #[test]
+    fn unsigned_binding_is_never_published() {
+        let server = MemoryHomeserver::default();
+        server.state.lock().unwrap().device_keys.insert(
+            (ALICE.into(), DEVICE.into()),
+            serde_json::json!({"keys": {format!("ed25519:{DEVICE}"): "someoneelse"}}),
+        );
+        let a = machine(&server, DEVICE);
+        assert!(!flag(&who_am_i(&a.client).unwrap(), "device-signed"));
+        assert_eq!(
+            error_name(set_published(&a.client, true)),
+            "org.tunaos.Identity1.Error.Failed"
+        );
+        assert!(!flag(&who_am_i(&a.client).unwrap(), "published"));
+        assert!(server.state.lock().unwrap().profile_fields.is_empty());
+    }
+
+    const BOB: &str = "@bob:example.org";
+    const FAILED: &str = "org.tunaos.Identity1.Error.Failed";
+
+    /// Alice's machine with Bob's account added after hers in object-path
+    /// order, and a second account object of Alice's after both.
+    fn machine_with_two_accounts(server: &MemoryHomeserver) -> Machine {
+        let machine = machine(server, DEVICE);
+        zbus::block_on(async {
+            let objects = machine._goa.object_server();
+            for (index, user_id) in [(1, BOB), (2, ALICE)] {
+                let path = format!("{ACCOUNT}{index}");
+                let matrix = StubMatrix {
+                    user_id: user_id.into(),
+                    device_id: format!("TUNA{index}"),
+                    ..StubMatrix::default()
+                };
+                objects.at(&*path, oauth2(Arc::default())).await.unwrap();
+                objects.at(&*path, matrix).await.unwrap();
+            }
+        });
+        machine
+    }
+
+    /// The stored account choices.
+    fn choices(store: &MemoryStore) -> Vec<String> {
+        store
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(attributes, _)| attributes["xdg:schema"] == "org.tunaos.Identity1.Account")
+            .map(|(_, value)| String::from_utf8(value.clone()).unwrap())
+            .collect()
+    }
+
+    fn bound_user(client: &zbus::Connection) -> String {
+        text(&who_am_i(client).unwrap(), "user-id")
+    }
+
+    #[test]
+    fn set_account_switches_the_binding_and_says_changed_for_both_ids() {
+        let m = machine_with_two_accounts(&MemoryHomeserver::default());
+        assert_eq!(list_accounts(&m.client).unwrap(), [ALICE, BOB]);
+        let key = text(&who_am_i(&m.client).unwrap(), "p2panda-key");
+        let changed = collect_changed(&m.client);
+
+        // Choosing the account in use stores the choice and changes nothing.
+        set_account(&m.client, ALICE).unwrap();
+        assert_eq!(choices(&m.store), [ALICE]);
+        assert_eq!(bound_user(&m.client), ALICE);
+
+        set_account(&m.client, BOB).unwrap();
+        assert_eq!(choices(&m.store), [BOB], "the choice is replaced");
+        let answer = who_am_i(&m.client).unwrap();
+        assert_eq!(text(&answer, "user-id"), BOB);
+        assert_eq!(text(&answer, "p2panda-key"), key);
+        assert_eq!(identities(&m.store), 1);
+        wait_until("Changed for the switch", || {
+            !changed.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            *changed.lock().unwrap(),
+            [vec![ALICE.to_owned(), BOB.to_owned()]],
+            "one signal, for the switch only"
+        );
+    }
+
+    #[test]
+    fn set_account_refuses_an_unknown_id_and_keeps_the_choice() {
+        let m = machine_with_two_accounts(&MemoryHomeserver::default());
+        set_account(&m.client, BOB).unwrap();
+        assert_eq!(
+            error_name(set_account(&m.client, "@mallory:example.org")),
+            "org.tunaos.Identity1.Error.NoAccount"
+        );
+        assert_eq!(choices(&m.store), [BOB]);
+        assert_eq!(bound_user(&m.client), BOB);
+    }
+
+    #[test]
+    fn set_account_refuses_to_leave_a_published_key_behind() {
+        let server = MemoryHomeserver::default();
+        let m = machine_with_two_accounts(&server);
+        set_published(&m.client, true).unwrap();
+        match set_account(&m.client, BOB) {
+            Err(zbus::Error::MethodError(name, Some(message), _)) => {
+                assert_eq!(name.as_str(), FAILED);
+                assert!(message.contains("SetPublished(false)"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(choices(&m.store).is_empty());
+        assert_eq!(bound_user(&m.client), ALICE);
+        // Nothing was unpublished or published on the person's behalf.
+        let published: Vec<_> = server
+            .state
+            .lock()
+            .unwrap()
+            .profile_fields
+            .keys()
+            .map(|(user_id, _)| user_id.clone())
+            .collect();
+        assert_eq!(published, [ALICE]);
+
+        // A field that names another key is not ours to protect.
+        let other = p2panda_core::SigningKey::generate();
+        server.state.lock().unwrap().profile_fields.insert(
+            (ALICE.into(), binding::PROFILE_FIELD.into()),
+            Binding::issue(&other, 1, ALICE, "OTHER")
+                .unwrap()
+                .to_value(),
+        );
+        set_account(&m.client, BOB).unwrap();
+        assert_eq!(bound_user(&m.client), BOB);
+    }
+
+    #[test]
+    fn set_account_refuses_when_the_profile_field_cannot_be_read() {
+        let server = MemoryHomeserver::default();
+        let m = machine_with_two_accounts(&server);
+        who_am_i(&m.client).unwrap();
+        server.state.lock().unwrap().down = true;
+        assert_eq!(error_name(set_account(&m.client, BOB)), FAILED);
+        assert!(choices(&m.store).is_empty());
+        server.state.lock().unwrap().down = false;
+        set_account(&m.client, BOB).unwrap();
+        assert_eq!(bound_user(&m.client), BOB);
+    }
+
+    #[test]
+    fn set_account_makes_no_second_key_while_the_first_awaits_a_restore() {
+        let server = MemoryHomeserver::default();
+        let setup = Session {
+            homeserver_url: String::new(),
+            user_id: ALICE.into(),
+            device_id: "ELEMENT".into(),
+            token: Zeroizing::new(String::new()),
+        };
+        let recovery = zbus::block_on(backup::set_up_secret_storage(&server, &setup)).unwrap();
+        let a = machine(&server, "TUNAA");
+        use_recovery_key(&a.client, &recovery).unwrap();
+        let key = text(&who_am_i(&a.client).unwrap(), "p2panda-key");
+
+        // Bob's account has no backup, so binding it now would mint a key.
+        let b = machine_with_two_accounts(&server);
+        assert_eq!(
+            error_name(set_account(&b.client, BOB)),
+            "org.tunaos.Identity1.Error.RestoreNeeded"
+        );
+        assert_eq!(identities(&b.store), 0);
+        assert!(choices(&b.store).is_empty());
+        use_recovery_key(&b.client, &recovery).unwrap();
+        set_account(&b.client, BOB).unwrap();
+        assert_eq!(text(&who_am_i(&b.client).unwrap(), "p2panda-key"), key);
+    }
+
+    #[test]
+    fn without_matrix_accounts_the_list_is_empty_and_nothing_can_be_chosen() {
+        let bus = TestBus::spawn();
+        let client = bus.connect();
+        start_daemon(&bus, MemoryStore::default());
+        wait_for_name(&client);
+        assert!(list_accounts(&client).unwrap().is_empty());
+        assert_eq!(
+            error_name(set_account(&client, ALICE)),
+            "org.tunaos.Identity1.Error.NoAccount"
+        );
     }
 
     pub(crate) fn identities(store: &MemoryStore) -> usize {

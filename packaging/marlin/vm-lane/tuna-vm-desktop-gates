@@ -10,6 +10,15 @@ session-user GTK fixtures it launches from this same file:
                              asks to be minimized itself (gtk_window_minimize,
                              xdg_toplevel.set_minimized), as an app may
   --window bystander NONCE   another client, maximized, counting presses
+  --window night-light NONCE a solid-color window for installed Night Light
+                             framebuffer sampling
+  --window modal-parent NONCE
+                             a solid-color window for V-MODAL-DIM; on SIGUSR1
+                             it opens, or closes again, its own small modal
+                             GTK dialog
+  --window hung NONCE        a small window for V-CLOSE-DIALOG; gates-hang
+                             holds its process with SIGSTOP, so it stops
+                             answering the compositor's pings
   --window placed NONCE CONNECTOR
                              fullscreen on the output with that connector
   --window launched NONCE    the app the shell's own app grid launches (a
@@ -17,31 +26,64 @@ session-user GTK fixtures it launches from this same file:
   --tray-observe             the shell's own AT-SPI tree, fixed tray labels only
   --a11y-dump PID [FRAMES]   the shell's showing, named AT-SPI nodes in tree
                              order, with role, state and window extents
-  --a11y-client NONCE        an external GTK client outside the shell: prints the
-                             toolkit's gtk-enable-animations now and on every
-                             change, one JSON line each
+  --a11y-dump-whole PID      every node of that tree with a name, description
+                             or text of its own, showing or not
+  --a11y-client NONCE 4.0|3.0
+                             an external client of that GTK outside the shell:
+                             prints the toolkit's gtk-enable-animations now and
+                             on every change, one JSON line each
+  --gtk-focus-property       the image's GTK 4 version, and whether Gtk.Settings
+                             has gtk-keyboard-focus-visible-timeout
+  --screensaver-user-keys    which gates-screensaver keys the user has set
   --notify-monitor NONCE     the session bus's NotificationClosed and
                              ActionInvoked signals, one JSON line each
+  --fake-cups NONCE          loopback print server for V-SETTINGS-PRINTER-ADD:
+                             one queue over IPP, and its PPD
+  --portal-server NONCE      local HTTP server for V-CAPTIVE-PORTAL: redirects
+                             /nm-check in portal mode or answers online
+  --portal-session OP [ARG]  session-bus helper for V-CAPTIVE-PORTAL
+  --sound-client NONCE       a GTK3 client for V-SOUND-FEEDBACK: on SIGUSR1 it
+                             shows a message dialog, and plays nothing itself
+  --search-user-keys         which of gates-search's SEARCH_KEYS the user has set
+  --search-provider NONCE    the search providers of the J-SEARCH-COMPOSE-*
+                             gates (scripts/lib/vm_search_gates.py), one bus
+                             name each: fixed results after fixed delays, every
+                             call logged; on SIGUSR1 the `dead` one leaves the bus
   --display-scale get|set [1.0|1.25]
                              read or temporarily set primary output scale via
                              Mutter DisplayConfig (method 1, no monitors.xml)
+  --picture PATH [WIDTH HEIGHT CORNERS]
+                             a picture's size as GNOME's own loader (Glycin)
+                             decodes it, and the mean colour of patches of it
 
 Every action prints one JSON object; a failure prints {"gates_error": ...}.
-The probe never synthesizes input: the lane sends real keys and pointer
-events through QEMU (the only other trigger is the client's own minimize
-request above).
+The lane sends real keys and pointer events through QEMU. The probe itself
+synthesizes only gates-touchpad's fixed swipes, on an emulated clickpad
+(uinput) that lives for that one call: QEMU has no multitouch touchpad. The
+other triggers are the clients' own minimize request and modal dialog above
+and the signals that hang and retire the hung fixture.
 Fixture state files (mode 0600, the session's runtime
 directory) hold counts, GTK's own state and widget bounds, nothing else.
 """
+import array
+import ast
+import hashlib
+import importlib.util
 import json
 import os
 import pathlib
 import pwd
 import re
+import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
+import zlib
 
 OWNER = pwd.getpwnam("tuna-test")
 RUNTIME = pathlib.Path(f"/run/user/{OWNER.pw_uid}")
@@ -50,24 +92,179 @@ SELF = "/usr/libexec/tuna-vm-desktop-gates"
 TRAY_STUB = "/usr/libexec/tuna-tray-item-stub"
 # The nested proof's StatusNotifierItem stub (scripts/lib/tuna-tray-item-stub.py).
 TRAY_TITLE, TRAY_TIP, TRAY_ROW = "Tuna Desktop Tray Probe", "Tray probe tip", "Open Probe"
-ROLES = ("main", "bystander", "placed", "launched")
+ROLES = ("main", "bystander", "placed", "launched", "night-light", "modal-parent", "hung")
 NONCE = re.compile(r"[0-9a-f]{16,32}")
 # Mutter's work-area keys, the overview's drawn state and the workspace
 # switch records the shell gates (scripts/lib/vm_shell_gates.py) read.
 SCENE_KEYS = ("windows", "focused", "minimized", "stacking", "outputs", "layers", "cursor",
               "pointer_position", "window_lifecycle", "animations_enabled", "overview_open",
               "overview_progress", "previews", "dash_icon_targets",
-              "locked", "window_outputs", "x11_ready", "x11_display", "animation_slowdown",
+              "locked", "lock_screen_allowed", "idle_timeout_ms", "capture_streams",
+              "window_outputs", "x11_ready", "x11_display", "animation_slowdown",
               "overview_app_grid", "overview_state", "overview_search",
               "thumbnails", "workspace_cards", "workspaces", "active_workspace",
               "focused_app_id", "focused_rect", "session_mode", "tile_preview", "workspace_slide",
               "motion_policy")
+# V-TOUCHPAD-SWIPE: the emulated clickpad (scripts/lib/tuna-uinput-touchpad.py)
+# and, per step, the travels of three fingers (mm right, mm down, ms) and how
+# long they then rest (ms) before they lift. D-TOUCHPAD-SWIPE's distances.
+TOUCHPAD_EMULATOR = "/usr/libexec/tuna-uinput-touchpad.py"
+UINPUT = pathlib.Path("/dev/uinput")
+TOUCHPAD_STEPS = {
+    "overview-open": (((0, -15, 300), (0, -10, 200)), 0),
+    "overview-close": (((0, 25, 250),), 0),
+    "overview-cancel": (((0, -10, 500),), 400),
+    "workspace-next": (((-30, 0, 300),), 0),
+    "workspace-previous": (((30, 0, 300),), 0),
+}
+LOCKDOWN_KEYS = (
+    "disable-command-line",
+    "disable-lock-screen",
+    "disable-log-out",
+    "disable-save-to-disk",
+    "disable-show-password",
+    "disable-user-switching",
+)
+SWITCH_USER_FIXTURE = "tuna-zz-switch"
+IDENTITY_PROBE_SO = pathlib.Path("/usr/libexec/tuna-vm-identity-probe.so")
+DCONF_PROFILE = pathlib.Path("/etc/dconf/profile/user")
+DCONF_PROFILE_VENDOR = pathlib.Path("/usr/share/dconf/profile/user")
+DCONF_BACKUP = pathlib.Path("/run/tuna-vm-lockdown-profile.bak")
+DCONF_ABSENT = pathlib.Path("/run/tuna-vm-lockdown-profile.absent")
+DCONF_DB_DIR = pathlib.Path("/etc/dconf/db/tuna-vm-lockdown.d")
+DCONF_DB_FILE = pathlib.Path("/etc/dconf/db/tuna-vm-lockdown")
 # Fixed names of the app-grid fixtures and what notify-send may be handed.
 APPS_DIR = pathlib.Path(OWNER.pw_dir) / ".local" / "share" / "applications"
+ICONS_DIR = pathlib.Path(OWNER.pw_dir) / ".local" / "share" / "icons"
+SEARCH_DIR = pathlib.Path(OWNER.pw_dir) / ".local" / "share" / "gnome-shell" / "search-providers"
+SEARCH_SYSTEM_DATA = tuple(map(pathlib.Path, ("/usr/share", "/usr/local/share", "/var/lib/flatpak/exports/share")))
 PAGE_APPS = 30
 TEXT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
 ACTION = re.compile(r"[a-z]{1,16}=[A-Za-z0-9 ]{1,24}")
+NM_BUS = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_ACTIVE_IFACE = "org.freedesktop.NetworkManager.Connection.Active"
+NM_DEVICE_IFACE = "org.freedesktop.NetworkManager.Device"
+NM_CONF_DIR = pathlib.Path("/run/NetworkManager/conf.d")
+NM_CONF_FILE = NM_CONF_DIR / "zz-tuna-vm-captive-portal.conf"
+PORTAL_HELPER_NAME = "org.gnome.Shell.PortalHelper"
+PORTAL_HELPER_PATH = "/org/gnome/Shell/PortalHelper"
 SCALE_VALUES = ("1.0", "1.25")
+# V-BACKGROUND-*: the fixture's square pictures, a border round four quadrants
+# (upper left, upper right, bottom left, bottom right, border), and its XML
+# slideshow, durations in seconds (scripts/lib/vm_desktop_gates.py has the same).
+PICTURE_SIZE, PICTURE_BORDER = 320, 40
+DAY = ("#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ffffff")
+NIGHT = ("#0000ff", "#ffff00", "#ff0000", "#00ff00", "#000000")
+STATIC_SECONDS, BLEND_SECONDS = 15, 20
+# V-BACKGROUND-CLOCK-STEP: slides so long that no slide ends while it looks.
+STEP_STATIC_SECONDS = 300
+# V-BACKGROUND-SUSPEND: two stills, the first ending this soon after they are
+# written (scripts/lib/vm_background_suspend.py has the same).
+SUSPEND_LEAD_SECONDS, SUSPEND_HOLD_SECONDS = 120, 1800
+CLOCK_SAVED = pathlib.Path("/run/tuna-vm-clock-step.json")
+TIME_SYNC_UNITS = ("chronyd.service", "systemd-timesyncd.service")
+# V-BACKGROUND-PERSIST: its dark-style SVG, the keys it keeps over a reboot and
+# where its files live, which unlike RUNTIME outlives the session.
+DARK = ("#ffff00", "#ff0000", "#00ff00", "#0000ff", "#000000")
+PERSIST_PARENT = pathlib.Path("/var/tmp")
+PERSIST_KEYS = ("picture-uri", "picture-uri-dark", "picture-options", "primary-color", "secondary-color",
+                "color-shading-type", "color-scheme")
+# V-BACKGROUND-* and V-ACCENT-COLOR: each key's schema and the new values it
+# accepts. The first `get` keeps the originals, which `set` always accepts; a
+# picture URI otherwise takes only the fixture's own files and installed backgrounds.
+COLOR = re.compile(r"#[0-9a-f]{6}")
+PICTURE_URI = re.compile(r"file:///\S+/tuna-vm-gates-[0-9a-f]{16,32}-wallpaper/"
+                         r"(?:day\.png|night\.svg|dark\.svg|cut\.xml|slideshow\.xml|step\.xml|suspend\.xml)"
+                         r"|file:///usr/share/backgrounds/(?:[\w-][\w.-]*/)*[\w-][\w.-]*", re.ASCII)
+APPEARANCE_SAVED = pathlib.Path("/run/tuna-vm-appearance.json")
+APPEARANCE = {
+    "picture-uri": ("org.gnome.desktop.background", PICTURE_URI),
+    "picture-uri-dark": ("org.gnome.desktop.background", PICTURE_URI),
+    "picture-options": ("org.gnome.desktop.background",
+                        ("none", "wallpaper", "centered", "scaled", "stretched", "zoom", "spanned")),
+    "primary-color": ("org.gnome.desktop.background", COLOR),
+    "secondary-color": ("org.gnome.desktop.background", COLOR),
+    "color-shading-type": ("org.gnome.desktop.background", ("horizontal", "vertical", "solid")),
+    "accent-color": ("org.gnome.desktop.interface",
+                     ("blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "slate")),
+    "color-scheme": ("org.gnome.desktop.interface", ("default", "prefer-dark", "prefer-light")),
+}
+# V-BACKGROUND-STOCK: the package, its chooser entries and GNOME's default pair.
+STOCK_PACKAGE, STOCK_DEFAULT = "gnome-backgrounds", ("adwaita-l.jxl", "adwaita-d.jxl")
+STOCK_PROPERTIES = pathlib.Path("/usr/share/gnome-background-properties")
+# Linear Display P3 to linear sRGB, both D65 (CSS Color 4).
+P3_TO_SRGB = ((1.2249402, -0.2249402, 0.0), (-0.0420570, 1.0420570, 0.0), (-0.0196376, -0.0786360, 1.0982736))
+# V-LOCK-BACKGROUND-COLORS and V-LOCK-POWER-MENU: the lock screen's own keys,
+# apart from APPEARANCE, which has the desktop's under the same names. The
+# first `get` keeps the user's values, None for a key the user never set.
+SCREENSAVER_SCHEMA = "org.gnome.desktop.screensaver"
+SCREENSAVER_SAVED = pathlib.Path("/run/tuna-vm-screensaver.json")
+SCREENSAVER = {
+    **{name: APPEARANCE[name][1] for name in
+       ("picture-options", "primary-color", "secondary-color", "color-shading-type")},
+    "restart-enabled": ("true", "false"),
+}
+# V-A11Y-FOCUS: the original keyboard-focus-visible-timeout, and its new values.
+FOCUS_SAVED = pathlib.Path("/run/tuna-vm-a11y-focus-timeout")
+FOCUS_TIMEOUTS = ("-1", "2", "5", "0")
+# V-SOUND-FEEDBACK: what the evidence names, and one bounded capture, 8 s of
+# the sink's monitor in signed 16-bit mono.
+SOUND_PACKAGES = ("libcanberra", "gtk3", "tuna-desktop")
+SHIPPED_PACKAGES = pathlib.Path("/usr/share/tuna-vm/shipped-packages.txt")
+SOUND_RATE, SOUND_SECONDS = 24000, 8
+SOUND_CASE_SECONDS = 60
+# V-NOTIFY-SOUND: one capture per notification, started before its Notify call,
+# and the freedesktop theme sound the calls name.
+NOTIFY_SOUND_SECONDS, NOTIFY_SOUND_NAME = 15, "complete"
+SOUND_SCHEMA = "org.gnome.desktop.sound"
+# V-NOTIFY-LOCK: the fixture apps and the one policy key each differs by.
+NOTIFY_SCHEMA = "org.gnome.desktop.notifications"
+NOTIFY_LOCK_ROLES = {"private": None, "detailed": ("details-in-lock-screen", "true"),
+                     "hidden": ("show-in-lock-screen", "false"), "off": ("enable", "false")}
+NOTIFY_LOCK_GLOBALS = ("show-banners", "show-in-lock-screen")
+NOTIFY_LOCK_RUN = pathlib.Path("/run")
+# V-NOTIFY-APP: its own four apps. Their bodies are long enough to wrap.
+NOTIFY_APP_ROLES = {"plain": None, "quiet": ("show-banners", "false"), "off": ("enable", "false"),
+                    "forced": ("force-expanded", "true")}
+# V-NOTIFY-SETTINGS: the app whose Settings page is used, and a control.
+NOTIFY_PANEL_ROLES = {"plain": None, "control": None}
+# V-NOTIFY-PERSIST: V-NOTIFY-APP's apps, and a record of the user's values
+# that V-RESTART's reboot keeps.
+NOTIFY_PERSIST_DIR = pathlib.Path("/var/lib")
+# Its lock-screen and sound keys, on top of each app's banner policy.
+NOTIFY_PERSIST_EXTRA = {"quiet": (("details-in-lock-screen", "true"), ("enable-sound-alerts", "false")),
+                        "forced": (("show-in-lock-screen", "false"),)}
+NOTIFY_APP_BODY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,191}")
+# J-SEARCH-COMPOSE-*: the providers, by desktop id in alphabetical order.
+# `zlate` heads sort-order; `shadow` is a second .ini for burst's desktop id;
+# `optin` alone is DefaultDisabled, so off until `enabled` names it.
+SEARCH_IFACE = "org.gnome.Shell.SearchProvider2"
+SEARCH_SCHEMA = "org.gnome.desktop.search-providers"
+SEARCH_ROLES = ("burst", "dead", "empty", "optin", "stuck", "tail", "zlate")
+SEARCH_APPS = {"burst": "Vmdedup Burst", **{r: f"Vmsource {r.title()}" for r in SEARCH_ROLES if r != "burst"},
+               **{f"tile{n}": f"Vmcompose Tile {n}" for n in range(1, 9)}, "slowtile": "Vmstuck Tile",
+               "icontile": "Vmicon Tile", "optin": "Vmoptin Optin"}
+# V-SEARCH-DISABLE-EXTERNAL, V-ICON-THEME and V-SEARCH-ENABLED: each key's schema. `start` keeps
+# the user's values here, until `stop` has put them back.
+SEARCH_KEYS = {"disable-external": SEARCH_SCHEMA, "icon-theme": "org.gnome.desktop.interface",
+               "enabled": SEARCH_SCHEMA}
+SEARCH_SAVED = pathlib.Path("/run/tuna-vm-search.json")
+# The icon the fixture theme draws in solid magenta, and `icontile`'s own.
+SEARCH_ICON = "applications-system"
+# query: {role: (results, seconds before the answer)}; any other answer is
+# empty and immediate, so the queries typed on the way to one find nothing.
+SEARCH_PLAN = {
+    "vmready": {"burst": (1, 0), "dead": (1, 0), "stuck": (1, 0), "tail": (1, 0), "zlate": (1, 0)},
+    "vmcompose": {"burst": (5, 1), "tail": (4, 0), "zlate": (5, 2)},
+    "vmdedup": {"burst": (1, 0), "shadow": (1, 0)},
+    "vmstuck": {"burst": (2, 0), "stuck": (2, 10), "tail": (2, 0)},
+    "vmfail": {"burst": (2, 0), "dead": (2, 0), "tail": (2, 0)},
+    "vmopen": {"tail": (2, 0), "zlate": (3, 2)},
+    "vmlate": {"tail": (1, 0), "zlate": (2, 4)},
+    "vmlatex": {"tail": (1, 0), "zlate": (2, 0)},
+    "vmoptin": {"optin": (2, 0), "tail": (1, 0)},
+}
 
 
 def nonce(value):
@@ -97,6 +294,10 @@ def publisher(path, state):
 
 
 def window_fixture(role, key, connector=None):
+    if role == "hung":
+        # Off the accessibility bus: the probe reads the shell's tree while this
+        # process is stopped, and must not wait on it.
+        os.environ["GTK_A11Y"] = "none"
     import gi
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gdk", "4.0")
@@ -107,9 +308,9 @@ def window_fixture(role, key, connector=None):
     state = {"role": role, "nonce": key, "pid": os.getpid(), "uid": os.getuid(),
              "app_id": app_id(role, key), "mapped": False, "active": False, "size": [0, 0],
              "maximized": False, "fullscreen": False, "tiled": False, "surface": [0, 0],
-             "presses": 0, "releases": 0, "keys": 0, "nav_keys": 0,
+             "presses": 0, "releases": 0, "last_button": 0, "keys": 0, "nav_keys": 0,
              "popover_shows": 0, "popover_hides": 0, "popover_visible": False, "minimize_requests": 0,
-             "bounds": {}, "connector": connector, "connectors": [], "errors": []}
+             "dialog_open": False, "bounds": {}, "connector": connector, "connectors": [], "errors": []}
     publish = publisher(state_path(role, key), state)
 
     def bounds_of(widget, window):
@@ -176,15 +377,31 @@ def window_fixture(role, key, connector=None):
             body.append(entry)
             window.set_child(body)
             widgets = {"menu": menu, "entry": entry, "header": header}
-        else:
+        elif role == "night-light":
+            window.set_default_size(480, 360)
+            swatch = Gtk.DrawingArea(content_width=480, content_height=360)
+            swatch.set_draw_func(lambda _area, context, *_: (context.set_source_rgb(204 / 255, 102 / 255, 51 / 255),
+                                                             context.paint()))
+            window.set_child(swatch)
+        elif role == "modal-parent":
             window.set_default_size(640, 420)
+            # MODAL_PARENT_COLOR in scripts/lib/vm_wm_gates.py.
+            swatch = Gtk.DrawingArea(content_width=640, content_height=420)
+            swatch.set_draw_func(lambda _area, context, *_: (context.set_source_rgb(200 / 255, 160 / 255, 120 / 255),
+                                                             context.paint()))
+            window.set_child(swatch)
+        else:
+            # The close dialog covers the window's frame and its title carries
+            # the long nonce app ID, so the hung window has room for its card.
+            window.set_default_size(720 if role == "hung" else 640, 420)
             window.set_child(Gtk.Label(label=f"Tuna VM gates {role}"))
         clicks = Gtk.GestureClick()
         clicks.set_button(0)
         clicks.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
-        def pressed(*_):
+        def pressed(gesture, *_):
             state["presses"] += 1
+            state["last_button"] = gesture.get_current_button()
             publish()
 
         def released(*_):
@@ -246,11 +463,25 @@ def window_fixture(role, key, connector=None):
                 publish()
             return GLib.SOURCE_CONTINUE
         GLib.timeout_add(50, tick)
-        if role == "main":
+        if role in ("main", "modal-parent"):
             def minimize_request(*_):
                 state["minimize_requests"] += 1
                 publish()
                 window.minimize()
+                return GLib.SOURCE_CONTINUE
+
+            def toggle_dialog(*_):
+                dialog = widgets.pop("dialog", None)
+                if dialog is not None:
+                    dialog.destroy()
+                else:
+                    # GTK asks for xdg-dialog's set_modal on a modal transient.
+                    dialog = widgets["dialog"] = Gtk.Window(
+                        application=app, title="Tuna VM gates dialog", transient_for=window, modal=True,
+                        default_width=240, default_height=120)
+                    dialog.present()
+                state["dialog_open"] = "dialog" in widgets
+                publish()
                 return GLib.SOURCE_CONTINUE
             # PyGObject 3.50+ moved it to GLibUnix and deprecates the old name.
             try:
@@ -259,7 +490,8 @@ def window_fixture(role, key, connector=None):
                 signal_add = getattr(GLibUnix, "signal_add", None) or GLib.unix_signal_add
             except (ValueError, ImportError):
                 signal_add = GLib.unix_signal_add
-            signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, minimize_request)
+            signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1,
+                       minimize_request if role == "main" else toggle_dialog)
         if role == "bystander":
             window.maximize()
         window.present()
@@ -307,31 +539,160 @@ def tray_observe():
     return {"nodes": found, "visited": visited}
 
 
-def a11y_dump():
+def exposed_text_masked(chars):
+    """Whether exposed AT-SPI text is masked.
+
+    GTK repeats one invisible character per typed character, and which
+    character it picks depends on the current font (U+2022 BULLET under
+    some fonts, U+25CF BLACK CIRCLE under Cantarell, the lock screen's
+    font), so no single codepoint identifies masked text. Masked text
+    is always one repeated character, and the gate types "secret",
+    which is never uniform once revealed, so uniformity is the mask
+    signal. One character cannot distinguish the states, so it is not
+    masked: fail closed rather than pass on a single bullet.
+    """
+    return len(chars) > 1 and len(set(chars)) == 1
+
+
+def password_entry_observe():
+    """Inspect the lock screen's Password entry and its peek icon in AT-SPI."""
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+    shell = int(sys.argv[2])
+    Atspi.set_timeout(1000, 1000)
+    deadline = time.monotonic() + 10
+    desktop = Atspi.get_desktop(0)
+    apps = [desktop.get_child_at_index(i) for i in range(min(desktop.get_child_count(), 64))]
+    apps = [a for a in apps if a is not None and a.get_process_id() == shell]
+    if len(apps) != 1:
+        raise RuntimeError("the shell's accessibility root is not unique")
+    lock_frame = None
+    for i in range(min(apps[0].get_child_count(), 64)):
+        child = apps[0].get_child_at_index(i)
+        if child is not None and (child.get_name() or "") == "Lock Screen":
+            if child.get_state_set().contains(Atspi.StateType.SHOWING):
+                lock_frame = child
+                break
+    if lock_frame is None:
+        return {"found": False, "text_role": None, "peek_showing": False,
+                "peek_label": None, "peek_extents": None, "entry_extents": None,
+                "text_chars": None, "text_masked": False, "text_revealed": False}
+
+    def find_password(node, visited=0):
+        pending = [node]
+        while pending:
+            cur = pending.pop()
+            visited += 1
+            if visited > 2000 or time.monotonic() > deadline:
+                return None
+            try:
+                if (cur.get_name() or "") == "Password" and cur.get_state_set().contains(Atspi.StateType.SHOWING):
+                    return cur
+                children = [cur.get_child_at_index(i) for i in range(min(cur.get_child_count(), 128))]
+            except GLib.Error:
+                continue
+            pending.extend(c for c in reversed(children) if c is not None)
+        return None
+
+    pw = find_password(lock_frame)
+    if pw is None:
+        return {"found": False, "text_role": None, "peek_showing": False,
+                "peek_label": None, "peek_extents": None, "entry_extents": None,
+                "text_chars": None, "text_masked": False, "text_revealed": False}
+    pw_ext = pw.get_extents(Atspi.CoordType.WINDOW)
+    entry_extents = [pw_ext.x, pw_ext.y, pw_ext.width, pw_ext.height]
+    # GtkPasswordEntry is itself the text node: it always reports role
+    # "password text", revealed or not, and has no text descendant. The
+    # entry's own role is the masked signal in every state. The reveal
+    # itself is the entry's exposed text: masked it reads as one
+    # repeated invisible character, revealed it reads as clear text.
+    # That is the direct measurement of the requirement, and it is what
+    # the gate waits on; the peek control's label flipping "Show Text"
+    # -> "Hide Text" on click is the control's announced state and is
+    # reported alongside it. Only booleans and a character count leave
+    # this function: the typed text itself is never returned, logged,
+    # or saved.
+    text_role = pw.get_role_name()
+    text_chars, text_masked, text_revealed = None, False, False
+    try:
+        iface = pw.get_text_iface()
+        count = Atspi.Text.get_character_count(iface)
+        if isinstance(count, int) and 0 < count <= 64 and time.monotonic() < deadline:
+            chars = []
+            for i in range(count):
+                chars.append(Atspi.Text.get_text_at_offset(
+                    iface, i, Atspi.TextBoundaryType.CHAR).content)
+            if not all(isinstance(c, str) and len(c) == 1 for c in chars):
+                raise TypeError("unreadable exposed text")
+            text_chars = count
+            text_masked = exposed_text_masked(chars)
+            text_revealed = not text_masked
+    except (GLib.Error, AttributeError, TypeError):
+        pass
+    peek_showing, peek_extents, peek_label = False, None, None
+    pending = [pw]
+    visited = 0
+    while pending:
+        cur = pending.pop()
+        visited += 1
+        if visited > 512 or time.monotonic() > deadline:
+            break
+        try:
+            role = cur.get_role_name()
+            name = cur.get_name() or ""
+            desc = cur.get_description() or ""
+            states = cur.get_state_set()
+            showing = states.contains(Atspi.StateType.SHOWING)
+            label = f"{name} {desc}".lower()
+            is_peek = ("show text" in label or "show password" in label
+                       or "hide text" in label or "hide password" in label
+                       or (cur is not pw and role in ("image", "icon", "toggle button", "push button")
+                           and "caps lock" not in label))
+            if is_peek:
+                peek_showing = showing
+                ext = cur.get_extents(Atspi.CoordType.WINDOW)
+                peek_extents = [ext.x, ext.y, ext.width, ext.height]
+                peek_label = label.strip() or None
+            children = [cur.get_child_at_index(i) for i in range(min(cur.get_child_count(), 64))]
+        except GLib.Error:
+            continue
+        pending.extend(c for c in reversed(children) if c is not None)
+    return {"found": True, "text_role": text_role, "peek_showing": peek_showing,
+            "peek_label": peek_label, "peek_extents": peek_extents, "entry_extents": entry_extents,
+            "text_chars": text_chars, "text_masked": text_masked, "text_revealed": text_revealed}
+
+
+def a11y_dump(everything=False, whole=False):
     """The shell's showing, named AT-SPI nodes in tree order: the vocabulary of
     tests/a11y/*.txt (scripts/tuna-a11y-golden), plus the state flags and
     window-relative extents the lane clicks by. A node that is not showing
     hides its subtree, which keeps the walk to what is on screen. FRAMES
-    (comma separated) limits it to those top-level windows."""
+    (comma separated) limits it to those top-level windows. `everything`
+    keeps unnamed nodes too, for rows known only by the labels in them.
+    `whole` walks what is not showing as well, with untruncated descriptions
+    and any text a node exposes beyond its name, and lists in `lost` what it
+    could not read, so that a caller can prove a text absent."""
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi, GLib
     shell = int(sys.argv[2])
     only = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else None
     Atspi.set_timeout(1000, 1000)
-    deadline = time.monotonic() + 25
+    deadline = time.monotonic() + (60 if whole else 25)
     desktop = Atspi.get_desktop(0)
     apps = [desktop.get_child_at_index(i) for i in range(min(desktop.get_child_count(), 64))]
     apps = [a for a in apps if a is not None and a.get_process_id() == shell]
     if len(apps) != 1:
-        raise RuntimeError("the shell's accessibility root is not unique")
-    nodes, visited = [], 0
-    pending = [(apps[0], None, 0)]
+        raise RuntimeError(f"the application's accessibility root is not unique ({len(apps)} roots)")
+    nodes, lost, visited = [], [], 0
+    pending = [(apps[0], None, 0, True)]
     while pending:
-        node, toplevel, depth = pending.pop()
+        node, toplevel, depth, inside = pending.pop()
         visited += 1
-        if visited > 6000 or time.monotonic() > deadline:
+        if visited > (20000 if whole else 6000) or time.monotonic() > deadline:
             raise RuntimeError("shell accessibility walk exceeded its bound")
+        name = ""
         try:
             name = node.get_name() or ""
             if depth == 1:
@@ -339,9 +700,23 @@ def a11y_dump():
                 if only is not None and name not in only:
                     continue
             states = node.get_state_set()
-            if depth >= 1 and not states.contains(Atspi.StateType.SHOWING):
+            showing = depth == 0 or (inside and states.contains(Atspi.StateType.SHOWING))
+            if whole and depth >= 1:
+                row = {"role": node.get_role_name(), "name": name, "toplevel": toplevel, "depth": depth,
+                       "showing": showing, "description": node.get_description() or "", "extents": None}
+                exposed = node.get_text_iface()
+                if exposed is not None:
+                    text = Atspi.Text.get_text(exposed, 0, Atspi.Text.get_character_count(exposed))
+                    if text and text != name:
+                        row["text"] = text
+                if showing:
+                    extents = node.get_extents(Atspi.CoordType.WINDOW)
+                    row["extents"] = [extents.x, extents.y, extents.width, extents.height]
+                if name or row["description"] or "text" in row:
+                    nodes.append(row)
+            elif depth >= 1 and not showing:
                 continue
-            if depth >= 1 and name:
+            elif depth >= 1 and (name or everything):
                 extents = node.get_extents(Atspi.CoordType.WINDOW)
                 nodes.append({"role": node.get_role_name(), "name": name, "toplevel": toplevel, "depth": depth,
                               "description": (node.get_description() or "")[:80],
@@ -349,29 +724,55 @@ def a11y_dump():
                               or states.contains(Atspi.StateType.PRESSED),
                               "focused": states.contains(Atspi.StateType.FOCUSED),
                               "extents": [extents.x, extents.y, extents.width, extents.height]})
-            children = [node.get_child_at_index(i) for i in range(min(node.get_child_count(), 256))]
-        except GLib.Error:
+            count = node.get_child_count()
+            children = [node.get_child_at_index(i) for i in range(count if whole else min(count, 256))]
+        except GLib.Error as error:
+            lost.append({"name": name, "toplevel": toplevel, "depth": depth, "error": str(error)[:120]})
             continue  # a node that went away mid-walk (a closing banner or menu row)
-        pending.extend((child, toplevel, depth + 1) for child in reversed(children) if child is not None)
-    return {"nodes": nodes, "visited": visited}
+        lost += [{"name": name, "toplevel": toplevel, "depth": depth, "error": "a child it counts is missing"}
+                 for child in children if child is None]
+        pending.extend((child, toplevel, depth + 1, showing) for child in reversed(children) if child is not None)
+    return {"nodes": nodes, "visited": visited, "time": time.monotonic(), **({"lost": lost} if whole else {})}
 
 
-def a11y_client(key):
-    """A GTK client that is not the shell, reading the animation preference
-    through its own toolkit (Gtk.Settings) and reporting every change."""
+def a11y_client(version):
+    """A client of GTK `version` that is not the shell, reading the animation
+    preference through its own toolkit (Gtk.Settings) and reporting every change."""
     import gi
-    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk", version)
     from gi.repository import GLib, Gtk
     settings = Gtk.Settings.get_default()
 
     def report(*_):
-        print(json.dumps({"enable_animations": bool(settings.get_property("gtk-enable-animations")),
+        print(json.dumps({"gtk": Gtk.get_major_version(),
+                          "enable_animations": bool(settings.get_property("gtk-enable-animations")),
                           "monotonic": time.monotonic()}), flush=True)
     settings.connect("notify::gtk-enable-animations", report)
     report()
     loop = GLib.MainLoop()
     GLib.timeout_add_seconds(60, loop.quit)  # never outlives a lost probe
     loop.run()
+
+
+def gtk_focus_property():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GObject, Gtk
+    version = (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version())
+    return {"gtk": ".".join(map(str, version)),
+            "property": any(p.name == "gtk-keyboard-focus-visible-timeout"
+                            for p in GObject.list_properties(Gtk.Settings))}
+
+
+def screensaver_user_keys():
+    from gi.repository import Gio
+    settings = Gio.Settings.new(SCREENSAVER_SCHEMA)
+    return [name for name in SCREENSAVER if settings.get_user_value(name) is not None]
+
+
+def search_user_keys():
+    from gi.repository import Gio
+    return [name for name, schema in SEARCH_KEYS.items() if Gio.Settings.new(schema).get_user_value(name) is not None]
 
 
 def notify_monitor(key):
@@ -394,6 +795,126 @@ def notify_monitor(key):
                              "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, received)
     write({"signal": "ready"})
     GLib.MainLoop().run()
+
+
+def search_bus_name(role, key):
+    return f"org.tuna.VmSearch.n{key}.{role}"
+
+
+def search_log(key):
+    return RUNTIME / f"tuna-vm-gates-search-{key}.jsonl"
+
+
+def search_provider(key):
+    """Session user: GNOME search providers with a fixed answer per query
+    (SEARCH_PLAN), logging its calls and answers with their monotonic times."""
+    from gi.repository import Gio, GLib
+    signal.alarm(900)  # Independent lifetime cap; the probe stops it first.
+    stream = os.fdopen(os.open(search_log(key), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "a")
+    strings = "<arg type='as' direction='in'/>"
+    found = "<arg type='as' direction='out'/>"
+    stamp = "<arg type='u' direction='in'/>"
+    interface = Gio.DBusNodeInfo.new_for_xml(
+        f"<node><interface name='{SEARCH_IFACE}'>"
+        f"<method name='GetInitialResultSet'>{strings}{found}</method>"
+        f"<method name='GetSubsearchResultSet'>{strings}{strings}{found}</method>"
+        f"<method name='GetResultMetas'>{strings}<arg type='aa{{sv}}' direction='out'/></method>"
+        f"<method name='ActivateResult'><arg type='s' direction='in'/>{strings}{stamp}</method>"
+        f"<method name='LaunchSearch'>{strings}{stamp}</method></interface></node>").interfaces[0]
+
+    def write(event, role=None, **row):
+        stream.write(json.dumps({"event": event, "role": role, **row, "t": time.monotonic()}) + "\n")
+        stream.flush()
+
+    def answer(role, query, count, invocation):
+        if query in SEARCH_PLAN:
+            write("answered", role, query=query, count=count)
+        invocation.return_value(GLib.Variant("(as)", ([f"{query}:{n}" for n in range(1, count + 1)],)))
+        return GLib.SOURCE_REMOVE
+
+    def called(_connection, _sender, path, _interface, method, parameters, invocation):
+        role, args = path.rsplit("/", 1)[1], parameters.unpack()
+        if method in ("GetInitialResultSet", "GetSubsearchResultSet"):
+            query = " ".join(args[-1])
+            count, delay = SEARCH_PLAN.get(query, {}).get(role, (0, 0))
+            if query in SEARCH_PLAN:  # not the prefixes typed on the way to one
+                write("asked", role, query=query)
+            GLib.timeout_add(round(delay * 1000), answer, role, query, count, invocation)
+        elif method == "GetResultMetas":
+            write("described", role, ids=args[0])
+            invocation.return_value(GLib.Variant("(aa{sv})", ([
+                {"id": GLib.Variant("s", ident),
+                 "name": GLib.Variant("s", f"{role.title()} {ident.replace(':', ' ')}")} for ident in args[0]],)))
+        else:
+            write("activated" if method == "ActivateResult" else "launched", role, args=list(args[:-1]))
+            invocation.return_value(None)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    owners, waiting = {}, set()
+
+    def acquired(_connection, name):
+        waiting.discard(name)
+        if not waiting:
+            write("ready")
+
+    def drop():
+        Gio.bus_unown_name(owners.pop("dead"))
+        write("dropped", "dead")
+        return GLib.SOURCE_REMOVE
+    roles = (*SEARCH_ROLES, "shadow")
+    waiting.update(search_bus_name(role, key) for role in roles)
+    for role in roles:
+        bus.register_object(f"/org/tuna/VmSearch/{role}", interface, called, None, None)
+        owners[role] = Gio.bus_own_name_on_connection(bus, search_bus_name(role, key), Gio.BusNameOwnerFlags.NONE,
+                                                      acquired, None)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, drop)
+    GLib.MainLoop().run()
+
+
+def sound_client(key):
+    """Session user, its own process because the other fixtures are GTK 4: a
+    GTK3 client that shows a warning dialog on SIGUSR1. GTK3 loads
+    libcanberra's module from GTK_MODULES, and only that module answers the
+    dialog with a theme sound; this client never plays anything."""
+    import gi
+    from gi.repository import GLib
+    GLib.set_prgname(app_id("sound", key))  # the Wayland app_id and WM_CLASS instance
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+    Gdk.set_program_class(app_id("sound", key))
+    signal.alarm(120)  # Independent lifetime cap; the probe stops it first.
+    display = Gdk.Display.get_default()
+    if display is None:
+        raise RuntimeError("GTK3 has no display")
+    settings = Gtk.Settings.get_default()
+    settings.set_property("gtk-enable-event-sounds", True)
+    # From libcanberra's source, not yet measured in the VM: its module ignores
+    # every event, dialogs included, while this is false, GNOME's default.
+    settings.set_property("gtk-enable-input-feedback-sounds", True)
+    settings.set_property("gtk-sound-theme-name", "freedesktop")
+    state = {"pid": os.getpid(), "display": type(display).__name__, "mapped": False,
+             "settings": {name: settings.get_property(name) for name in (
+                 "gtk-enable-event-sounds", "gtk-enable-input-feedback-sounds", "gtk-sound-theme-name")}}
+    publish = publisher(state_path("sound", key), state)
+    asked, dialogs = [], []
+    signal.signal(signal.SIGUSR1, lambda *_: asked.append(True))
+
+    def mapped(*_):
+        state["mapped"] = True
+        publish()
+
+    def poll():
+        if asked and not dialogs:
+            dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.CLOSE,
+                                       text="Tuna VM sound feedback")
+            dialogs.append(dialog)
+            dialog.connect("map", mapped)
+            dialog.show()
+        return GLib.SOURCE_CONTINUE
+    GLib.timeout_add(50, poll)
+    publish()
+    Gtk.main()
 
 
 def display_scale(action, value=None):
@@ -492,7 +1013,9 @@ def owned_json(path):
 
 def scene():
     state = json.loads(SCENE.read_text())
-    return {key: state.get(key) for key in SCENE_KEYS}
+    # A manual lock's fade to black, which the lock-screen gates wait out.
+    return {**{key: state.get(key) for key in SCENE_KEYS},
+            "manual_fade": (state.get("transitions") or {}).get("manual_fade")}
 
 
 def wait_for(predicate, timeout, message):
@@ -548,6 +1071,82 @@ def start(role, key, connector=None):
             return None
         return {"fixture": value, "window": windows[0], "scene": current}
     return wait_for(ready, 30, f"{role} fixture did not map with its bounds")
+
+
+def process_state(pid):
+    """The process's /proc state letter, or None once it is gone."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return stat.rpartition(b")")[2].split()[0].decode()
+
+
+def hung_processes(key):
+    """The hung fixture and the runuser that launched it, by their exact last
+    arguments."""
+    rows = []
+    for proc in pathlib.Path("/proc").iterdir():
+        try:
+            if proc.name.isdigit() and (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")[-3:] == [
+                    b"--window", b"hung", key.encode()]:
+                rows.append(int(proc.name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return sorted(rows)
+
+
+def retire_hung(key):
+    """End the hung fixture, stopped or not. SIGTERM stays pending on a stopped
+    process, so continue it too. runuser stops itself while its child is
+    stopped (util-linux su-common.c) and would leave a force-quit fixture
+    unreaped, so continue that as well."""
+    value = fixtures(key).get("hung")
+    if value is None:
+        return []
+    pid = value["pid"]
+    if value["alive"]:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def ended():
+        # Repeated: runuser may stop itself just after one SIGCONT.
+        found = hung_processes(key)
+        for process in found:
+            try:
+                os.kill(process, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        return not found and process_state(pid) != "Z"
+    wait_for(ended, 10, "hung fixture did not exit")
+    state_path("hung", key).unlink(missing_ok=True)
+    return [pid] if value["alive"] else []
+
+
+def hang(key, action):
+    """V-CLOSE-DIALOG: hold this nonce's own hung fixture with SIGSTOP, report
+    its process's state letter ("gone" once it ended), or retire it."""
+    if action == "retire":
+        return {"stopped": retire_hung(key)}
+    if action not in ("stop", "status"):
+        raise ValueError("unknown hang action")
+    value = fixtures(key).get("hung")
+    if value is None:
+        raise RuntimeError("the hung fixture was never started")
+    pid = value["pid"]
+    if action == "stop":
+        if not value["alive"]:
+            raise RuntimeError("the hung fixture is not running")
+        os.kill(pid, signal.SIGSTOP)
+        wait_for(lambda: process_state(pid) == "T", 5, "the hung fixture did not stop")
+    state = process_state(pid)
+    # A zombie has no command line left to match; any other process under this
+    # pid that is not the fixture means that the fixture is gone.
+    if state != "Z" and not fixture_alive(value, key):
+        state = None
+    return {"pid": pid, "state": state or "gone"}
 
 
 def in_flight(current, effect, target):
@@ -624,17 +1223,436 @@ def settings(action, size=None, locate=None):
     return {name: call_user("gsettings", "get", "org.gnome.desktop.interface", name) for name, _ in keys}
 
 
-def a11y_client_gate(key):
+def motion_settings(action, *values):
+    """GNOME's two motion preferences, as plain values (gsettings quotes the enum)."""
+    keys = (("org.gnome.desktop.interface", "enable-animations", ("true", "false")),
+            ("org.gnome.desktop.a11y.interface", "reduced-motion", ("no-preference", "reduce")))
+    if action == "set":
+        if len(values) != len(keys) or any(value not in key[2] for value, key in zip(values, keys)):
+            raise ValueError("invalid motion settings")
+        for value, (schema, name, _) in zip(values, keys):
+            call_user("gsettings", "set", schema, name, value)
+    elif action != "get" or values:
+        raise ValueError("unknown motion settings action")
+    return {name: call_user("gsettings", "get", schema, name).strip("'") for schema, name, _ in keys}
+
+
+def read_appearance(name):
+    return ast.literal_eval(call_user("gsettings", "get", APPEARANCE[name][0], name))
+
+
+def appearance(action, key=None, value=None):
+    """The desktop background's keys, accent-color and color-scheme, as plain values:
+    gsettings prints and takes strings and enums as quoted GVariant text."""
+    read = read_appearance
+    if action == "get" and key is None:
+        values = {name: read(name) for name in APPEARANCE}
+        if not APPEARANCE_SAVED.exists():
+            APPEARANCE_SAVED.write_text(json.dumps(values))
+        return values
+    if action != "set" or key not in APPEARANCE or not isinstance(value, str):
+        raise ValueError("invalid appearance request")
+    schema, accepted = APPEARANCE[key]
+    saved = json.loads(APPEARANCE_SAVED.read_text()) if APPEARANCE_SAVED.exists() else {}
+    known = accepted.fullmatch(value) if isinstance(accepted, re.Pattern) else value in accepted
+    if not known and value != saved.get(key):
+        raise ValueError(f"invalid {key}")
+    call_user("gsettings", "set", schema, key, repr(value))
+    return {key: read(key)}
+
+
+def screensaver(action, key=None, value=None):
+    """The lock screen's own keys, as plain values. `restore` puts back the
+    value the user had, or resets a key the user never set."""
+    def read(name):
+        raw = call_user("gsettings", "get", SCREENSAVER_SCHEMA, name)
+        return raw if name == "restart-enabled" else ast.literal_eval(raw)
+
+    def write(name, new):
+        call_user("gsettings", "set", SCREENSAVER_SCHEMA, name, new if name == "restart-enabled" else repr(new))
+    if action == "get" and key is None:
+        values = {name: read(name) for name in SCREENSAVER}
+        if not SCREENSAVER_SAVED.exists():
+            user = json.loads(call_user(sys.executable, SELF, "--screensaver-user-keys"))
+            SCREENSAVER_SAVED.write_text(json.dumps({name: values[name] if name in user else None
+                                                     for name in SCREENSAVER}))
+        return values
+    if key not in SCREENSAVER or not SCREENSAVER_SAVED.exists():
+        raise ValueError("invalid screensaver request")
+    if action == "set" and isinstance(value, str):
+        accepted = SCREENSAVER[key]
+        if not (accepted.fullmatch(value) if isinstance(accepted, re.Pattern) else value in accepted):
+            raise ValueError(f"invalid {key}")
+        write(key, value)
+    elif action == "restore" and value is None:
+        saved = json.loads(SCREENSAVER_SAVED.read_text())[key]
+        if saved is None:
+            call_user("gsettings", "reset", SCREENSAVER_SCHEMA, key)
+        else:
+            write(key, saved)
+    else:
+        raise ValueError("invalid screensaver request")
+    return {key: read(key)}
+
+
+def picture_rects(colors):
+    """The fixture picture as (x, y, width, height, colour), back to front."""
+    half = PICTURE_SIZE // 2 - PICTURE_BORDER
+    corners = [(PICTURE_BORDER + x * half, PICTURE_BORDER + y * half) for y in (0, 1) for x in (0, 1)]
+    return [(0, 0, PICTURE_SIZE, PICTURE_SIZE, colors[4]),
+            *[(x, y, half, half, color) for (x, y), color in zip(corners, colors)]]
+
+
+def png(rects):
+    size, rows = PICTURE_SIZE, [bytearray(PICTURE_SIZE * 3) for _ in range(PICTURE_SIZE)]
+    for x, y, width, height, color in rects:
+        for row in rows[y:y + height]:
+            row[x * 3:(x + width) * 3] = bytes.fromhex(color[1:]) * width
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + row for row in rows))) + chunk(b"IEND", b""))
+
+
+def svg(rects):
+    shapes = "".join(f'<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{color}"/>'
+                     for x, y, width, height, color in rects)
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{PICTURE_SIZE}" height="{PICTURE_SIZE}" '
+            f'viewBox="0 0 {PICTURE_SIZE} {PICTURE_SIZE}">{shapes}</svg>\n')
+
+
+def slideshow_xml(day, night, start, static=STATIC_SECONDS, blend=BLEND_SECONDS):
+    """GNOME's timed slideshow, as gnome-backgrounds writes it: day, an
+    overlay to night, night and an overlay back, from `start` in local time.
+    With no `blend`, the two stills alone."""
+    when = time.localtime(start)
+    fields = zip(("year", "month", "day", "hour", "minute", "second"), when[:6])
+    slides = "".join(
+        f"<static><duration>{static}.0</duration><file>{shown}</file></static>"
+        + (f'<transition type="overlay"><duration>{blend}.0</duration><from>{shown}</from><to>{then}</to>'
+           "</transition>" if blend else "")
+        for shown, then in ((day, night), (night, day)))
+    return (f"<background><starttime>{''.join(f'<{name}>{value}</{name}>' for name, value in fields)}</starttime>"
+            f"{slides}</background>\n")
+
+
+def wallpaper(action, key, parent=None):
+    """The V-BACKGROUND-PLACEMENT, V-BACKGROUND-SLIDESHOW and
+    V-BACKGROUND-CLOCK-STEP files, which the session user can read, and the
+    clock the slideshow runs on."""
+    directory = (parent or RUNTIME) / f"tuna-vm-gates-{key}-wallpaper"
+    day, night = directory / "day.png", directory / "night.svg"
+    if action == "start":
+        directory.mkdir()
+        directory.chmod(0o755)
+        day.write_bytes(png(picture_rects(DAY)))
+        night.write_text(svg(picture_rects(NIGHT)))
+        cut = directory / "cut.xml"
+        cut.write_text(slideshow_xml(day, night, time.time()).removesuffix("</background>\n"))
+        for path in (day, night, cut):
+            path.chmod(0o644)
+        return {"uris": {path.name: path.as_uri() for path in (day, night, cut)}}
+    if action in ("slideshow", "step-slideshow"):
+        name, static = (("slideshow.xml", STATIC_SECONDS) if action == "slideshow"
+                        else ("step.xml", STEP_STATIC_SECONDS))
+        show, start = directory / name, int(time.time())
+        show.write_text(slideshow_xml(day, night, start, static))
+        show.chmod(0o644)
+        return {"uri": show.as_uri(), "start": start}
+    if action == "suspend-slideshow":
+        show, start = directory / "suspend.xml", int(time.time()) - (SUSPEND_HOLD_SECONDS - SUSPEND_LEAD_SECONDS)
+        show.write_text(slideshow_xml(day, night, start, SUSPEND_HOLD_SECONDS, blend=0))
+        show.chmod(0o644)
+        return {"uri": show.as_uri(), "start": start, "boundary": start + SUSPEND_HOLD_SECONDS}
+    if action == "clock":
+        return {"now": time.time()}
+    if action == "stop":
+        present = directory.exists()
+        if present:
+            shutil.rmtree(directory)
+        return {"removed": present}
+    raise ValueError("unknown wallpaper action")
+
+
+def clock_step(operation, seconds=None):
+    """V-BACKGROUND-CLOCK-STEP: step the guest's wall clock forward with time
+    synchronization held off, and put both back. What the clock should read is
+    kept as its offset from CLOCK_BOOTTIME, which no step moves."""
+    def systemctl(*args, check=True):
+        return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=15, check=check)
+    before = time.time()
+    if operation == "step":
+        if not 0 < int(seconds) <= 3600:
+            raise ValueError("the clock steps forward by at most an hour")
+        if CLOCK_SAVED.exists():
+            raise RuntimeError("the wall clock is already stepped")
+        units = [unit for unit in TIME_SYNC_UNITS
+                 if systemctl("is-active", "--quiet", unit, check=False).returncode == 0]
+        CLOCK_SAVED.write_text(json.dumps({"offset": before - time.clock_gettime(time.CLOCK_BOOTTIME),
+                                           "units": units}))
+        for unit in units:
+            systemctl("stop", unit)
+        before = time.time()
+        time.clock_settime(time.CLOCK_REALTIME, before + int(seconds))
+    elif operation == "restore":
+        if CLOCK_SAVED.exists():
+            saved, failed = json.loads(CLOCK_SAVED.read_text()), []
+            try:
+                time.clock_settime(time.CLOCK_REALTIME, time.clock_gettime(time.CLOCK_BOOTTIME) + saved["offset"])
+            except OSError as error:
+                failed.append(f"clock_settime: {error}")
+            for unit in saved["units"]:
+                try:
+                    systemctl("start", unit)
+                except (OSError, subprocess.SubprocessError) as error:
+                    failed.append(f"{unit}: {error}")
+            if failed:  # the saved state stays for another try
+                raise RuntimeError("; ".join(failed))
+            CLOCK_SAVED.unlink()
+    else:
+        raise ValueError("unknown clock action")
+    return {"before": before, "now": time.time()}
+
+
+def background_persist(action, key):
+    """V-BACKGROUND-PERSIST (#360): wallpaper()'s files and the user's own
+    values on storage a reboot keeps, and what one boot's session holds."""
+    directory = PERSIST_PARENT / f"tuna-vm-gates-{key}-wallpaper"
+    originals = directory / "originals.json"
+
+    def settings():
+        return {name: read_appearance(name) for name in PERSIST_KEYS}
+    if action == "start":
+        values = settings()
+        result = wallpaper("start", key, PERSIST_PARENT)
+        dark = directory / "dark.svg"
+        dark.write_text(svg(picture_rects(DARK)))
+        dark.chmod(0o644)
+        originals.write_text(json.dumps(values))
+        result["uris"][dark.name] = dark.as_uri()
+        result["originals"] = values
+        return result
+    if action in ("slideshow", "clock", "stop"):
+        return wallpaper(action, key, PERSIST_PARENT)
+    if action == "observe":
+        compositors = []
+        for pid in owned_processes("tuna-compositor"):
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            compositors.append({"pid": pid, "start_ticks": int(stat[19])})
+        return {"boot_id": pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                "compositors": compositors, "settings": settings(),
+                "files": sorted(path.name for path in directory.glob("*"))}
+    if action == "restore":
+        for name, value in json.loads(originals.read_text()).items():
+            call_user("gsettings", "set", APPEARANCE[name][0], name, repr(value))
+        return settings()
+    raise ValueError("unknown background-persist action")
+
+
+def installed_package(name):
+    found = subprocess.run(["pacman", "-Q", name], capture_output=True, text=True, timeout=15, check=False)
+    if found.returncode:
+        raise RuntimeError(f"{name} is not installed")
+    return found.stdout.split()[1]
+
+
+def stock_pair():
+    """A light/dark pair gnome-backgrounds ships for GNOME Settings' chooser,
+    GNOME's default one if it is there: (properties file, options, paths)."""
+    listed = subprocess.run(["pacman", "-Qlq", STOCK_PACKAGE], capture_output=True, text=True, timeout=15, check=True)
+    owned, pairs = set(listed.stdout.splitlines()), []
+    for properties in sorted(STOCK_PROPERTIES.glob("*.xml")):
+        if str(properties) not in owned:
+            continue
+        for entry in ET.parse(properties).getroot().iter("wallpaper"):
+            light, dark, options = ((entry.findtext(tag) or "").strip()
+                                    for tag in ("filename", "filename-dark", "options"))
+            # The lane knows where Mutter puts a zoomed picture; an XML file is a slideshow.
+            if (entry.get("deleted") != "true" and options == "zoom" and light != dark
+                    and {light, dark} <= owned and not (light + dark).count(".xml")):
+                pairs.append((str(properties), options, {"light": light, "dark": dark}))
+    if not pairs:
+        raise RuntimeError(f"{STOCK_PACKAGE} ships no zoomed light/dark pair")
+    return next((pair for pair in pairs
+                 if tuple(pathlib.Path(path).name for path in pair[2].values()) == STOCK_DEFAULT), pairs[0])
+
+
+def stock_background(action=None, *args):
+    """The V-BACKGROUND-STOCK pair, and its colours as GNOME's own loader has
+    them. The session user decodes: Glycin runs its loaders in a sandbox."""
+    def decoded(path, *patches):
+        value = json.loads(call_user(sys.executable, SELF, "--picture", path, *patches, timeout=50))
+        if "gates_error" in value:
+            raise RuntimeError(value["gates_error"])
+        return value
+    if action == "find" and not args:
+        packages = {name: installed_package(name) for name in (STOCK_PACKAGE, "glycin")}
+        properties, options, paths = stock_pair()
+        return {"packages": packages, "properties": properties, "options": options,
+                # As the image shipped it, before the fixture layer.
+                "shipped": next((line for line in SHIPPED_PACKAGES.read_text().splitlines()
+                                 if line.split(" ")[0] == STOCK_PACKAGE), None),
+                **{role: {"path": path, "uri": pathlib.Path(path).as_uri(),
+                          "sha256": hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest(), **decoded(path)}
+                   for role, path in paths.items()}}
+    if action == "patches" and len(args) == 4 and args[0] in ("light", "dark"):
+        return decoded(stock_pair()[2][args[0]], *args[1:])
+    raise ValueError("invalid stock background request")
+
+
+def picture_patches(data, size, stride, width, height, corners):
+    """Of each WIDTHxHEIGHT patch of an RGBA picture, by its "x,y" upper left
+    corner: the mean red, green and blue, and the widest channel's range."""
+    patches = []
+    for corner in corners.split():
+        x, y = map(int, corner.split(","))
+        if not (0 <= x < x + width <= size[0] and 0 <= y < y + height <= size[1]):
+            raise ValueError(f"patch {corner} is outside the picture")
+        rows = [data[row * stride + x * 4:row * stride + (x + width) * 4] for row in range(y, y + height)]
+        channels = [b"".join(row[channel::4] for row in rows) for channel in range(3)]
+        patches.append([*(round(sum(channel) / len(channel), 1) for channel in channels),
+                        max(max(channel) - min(channel) for channel in channels)])
+    return patches
+
+
+def srgb_color(color, cicp):
+    """A colour in the space a loader names by its CICP (primaries, transfer), in
+    sRGB as an sRGB output shows it. No name is sRGB; an unknown one is an error."""
+    if cicp in (None, (1, 13)):
+        return list(color)
+    if cicp != (12, 13):
+        raise RuntimeError(f"Glycin's colours are CICP {cicp[0]}/{cicp[1]}, neither sRGB nor Display P3")
+    # Display P3 has sRGB's transfer function.
+    linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+              for value in (channel / 255 for channel in color)]
+    inside = [min(max(sum(a * b for a, b in zip(row, linear)), 0), 1) for row in P3_TO_SRGB]
+    return [round(255 * (value * 12.92 if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055), 1)
+            for value in inside]
+
+
+def picture(path, width=None, height=None, corners=None):
+    """Session user: decode with Glycin, as GNOME Shell 51 does; colours in sRGB."""
+    import gi
+    gi.require_version("Gly", "2")
+    from gi.repository import Gio, Gly
+    loader = Gly.Loader.new(Gio.File.new_for_path(path))
+    loader.set_accepted_memory_formats(Gly.MemoryFormatSelection.R8G8B8A8)
+    # Glycin converts ICC profiles to sRGB itself (its default), but only names a CICP one.
+    image = loader.load()
+    size = [image.get_width(), image.get_height()]
+    if corners is None:
+        return {"size": size}
+    frame = image.next_frame()
+    if [frame.get_width(), frame.get_height()] != size or frame.get_memory_format() != Gly.MemoryFormat.R8G8B8A8:
+        raise RuntimeError(f"Glycin decoded {frame.get_width()}x{frame.get_height()} "
+                           f"{frame.get_memory_format()}, not {size} RGBA")
+    cicp = frame.get_color_cicp()
+    cicp = cicp and (cicp.color_primaries, cicp.transfer_characteristics)
+    patches = picture_patches(frame.get_buf_bytes().get_data(), size, frame.get_stride(),
+                              int(width), int(height), corners)
+    return {"size": size, "cicp": cicp, "patches": [[*srgb_color(patch[:3], cicp), patch[3]] for patch in patches]}
+
+
+def night_light_settings(action, enabled=None, temperature=None):
+    schema = "org.gnome.settings-daemon.plugins.color"
+    if action == "set":
+        enabled = str(enabled).lower()
+        temperature = str(temperature)
+        if enabled not in ("true", "false") or not temperature.isdigit() or not 1000 <= int(temperature) <= 10000:
+            raise ValueError("invalid Night Light settings")
+        call_user("gsettings", "set", schema, "night-light-temperature", temperature)
+        call_user("gsettings", "set", schema, "night-light-enabled", enabled)
+    elif action == "preview":
+        call_user(
+            "gdbus", "call", "--session", "--dest", "org.gnome.SettingsDaemon.Color",
+            "--object-path", "/org/gnome/SettingsDaemon/Color", "--method",
+            "org.gnome.SettingsDaemon.Color.NightLightPreview", "20")
+    elif action != "get":
+        raise ValueError("unknown Night Light action")
+
+    configured_enabled = call_user("gsettings", "get", schema, "night-light-enabled")
+    # gsettings prints this `u` key with its type: "uint32 2700".
+    configured_temperature = call_user("gsettings", "get", schema, "night-light-temperature").split()[-1]
+    temperature_reply = call_user(
+        "gdbus", "call", "--session", "--dest", "org.gnome.SettingsDaemon.Color",
+        "--object-path", "/org/gnome/SettingsDaemon/Color", "--method",
+        "org.freedesktop.DBus.Properties.Get", "org.gnome.SettingsDaemon.Color", "Temperature")
+    active_reply = call_user(
+        "gdbus", "call", "--session", "--dest", "org.gnome.SettingsDaemon.Color",
+        "--object-path", "/org/gnome/SettingsDaemon/Color", "--method",
+        "org.freedesktop.DBus.Properties.Get", "org.gnome.SettingsDaemon.Color", "NightLightActive")
+    match_temperature = re.search(r"<uint32 ([0-9]+)>", temperature_reply)
+    match_active = re.search(r"<(true|false)>", active_reply)
+    if match_temperature is None or match_active is None:
+        raise RuntimeError("GNOME Color returned malformed Night Light properties")
+    return {"enabled": configured_enabled == "true", "temperature": int(configured_temperature),
+            "active": match_active.group(1) == "true",
+            "current_temperature": int(match_temperature.group(1))}
+
+
+def a11y_menu(action, name=None, value=None):
+    """The two settings V-A11Y-RESTART holds the accessibility menu by."""
+    keys = {"always-show": ("org.gnome.desktop.a11y", "always-show-universal-access-status"),
+            "visual-bell": ("org.gnome.desktop.wm.preferences", "visual-bell")}
+    if action == "set":
+        if name not in keys or value not in ("true", "false"):
+            raise ValueError("invalid accessibility menu setting")
+        call_user("gsettings", "set", *keys[name], value)
+    elif action != "get" or name is not None:
+        raise ValueError("unknown accessibility menu action")
+    return {name: call_user("gsettings", "get", *key) for name, key in keys.items()}
+
+
+def a11y_focus(action, value=None):
+    """V-A11Y-FOCUS's one key. `get` keeps the original, `set` takes only the
+    gate's own values, and `restore` puts the original back."""
+    key = ("org.gnome.desktop.a11y.interface", "keyboard-focus-visible-timeout")
+
+    def read():
+        return {"timeout": int(call_user("gsettings", "get", *key))}
+    if action == "get" and value is None:
+        current = read()
+        if not FOCUS_SAVED.exists():
+            FOCUS_SAVED.write_text(str(current["timeout"]))
+        return {**current, **json.loads(call_user(sys.executable, SELF, "--gtk-focus-property"))}
+    if action == "set" and value in FOCUS_TIMEOUTS and FOCUS_SAVED.exists():
+        call_user("gsettings", "set", *key, value)
+        return read()
+    if action == "restore" and value is None:
+        call_user("gsettings", "set", *key, str(int(FOCUS_SAVED.read_text())))
+        FOCUS_SAVED.unlink()
+        return read()
+    raise ValueError("invalid focus timeout request")
+
+
+def shell_identity():
+    """The session's shell processes, none while one restarts, and the
+    compositor's own account of the shell it supervises."""
+    shells = []
+    for pid in owned_processes("tuna-shell-gtk"):
+        try:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        shells.append({"pid": pid, "start_ticks": int(stat[19])})
+    supervised = json.loads(SCENE.read_text())["shell"]
+    return {"shells": shells, "supervised": supervised["pid"], "restarts_used": supervised["restarts_used"]}
+
+
+def a11y_client_gate(key, version="4.0"):
     """Flip org.gnome.desktop.interface enable-animations false then true as
-    the session user and read, after each flip, what an external GTK client's
-    toolkit reports and what the compositor's snapshot says. Restores the
+    the session user and read, after each flip, what an external client of
+    GTK `version` reports and what the compositor's snapshot says. Restores the
     original value; the client is always retired."""
+    if version not in ("3.0", "4.0"):
+        raise ValueError("unknown GTK version")
     schema, name = "org.gnome.desktop.interface", "enable-animations"
     original = call_user("gsettings", "get", schema, name)
     if original not in ("true", "false"):
         raise RuntimeError("enable-animations is not a boolean")
     log = RUNTIME / f"tuna-vm-a11y-client-{key}.log"
-    pid = spawn_user(sys.executable, SELF, "--a11y-client", key, log=str(log))
+    pid = spawn_user(sys.executable, SELF, "--a11y-client", key, version, log=str(log))
     steps = []
 
     def reported():
@@ -650,7 +1668,7 @@ def a11y_client_gate(key):
                 continue
         return rows
     try:
-        wait_for(reported, 20, "the external GTK client never reported its preference")
+        gtk = wait_for(reported, 20, "the external GTK client never reported its preference")[-1]["gtk"]
         for value in ("false", "true"):
             call_user("gsettings", "set", schema, name, value)
             want = value == "true"
@@ -666,7 +1684,7 @@ def a11y_client_gate(key):
         os.kill(pid, signal.SIGTERM)
         os.waitpid(pid, 0)
         log.unlink(missing_ok=True)
-    return {"original": original, "steps": steps}
+    return {"original": original, "gtk": gtk, "steps": steps}
 
 
 def tray(action, key):
@@ -733,6 +1751,12 @@ def a11y(frames):
     return {**json.loads(call_user(*argv, timeout=40)), "scene": scene()}
 
 
+def a11y_whole():
+    """The shell's whole tree, showing or not (V-NOTIFY-LOCK's absences)."""
+    argv = [sys.executable, SELF, "--a11y-dump-whole", str(session_shell())]
+    return {**json.loads(call_user(*argv, timeout=70)), "scene": scene()}
+
+
 def ensure_user_dir(path):
     missing = []
     while not path.exists():
@@ -769,6 +1793,157 @@ def apps(action, key):
                 removed += 1
         return {"removed": removed}
     raise ValueError("unknown apps action")
+
+
+def search_files(key):
+    """The fixture's desktop entries and provider files: {path: text}."""
+    prefix = f"tuna-vm-gates-{key}-search"
+    files = {}
+    for role in (*SEARCH_ROLES, "shadow"):
+        # The same desktop id again, later in the directory: burst's own file wins.
+        owner, name = ("burst", "zshadow") if role == "shadow" else (role, role)
+        files[SEARCH_DIR / f"{prefix}-{name}.ini"] = (
+            f"[Shell Search Provider]\nDesktopId={prefix}-{owner}.desktop\nBusName={search_bus_name(role, key)}\n"
+            f"ObjectPath=/org/tuna/VmSearch/{role}\nVersion=2\n"
+            + ("DefaultDisabled=true\n" if role == "optin" else ""))
+    for name, title in SEARCH_APPS.items():
+        files[APPS_DIR / f"{prefix}-{name}.desktop"] = (
+            f"[Desktop Entry]\nType=Application\nName={title}\nExec=true\nTerminal=false\n"
+            + (f"Icon={SEARCH_ICON}\n" if name == "icontile" else ""))
+    # The nested proof's TunaProofIcons (scripts/tuna-gtk-shell-proof).
+    theme = ICONS_DIR / search_theme(key)
+    files[theme / "index.theme"] = (
+        f"[Icon Theme]\nName={theme.name}\nComment=Tuna Desktop VM fixture\nInherits=Adwaita,hicolor\n"
+        "Directories=scalable/apps\n\n[scalable/apps]\nContext=Applications\nType=Scalable\nSize=96\n"
+        "MinSize=8\nMaxSize=512\n")
+    files[theme / "scalable" / "apps" / f"{SEARCH_ICON}.svg"] = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96">'
+        '<rect width="96" height="96" fill="#ff00ff"/></svg>\n')
+    return files
+
+
+def search_theme(key):
+    return f"tuna-vm-gates-{key}-icons"
+
+
+def search_opt_in(key):
+    """The gates' value for `enabled`, as gsettings prints a list."""
+    return f"['tuna-vm-gates-{key}-search-optin.desktop']"
+
+
+def search_save():
+    """Keep each key's value and whether the user set it, and whether the
+    fixture makes ICONS_DIR. What an unfinished run kept is still the original."""
+    if SEARCH_SAVED.exists():
+        return
+    user = json.loads(call_user(sys.executable, SELF, "--search-user-keys"))
+    SEARCH_SAVED.write_text(json.dumps({
+        "keys": {name: {"value": call_user("gsettings", "get", schema, name), "user": name in user}
+                 for name, schema in SEARCH_KEYS.items()},
+        "made_icons_dir": not ICONS_DIR.exists()}))
+
+
+def search_setting(action, key, name=None, value=None):
+    """Set one of SEARCH_KEYS to the gates' only value for it, or put back
+    what the user had: their value, or a reset for a key they never set."""
+    if name not in SEARCH_KEYS or not SEARCH_SAVED.exists():
+        raise ValueError("invalid search setting request")
+    schema = SEARCH_KEYS[name]
+    if action == "set" and value == {"disable-external": "true", "icon-theme": search_theme(key),
+                                     "enabled": search_opt_in(key)}[name]:
+        call_user("gsettings", "set", schema, name, repr(value) if name == "icon-theme" else value)
+        return {name: call_user("gsettings", "get", schema, name)}
+    if action != "restore" or value is not None:
+        raise ValueError(f"invalid {name} request")
+    saved = json.loads(SEARCH_SAVED.read_text())["keys"][name]
+    if saved["user"]:
+        call_user("gsettings", "set", schema, name, saved["value"])
+    else:
+        call_user("gsettings", "reset", schema, name)
+    now = call_user("gsettings", "get", schema, name)
+    if now != saved["value"]:
+        raise RuntimeError(f"{name} is {now} after its restore, not {saved['value']}")
+    return {name: now}
+
+
+def other_search_providers():
+    """Desktop ids of the image's own providers, switched off while the
+    fixture runs: a store may answer any query, and answer first."""
+    found = set()
+    for data in SEARCH_SYSTEM_DATA:
+        for path in sorted((data / "gnome-shell" / "search-providers").glob("*.ini")):
+            found.update(line.split("=", 1)[1].strip() for line in path.read_text().splitlines()
+                         if line.startswith("DesktopId="))
+    return sorted(ident for ident in found if re.fullmatch(r"[A-Za-z0-9._-]+", ident))
+
+
+def search(action, key, *args):
+    """The fixture of scripts/lib/vm_search_gates.py: provider files, apps, an
+    icon theme and GNOME's own keys, as the session user holds them."""
+    log = search_log(key)
+    if action in ("set", "restore"):
+        return search_setting(action, key, *args)
+    if args:
+        raise ValueError("unexpected search arguments")
+    if action == "start":
+        search_save()
+        spawn_user(sys.executable, SELF, "--search-provider", key)
+        wait_for(lambda: any('"ready"' in line for line in private_lines(log)), 30,
+                 "the search providers never took their bus names")
+        for path, text in search_files(key).items():
+            ensure_user_dir(path.parent)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(text)
+            os.chown(path, OWNER.pw_uid, OWNER.pw_gid)
+        others = other_search_providers()
+        call_user("gsettings", "set", SEARCH_SCHEMA, "disabled", str(others) if others else "@as []")
+        call_user("gsettings", "set", SEARCH_SCHEMA, "sort-order", f"['tuna-vm-gates-{key}-search-zlate.desktop']")
+        return {"disabled": others, "icon_theme": search_theme(key), "enabled": search_opt_in(key)}
+    if action == "read":
+        return {"events": [json.loads(line) for line in private_lines(log)], "now": time.monotonic()}
+    if action == "drop":
+        for pid in user_pids(key):
+            if b"--search-provider" in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+                os.kill(pid, signal.SIGUSR1)
+        wait_for(lambda: any('"dropped"' in line for line in private_lines(log)), 10,
+                 "the dead provider never left the bus")
+        # What the shell's own call now meets, read apart from an empty answer.
+        try:
+            call_user("gdbus", "call", "--session", "--timeout", "5", "--dest", search_bus_name("dead", key),
+                      "--object-path", "/org/tuna/VmSearch/dead", "--method", f"{SEARCH_IFACE}.GetInitialResultSet",
+                      "['vmprobe']")
+        except subprocess.CalledProcessError as error:
+            return {"bus_name": search_bus_name("dead", key), "error": error.stderr.strip()[:300]}
+        raise RuntimeError("the dead provider still answers")
+    if action == "stop":
+        # First, and whatever is left of the files: the user's own three keys.
+        errors, saved = [], json.loads(SEARCH_SAVED.read_text()) if SEARCH_SAVED.exists() else None
+        for name in SEARCH_KEYS if saved else ():
+            try:
+                search_setting("restore", key, name)
+            except (subprocess.SubprocessError, RuntimeError) as error:
+                errors.append(f"{name}: {error}")
+        present = [path for path in search_files(key) if path.exists()]
+        theme = ICONS_DIR / search_theme(key)
+        if saved is None and not present and not log.exists() and not theme.exists():
+            return {"stopped": [], "removed": 0}
+        stopped = terminate([pid for pid in user_pids(key) if b"--search-provider"
+                             in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")], "search providers")
+        for path in present:
+            path.unlink()
+        if theme.exists():
+            shutil.rmtree(theme)
+        if saved and saved["made_icons_dir"] and ICONS_DIR.exists() and not any(ICONS_DIR.iterdir()):
+            ICONS_DIR.rmdir()
+        for name in ("disabled", "sort-order"):
+            call_user("gsettings", "reset", SEARCH_SCHEMA, name)
+        log.unlink(missing_ok=True)
+        if errors:
+            raise RuntimeError(f"settings not restored: {'; '.join(errors)}")
+        SEARCH_SAVED.unlink(missing_ok=True)
+        return {"stopped": stopped, "removed": len(present)}
+    raise ValueError("unknown search action")
 
 
 def private_lines(path):
@@ -845,6 +2020,205 @@ def notify(action, key, *args):
     raise ValueError("unknown notify action")
 
 
+def notify_app(action, key, *args):
+    """V-NOTIFY-APP's four apps, each with its own unlocked policy."""
+    return notify_lock(action, key, *args, kind="app")
+
+
+def notify_panel(action, key, *args):
+    """V-NOTIFY-SETTINGS' two apps."""
+    return notify_lock(action, key, *args, kind="panel")
+
+
+def notify_persist(action, key, *args):
+    """V-NOTIFY-PERSIST's four apps: V-NOTIFY-APP's, kept over a reboot."""
+    return notify_lock(action, key, *args, kind="persist")
+
+
+def notify_lock(action, key, *args, kind="lock"):
+    """V-NOTIFY-LOCK's four apps, each with its own lock-screen policy (or
+    V-NOTIFY-APP's, or V-NOTIFY-PERSIST's), and their notifications through the real Notify call.
+    `stop` undoes it all."""
+    roles, unnamed, body_text, actions = {
+        # Listed, the names that must be nowhere would label the app grid.
+        "lock": (NOTIFY_LOCK_ROLES, ("hidden", "off"), TEXT, "[]"),
+        "app": (NOTIFY_APP_ROLES, ("off",), NOTIFY_APP_BODY, "['reply', 'Reply']"),
+        "persist": (NOTIFY_APP_ROLES, ("off", "forced"), NOTIFY_APP_BODY, "['reply', 'Reply']"),
+        # Kept off the lock screen, so neither name must label the app grid.
+        "panel": (NOTIFY_PANEL_ROLES, ("plain", "control"), NOTIFY_APP_BODY, "['reply', 'Reply']"),
+    }[kind]
+    saved = (NOTIFY_PERSIST_DIR if kind == "persist" else NOTIFY_LOCK_RUN) / f"tuna-vm-notify-{kind}-{key}.json"
+    ids = {role: f"tuna-vm-gates-{key}-{kind}-{role}" for role in roles}
+    names = {role: f"Tuna VM {kind.title()} {role.title()} {key[:8]}" for role in roles}
+    entries = {role: APPS_DIR / f"{ident}.desktop" for role, ident in ids.items()}
+    # The ids are canonical already (notification_policy.rs canonical_app_id).
+    paths = {role: f"{NOTIFY_SCHEMA}.application:/org/gnome/desktop/notifications/application/{ident}/"
+             for role, ident in ids.items()}
+
+    def setting(operation, *arguments):
+        return call_user("gsettings", operation, *arguments)
+
+    def bus(method, *arguments):
+        return call_user("gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path",
+                         "/org/freedesktop/Notifications", "--method", f"org.freedesktop.Notifications.{method}",
+                         "--", *arguments)
+
+    def children():
+        return ast.literal_eval(setting("get", NOTIFY_SCHEMA, "application-children").removeprefix("@as "))
+
+    if action == "start" and not args:
+        if saved.exists():
+            raise RuntimeError("the lock notification fixtures already exist")
+        original = {name: setting("get", NOTIFY_SCHEMA, name) for name in NOTIFY_LOCK_GLOBALS}
+        saved.write_text(json.dumps({"globals": original, "sent": []}))
+        ensure_user_dir(APPS_DIR)
+        for role, path in entries.items():
+            # The shell reads a NoDisplay app's policy all the same.
+            unlisted = "NoDisplay=true\n" if role in unnamed else ""
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(f"[Desktop Entry]\nType=Application\nName={names[role]}\nExec=true\n{unlisted}")
+            os.chown(path, OWNER.pw_uid, OWNER.pw_gid)
+        for role, policy in roles.items():
+            extra = NOTIFY_PERSIST_EXTRA.get(role, ()) if kind == "persist" else ()
+            for change in (*((policy,) if policy else ()), *extra):
+                setting("set", paths[role], *change)
+        for name in NOTIFY_LOCK_GLOBALS:
+            setting("set", NOTIFY_SCHEMA, name, "true")
+        return {"names": names}
+    chime = action == "chime" and kind == "app" and len(args) == 4
+    if chime or (action == "send" and len(args) in (4, 5)):
+        role, title, body, urgency, replaces = (*args, "0")[:5]
+        if not (role in ids and TEXT.fullmatch(title) and body_text.fullmatch(body)
+                and urgency in ("normal", "critical")):
+            raise ValueError("invalid lock notification")
+        state = json.loads(saved.read_text()) if saved.exists() else None
+        if state is None:
+            raise RuntimeError("the lock notification fixtures were not started")
+        if replaces not in ("0", *map(str, state["sent"])):
+            raise ValueError("only this fixture's own notifications may be replaced")
+        # The sender's name is the app's, so a leak is one name to look for.
+        sound = f", 'sound-name': <'{NOTIFY_SOUND_NAME}'>" if chime else ""
+        reply = bus("Notify", names[role], replaces, "", title, body, actions,
+                    f"{{'desktop-entry': <'{ids[role]}'>, "
+                    f"'urgency': <byte {2 if urgency == 'critical' else 1}>{sound}}}", "-1")
+        ident = int(re.fullmatch(r"\(uint32 ([0-9]+),\)", reply)[1])
+        state["sent"] = sorted({*state["sent"], ident})
+        saved.write_text(json.dumps(state))
+        if not chime:
+            return {"id": ident}
+        # How far into the running capture the call had returned (V-NOTIFY-SOUND).
+        listening = sound_dir(key) / "listening.json"
+        since = json.loads(listening.read_text())["since"] if listening.exists() else None
+        return {"id": ident, "into_capture": None if since is None else round(time.monotonic() - since, 2)}
+    if action == "sound-alerts" and kind == "app" and len(args) == 1 and args[0] in ("true", "false"):
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        setting("set", paths["plain"], "enable-sound-alerts", args[0])
+        return {"enable-sound-alerts": args[0]}
+    if action == "event-sounds" and kind == "app" and len(args) == 1 and args[0] in ("true", "false"):
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        state = json.loads(saved.read_text())
+        if "event-sounds" not in state:
+            state["event-sounds"] = setting("get", SOUND_SCHEMA, "event-sounds")
+            saved.write_text(json.dumps(state))
+        setting("set", SOUND_SCHEMA, "event-sounds", args[0])
+        return {"event-sounds": args[0]}
+    if action == "observe" and kind == "persist" and not args:
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        return {"boot_id": pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                "settings": {role: {name: setting("get", paths[role], name)
+                                    for name in ("enable", "show-banners", "force-expanded", "enable-sound-alerts",
+                                                 "show-in-lock-screen", "details-in-lock-screen")}
+                             for role in roles}}
+    # So the lock screen counts only what the gate files next.
+    if action == "clear" and kind == "persist" and not args:
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        sent = json.loads(saved.read_text())["sent"]
+        for ident in sent:
+            bus("CloseNotification", str(ident))
+        return {"closed": len(sent)}
+    # V-NOTIFY-SETTINGS: stock Settings writes the keys; these only open it,
+    # read it and what it stored, and close it.
+    if action in ("settings", "tree", "close", "observe", "clear") and kind == "panel" and not args:
+        if action == "close":
+            return {"closed": terminate(owned_processes("gnome-control-center"), "Settings")}
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        if action == "clear":
+            sent = json.loads(saved.read_text())["sent"]
+            for ident in sent:
+                bus("CloseNotification", str(ident))
+            return {"closed": len(sent)}
+        if action == "settings":
+            return start_settings(key, "notifications")
+        if action == "tree":
+            dump = json.loads(call_user(sys.executable, SELF, "--a11y-dump-all", str(settings_pid()),
+                                        timeout=40))
+            if "gates_error" in dump:
+                raise RuntimeError(dump["gates_error"])
+            return {"nodes": dump["nodes"], "scene": scene()}
+        return {"settings": {role: {name: setting("get", paths[role], name)
+                                    for name in ("enable", "enable-sound-alerts", "show-banners", "force-expanded",
+                                                 "show-in-lock-screen", "details-in-lock-screen")}
+                             for role in roles},
+                "global": {name: setting("get", NOTIFY_SCHEMA, name) for name in NOTIFY_LOCK_GLOBALS}}
+    if action == "enable" and kind == "app" and len(args) == 2 and args[0] == "plain" and args[1] in ("true", "false"):
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        setting("set", paths["plain"], "enable", args[1])
+        return {"enable": args[1]}
+    if action == "details" and kind == "lock" and len(args) == 1 and args[0] in ("true", "false"):
+        if not saved.exists():
+            raise RuntimeError("the lock notification fixtures were not started")
+        setting("set", paths["private"], "details-in-lock-screen", args[0])
+        return {"details-in-lock-screen": args[0]}
+    if action == "stop" and not args:
+        if not saved.exists():
+            return {"restored": True, "errors": []}
+        state, errors = json.loads(saved.read_text()), []
+
+        def step(what, act):
+            try:
+                act()
+            except Exception as error:  # noqa: BLE001 - reported; the other steps still run
+                errors.append(f"{what}: {type(error).__name__}: {error}"[:200])
+
+        def forget():
+            # Only our own registrations go: another app's may be new.
+            kept = [child for child in children() if child not in ids.values()]
+            setting("set", NOTIFY_SCHEMA, "application-children", repr(kept))
+
+        def confirm():
+            now = {name: setting("get", NOTIFY_SCHEMA, name) for name in NOTIFY_LOCK_GLOBALS}
+            if now != state["globals"] or set(children()) & set(ids.values()) \
+                    or any(path.exists() for path in entries.values()):
+                raise RuntimeError(f"left behind: {now}, {children()}")
+            if "event-sounds" in state and setting("get", SOUND_SCHEMA, "event-sounds") != state["event-sounds"]:
+                raise RuntimeError("event-sounds was not restored")
+        # Closed before any policy changes: an app switched on again gets
+        # back what it filed.
+        for ident in state["sent"]:
+            step(f"close {ident}", lambda ident=ident: bus("CloseNotification", str(ident)))
+        for role in ids:
+            step(f"entry {role}", lambda role=role: entries[role].unlink(missing_ok=True))
+            step(f"policy {role}", lambda role=role: setting("reset-recursively", paths[role]))
+        step("application-children", forget)
+        for name, value in state["globals"].items():
+            step(name, lambda name=name, value=value: setting("set", NOTIFY_SCHEMA, name, value))
+        if "event-sounds" in state:
+            step("event-sounds",
+                 lambda: setting("set", SOUND_SCHEMA, "event-sounds", state["event-sounds"]))
+        step("confirm", confirm)
+        if not errors:
+            saved.unlink()
+        return {"restored": not errors, "errors": errors}
+    raise ValueError("invalid lock notification request")
+
+
 def banners(action, value=None):
     """GNOME's show-banners key: false is Do Not Disturb."""
     if action == "set":
@@ -855,6 +2229,313 @@ def banners(action, value=None):
         raise ValueError("unknown banners action")
     return {"show-banners": call_user("gsettings", "get", "org.gnome.desktop.notifications", "show-banners")}
 
+
+def password_entry_state():
+    observed = json.loads(call_user(sys.executable, SELF, "--password-entry", str(session_shell()), timeout=20))
+    return {**observed, "scene": scene()}
+
+
+def lockdown_setting(action, key, value=None):
+    """Allowlisted live toggle for Session 1 lockdown gates (before locked dconf)."""
+    if key not in ("disable-show-password", "disable-user-switching"):
+        raise ValueError("unsupported live lockdown key")
+    if action == "set":
+        if value not in ("true", "false"):
+            raise ValueError("invalid lockdown boolean value")
+        call_user("gsettings", "set", "org.gnome.desktop.lockdown", key, value)
+    elif action == "reset":
+        call_user("gsettings", "reset", "org.gnome.desktop.lockdown", key)
+    elif action != "get":
+        raise ValueError("unknown lockdown-setting action")
+    return {"key": key, "value": call_user("gsettings", "get", "org.gnome.desktop.lockdown", key)}
+
+
+def has_multiple_users():
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    reply = bus.call_sync(
+        "org.freedesktop.Accounts",
+        "/org/freedesktop/Accounts",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        GLib.Variant("(ss)", ("org.freedesktop.Accounts", "HasMultipleUsers")),
+        GLib.VariantType.new("(v)"),
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+    return bool(reply.unpack()[0])
+
+
+def switch_user_fixture(action):
+    """Create or retire only the fixed non-login second account for Switch User checks."""
+    def exists():
+        try:
+            pwd.getpwnam(SWITCH_USER_FIXTURE)
+            return True
+        except KeyError:
+            return False
+
+    if action == "start":
+        if not exists():
+            subprocess.run(["useradd", "-m", "-U", "-s", "/bin/bash", SWITCH_USER_FIXTURE],
+                           check=True, capture_output=True, text=True, timeout=30)
+        wait_for(has_multiple_users, 15, "AccountsService HasMultipleUsers did not become true")
+        return {"exists": True, "has_multiple_users": True}
+    if action == "stop":
+        if exists():
+            subprocess.run(["userdel", "-r", SWITCH_USER_FIXTURE],
+                           check=False, capture_output=True, text=True, timeout=30)
+        as_record = pathlib.Path(f"/var/lib/AccountsService/users/{SWITCH_USER_FIXTURE}")
+        as_record.unlink(missing_ok=True)
+        wait_for(lambda: not has_multiple_users(), 15, "AccountsService HasMultipleUsers did not return to false")
+        return {"exists": exists(), "has_multiple_users": False}
+    if action == "status":
+        return {"exists": exists(), "has_multiple_users": has_multiple_users()}
+    raise ValueError("unknown switch-user-fixture action")
+
+
+def user_env_minimal():
+    """Minimal user environment for gsettings/dconf checks (works before session login too)."""
+    return [f"HOME={OWNER.pw_dir}", f"XDG_RUNTIME_DIR={RUNTIME}",
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path={RUNTIME}/bus"]
+
+
+def process_tree(root):
+    """`pid comm state wchan` for ROOT and its descendants, read from /proc
+    while they still run: what a hung fixture command is waiting on."""
+    children = {}
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            children.setdefault(int(fields[1]), []).append(int(entry.name))
+        except (OSError, IndexError, ValueError):
+            continue
+    rows, todo = [], [root]
+    while todo and len(rows) < 12:
+        pid = todo.pop(0)
+        try:
+            comm = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
+            state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            wchan = pathlib.Path(f"/proc/{pid}/wchan").read_text().strip() or "-"
+        except (OSError, IndexError):
+            continue
+        rows.append(f"{pid} {comm} {state} {wchan}")
+        todo.extend(sorted(children.get(pid, [])))
+    return "; ".join(rows)
+
+
+def user_manager_jobs():
+    """Queued jobs of the session owner's systemd user manager (empty when
+    it is idle or gone)."""
+    try:
+        proc = subprocess.run(["systemctl", "--user", "-M", f"{OWNER.pw_name}@", "list-jobs", "--no-legend",
+                               "--no-pager"], capture_output=True, text=True, timeout=5, check=False)
+    except subprocess.TimeoutExpired:
+        return ["list-jobs timed out"]
+    return [line.split()[1] for line in proc.stdout.splitlines() if len(line.split()) > 1]
+
+
+def await_user_manager_idle(timeout=30):
+    """Logging out makes the owner's user manager stop the session's units
+    and restart its D-Bus (gnome-session-restart-dbus.service) while the
+    lifecycle gates are already moving on. Wait, bounded, for its queue to
+    drain so fixture commands do not race that churn; returns what is
+    still queued (empty once idle)."""
+    deadline = time.monotonic() + timeout
+    jobs = user_manager_jobs()
+    while jobs and time.monotonic() < deadline:
+        time.sleep(0.5)
+        jobs = user_manager_jobs()
+    return jobs
+
+
+def call_user_dconf(*command, check=True, timeout=15):
+    """Run COMMAND as the owner. A run that hangs is reported with what its
+    processes were blocked on, then retried once after the owner's user
+    manager is idle: the fixture command hanging is not the observation,
+    its answer is, and a second hang still fails the gate."""
+    argv = ["runuser", "-u", OWNER.pw_name, "--", "env", *user_env_minimal(), *command]
+    hung = []
+    for _attempt in range(2):
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            hung.append(process_tree(proc.pid) or "exited")
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            queued = await_user_manager_idle()
+            if queued:
+                hung.append("user manager still queued " + ",".join(queued[:6]))
+            continue
+        if check and proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    raise RuntimeError(f"{' '.join(command)} hung twice for {timeout}s as {OWNER.pw_name}: " + " | ".join(hung))
+
+
+def dconf_lockdown(action):
+    """Install, verify, or remove an administrator-locked dconf system database."""
+    if action == "install":
+        if not DCONF_BACKUP.exists() and not DCONF_ABSENT.exists():
+            if DCONF_PROFILE.exists():
+                DCONF_BACKUP.write_bytes(DCONF_PROFILE.read_bytes())
+            else:
+                DCONF_ABSENT.write_text("absent\n")
+        source = DCONF_PROFILE if DCONF_PROFILE.exists() else (DCONF_PROFILE_VENDOR if DCONF_PROFILE_VENDOR.exists() else None)
+        prior_lines = []
+        if source is not None:
+            for line in source.read_text().splitlines():
+                if line.startswith("user-db:") or line == "system-db:tuna-vm-lockdown":
+                    continue
+                if line.strip():
+                    prior_lines.append(line)
+        DCONF_PROFILE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        profile_text = "\n".join(["user-db:user", "system-db:tuna-vm-lockdown", *prior_lines]) + "\n"
+        DCONF_PROFILE.write_text(profile_text)
+        os.chmod(DCONF_PROFILE, 0o644)
+        (DCONF_DB_DIR / "locks").mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(DCONF_DB_DIR, 0o755)
+        os.chmod(DCONF_DB_DIR / "locks", 0o755)
+        settings_text = "[org/gnome/desktop/lockdown]\n" + "".join(f"{k}=true\n" for k in LOCKDOWN_KEYS)
+        (DCONF_DB_DIR / "00-lockdown").write_text(settings_text)
+        os.chmod(DCONF_DB_DIR / "00-lockdown", 0o644)
+        locks_text = "".join(f"/org/gnome/desktop/lockdown/{k}\n" for k in LOCKDOWN_KEYS)
+        (DCONF_DB_DIR / "locks" / "00-lockdown").write_text(locks_text)
+        os.chmod(DCONF_DB_DIR / "locks" / "00-lockdown", 0o644)
+        subprocess.run(["dconf", "update"], check=True, capture_output=True, text=True, timeout=30)
+        # Installed straight after V-LOGOUT: let the owner's user manager
+        # finish tearing the old session down before querying as the owner.
+        await_user_manager_idle()
+        return dconf_lockdown("verify")
+    if action == "verify":
+        keys = {}
+        for key in LOCKDOWN_KEYS:
+            writable = call_user_dconf("gsettings", "writable", "org.gnome.desktop.lockdown", key).stdout.strip()
+            value = call_user_dconf("gsettings", "get", "org.gnome.desktop.lockdown", key).stdout.strip()
+            set_proc = call_user_dconf("gsettings", "set", "org.gnome.desktop.lockdown", key, "false", check=False)
+            keys[key] = {"writable": writable == "true", "value": value,
+                         "set_refused": set_proc.returncode != 0,
+                         "set_stderr": (set_proc.stderr or set_proc.stdout).strip()[:200]}
+        return {"keys": keys, "profile_exists": DCONF_PROFILE.exists(), "db_exists": DCONF_DB_FILE.exists()}
+    if action == "remove":
+        shutil.rmtree(DCONF_DB_DIR, ignore_errors=True)
+        DCONF_DB_FILE.unlink(missing_ok=True)
+        if DCONF_BACKUP.exists():
+            DCONF_PROFILE.write_bytes(DCONF_BACKUP.read_bytes())
+            os.chmod(DCONF_PROFILE, 0o644)
+            DCONF_BACKUP.unlink(missing_ok=True)
+        elif DCONF_ABSENT.exists():
+            DCONF_PROFILE.unlink(missing_ok=True)
+            DCONF_ABSENT.unlink(missing_ok=True)
+        subprocess.run(["dconf", "update"], check=True, capture_output=True, text=True, timeout=30)
+        return {"restored": True}
+    raise ValueError("unknown dconf-lockdown action")
+
+
+def user_dir(kind, fallback):
+    try:
+        out = call_user("xdg-user-dir", kind)
+        if out and pathlib.Path(out).is_absolute():
+            return pathlib.Path(out)
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return pathlib.Path(OWNER.pw_dir) / fallback
+
+
+def pipewire_capture_nodes():
+    if shutil.which("pw-dump"):
+        proc = subprocess.run(["runuser", "-u", OWNER.pw_name, "--", "env", *session_env(), "pw-dump", "--no-colors"],
+                              capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode == 0:
+            try:
+                objs = json.loads(proc.stdout)
+                return [o.get("id") for o in objs
+                        if o.get("type") == "PipeWire:Interface:Node"
+                        and ("tuna-screen-cast" in (o.get("info", {}).get("props", {}).get("node.name") or "")
+                             or "tuna-screen-cast" in (o.get("info", {}).get("props", {}).get("media.name") or ""))]
+            except ValueError:
+                pass
+    return []
+
+
+def media_state():
+    shots_dir = user_dir("PICTURES", "Pictures") / "Screenshots"
+    casts_dir = user_dir("VIDEOS", "Videos") / "Screencasts"
+    shots = len(list(shots_dir.glob("Screenshot From *.png"))) if shots_dir.is_dir() else 0
+    casts = len(list(casts_dir.glob("Screencast From *.webm"))) if casts_dir.is_dir() else 0
+    return {"screenshots": shots, "screencasts": casts, "gst_launch": shutil.which("gst-launch-1.0") is not None,
+            "pipewire_capture_nodes": pipewire_capture_nodes(), "scene": scene()}
+
+
+def lockdown_probes():
+    """Exercise D-Bus and portal lockdown refusals as the session user."""
+    def run_gdbus(*args):
+        return subprocess.run(["runuser", "-u", OWNER.pw_name, "--", "env", *session_env(), "gdbus", "call", "--session", *args],
+                              capture_output=True, text=True, timeout=8, check=False)
+
+    lock_proc = run_gdbus("--dest", "org.gnome.ScreenSaver", "--object-path", "/org/gnome/ScreenSaver",
+                          "--method", "org.gnome.ScreenSaver.Lock")
+    can_shutdown = run_gdbus("--dest", "org.gnome.SessionManager", "--object-path", "/org/gnome/SessionManager",
+                             "--method", "org.gnome.SessionManager.CanShutdown")
+    logout_proc = run_gdbus("--dest", "org.gnome.SessionManager", "--object-path", "/org/gnome/SessionManager",
+                            "--method", "org.gnome.SessionManager.Logout", "0")
+    cast_proc = run_gdbus("--dest", "org.gnome.Shell.Screencast", "--object-path", "/org/gnome/Shell/Screencast",
+                          "--method", "org.gnome.Shell.Screencast.Screencast", "Screencasts/Locked %d %t", "@a{sv} {}")
+
+    portal_backend = next((p for p in ("/usr/libexec/xdg-desktop-portal-gnome", "/usr/lib/xdg-desktop-portal-gnome")
+                           if os.access(p, os.X_OK)), None)
+    if not portal_backend:
+        raise RuntimeError("installed xdg-desktop-portal-gnome backend missing")
+    if not IDENTITY_PROBE_SO.is_file():
+        raise RuntimeError("installed tuna-vm-identity-probe.so missing")
+    probe_dir = pathlib.Path(tempfile.mkdtemp(prefix="tuna-vm-portal-probe-"))
+    os.chown(probe_dir, OWNER.pw_uid, OWNER.pw_gid)
+    os.chmod(probe_dir, 0o700)
+    out_txt = probe_dir / "probe.txt"
+    png_path = probe_dir / "locked-portal.png"
+    stopped_unit = False
+    try:
+        def exec_probe():
+            env = [*session_env(),
+                   f"TUNA_PROBE_OUT={out_txt}",
+                   "TUNA_PROBE_NAME=org.freedesktop.impl.portal.desktop.gnome",
+                   "TUNA_PROBE_DEST=org.gnome.Shell.Screenshot",
+                   "TUNA_PROBE_PATH=/org/gnome/Shell/Screenshot",
+                   "TUNA_PROBE_METHOD=org.gnome.Shell.Screenshot.Screenshot",
+                   f"TUNA_PROBE_ARGS=(false, false, '{png_path}')",
+                   f"LD_PRELOAD={IDENTITY_PROBE_SO}"]
+            return subprocess.run(["runuser", "-u", OWNER.pw_name, "--", "env", *env, portal_backend],
+                                  capture_output=True, text=True, timeout=15, check=False)
+
+        probe_proc = exec_probe()
+        if probe_proc.returncode == 3:
+            subprocess.run(["systemctl", "--user", "-M", f"{OWNER.pw_name}@", "stop", "xdg-desktop-portal-gnome.service"],
+                           capture_output=True, text=True, timeout=10, check=False)
+            stopped_unit = True
+            probe_proc = exec_probe()
+        portal_output = out_txt.read_text().strip() if out_txt.is_file() else ""
+        portal_file_created = png_path.exists()
+    finally:
+        if stopped_unit:
+            subprocess.run(["systemctl", "--user", "-M", f"{OWNER.pw_name}@", "start", "xdg-desktop-portal-gnome.service"],
+                           capture_output=True, text=True, timeout=10, check=False)
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+    return {
+        "screensaver_lock": {"rc": lock_proc.returncode, "out": (lock_proc.stdout + lock_proc.stderr).strip()[:300]},
+        "can_shutdown": {"rc": can_shutdown.returncode, "out": (can_shutdown.stdout + can_shutdown.stderr).strip()[:200]},
+        "logout": {"rc": logout_proc.returncode, "out": (logout_proc.stdout + logout_proc.stderr).strip()[:300]},
+        "screencast_dbus": {"rc": cast_proc.returncode, "out": (cast_proc.stdout + cast_proc.stderr).strip()[:300]},
+        "portal_screenshot": {"rc": probe_proc.returncode, "output": portal_output[:300],
+                              "file_created": portal_file_created,
+                              "stderr": probe_proc.stderr.strip()[:200]},
+        "scene": scene(),
+    }
 
 def scale(action, value=None):
     """Read or temporarily set the display scale via DisplayConfig."""
@@ -893,23 +2574,1556 @@ def terminate(pids, what):
     return pids
 
 
+def portal_dir(key):
+    return pathlib.Path(f"/run/tuna-vm-portal-{key}")
+
+
+def portal_urls(address, port):
+    """(NetworkManager check uri, redirect Location) for a server on address:port."""
+    base = f"http://{address}:{port}"
+    return f"{base}/nm-check", f"{base}/portal"
+
+
+def portal_http_server(directory, address):
+    """Build (not run) the V-CAPTIVE-PORTAL HTTP/1.1 server bound to `address`:
+    it redirects /nm-check in 'portal' mode (302 -> /portal) so NetworkManager
+    reports PORTAL and the helper loads /portal, or answers 200 online in
+    'online' mode. NetworkManager binds its probe to the device interface, so
+    `address` must be the guest's own IPv4 address, not loopback."""
+    import http.server
+    import threading
+    import urllib.parse
+
+    mode_path = directory / "mode"
+    log_path = directory / "requests.jsonl"
+    lock = threading.Lock()
+
+    def current_mode():
+        try:
+            return mode_path.read_text().strip() or "portal"
+        except OSError:
+            return "portal"
+
+    def record(row):
+        line = json.dumps({**row, "t": time.monotonic()}, separators=(",", ":")) + "\n"
+        with lock:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, line.encode())
+            finally:
+                os.close(fd)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def handle_probe(self, head_only):
+            parsed = urllib.parse.urlsplit(self.path)
+            port = self.server.server_address[1]
+            mode = current_mode()
+            headers = [("Cache-Control", "no-store"), ("Connection", "close")]
+            body = b""
+            if parsed.path == "/nm-check":
+                if mode == "online":
+                    status = 200
+                    body = b"NetworkManager is online"
+                    headers += [("X-NetworkManager-Status", "online"),
+                                ("Content-Type", "text/plain; charset=utf-8")]
+                else:
+                    status = 302
+                    headers.append(("Location", portal_urls(address, port)[1]))
+            elif parsed.path == "/portal":
+                status = 200
+                body = (b"<!doctype html><html><head><title>Hotspot Login</title></head>"
+                        b"<body><h1>Captive Portal</h1><p>Sign in required</p></body></html>")
+                headers.append(("Content-Type", "text/html; charset=utf-8"))
+            else:
+                status = 404
+                body = b"Not Found"
+                headers.append(("Content-Type", "text/plain; charset=utf-8"))
+            record({"method": "HEAD" if head_only else "GET", "path": parsed.path, "mode": mode,
+                    "status": status, "user_agent": self.headers.get("User-Agent") or ""})
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body and not head_only:
+                self.wfile.write(body)
+            self.close_connection = True
+
+        def do_GET(self):
+            self.handle_probe(False)
+
+        def do_HEAD(self):
+            self.handle_probe(True)
+
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return Server((address, 0), Handler)
+
+
+def portal_server(key):
+    """Run the V-CAPTIVE-PORTAL server on the address `portal start` recorded."""
+    import threading
+
+    signal.alarm(300)
+    directory = portal_dir(key)
+    address = (directory / "address").read_text().strip()
+    srv = portal_http_server(directory, address)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ready = directory / "ready.json"
+    tmp = directory / "ready.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"port": port, "address": address, "pid": os.getpid()}, stream)
+    tmp.replace(ready)
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    while True:
+        signal.pause()
+
+
+def portal_session(operation, arg=None):
+    """Session user: inspect or close org.gnome.Shell.PortalHelper on the session bus."""
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    if operation == "activatable":
+        names = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                              "ListActivatableNames", None, GLib.VariantType("(as)"),
+                              Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        return {"activatable": PORTAL_HELPER_NAME in names}
+    owned = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                          "NameHasOwner", GLib.Variant("(s)", (PORTAL_HELPER_NAME,)),
+                          GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    if operation == "pid":
+        if not owned:
+            return {"pid": None}
+        pid = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                            "GetConnectionUnixProcessID", GLib.Variant("(s)", (PORTAL_HELPER_NAME,)),
+                            GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+        return {"pid": int(pid)}
+    if operation == "close":
+        if not owned or not arg:
+            return {"closed": False}
+        bus.call_sync(PORTAL_HELPER_NAME, PORTAL_HELPER_PATH, PORTAL_HELPER_NAME,
+                      "Close", GLib.Variant("(o)", (arg,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+        return {"closed": True}
+    raise ValueError("unknown portal-session operation")
+
+
+def nm_system_bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def nm_props(bus, path=NM_PATH, iface=NM_BUS):
+    from gi.repository import Gio, GLib
+    return bus.call_sync(NM_BUS, path, "org.freedesktop.DBus.Properties", "GetAll",
+                         GLib.Variant("(s)", (iface,)), GLib.VariantType("(a{sv})"),
+                         Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+
+
+def nm_set_check_enabled(bus, enabled):
+    from gi.repository import Gio, GLib
+    bus.call_sync(NM_BUS, NM_PATH, "org.freedesktop.DBus.Properties", "Set",
+                  GLib.Variant("(ssv)", (NM_BUS, "ConnectivityCheckEnabled", GLib.Variant("b", bool(enabled)))),
+                  None, Gio.DBusCallFlags.NONE, 5000, None)
+
+
+def nm_reload(bus):
+    from gi.repository import Gio, GLib
+    bus.call_sync(NM_BUS, NM_PATH, NM_BUS, "Reload", GLib.Variant("(u)", (1,)),
+                  None, Gio.DBusCallFlags.NONE, 10000, None)
+
+
+def nm_check_connectivity(bus):
+    from gi.repository import Gio, GLib
+    return int(bus.call_sync(NM_BUS, NM_PATH, NM_BUS, "CheckConnectivity", None,
+                             GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 15000, None).unpack()[0])
+
+
+def nm_activate(bus, connection, device):
+    from gi.repository import Gio, GLib
+    bus.call_sync(NM_BUS, NM_PATH, NM_BUS, "ActivateConnection", GLib.Variant("(ooo)", (connection, device, "/")),
+                  None, Gio.DBusCallFlags.NONE, 10000, None)
+
+
+def nm_main_connection(bus):
+    props = nm_props(bus)
+    path = props.get("PrimaryConnection") or "/"
+    if path == "/":
+        path = props.get("ActivatingConnection") or "/"
+    if path == "/":
+        return None
+    active = nm_props(bus, path=path, iface=NM_ACTIVE_IFACE)
+    return {"path": str(path), "id": str(active.get("Id") or ""), "state": int(active.get("State") or 0)}
+
+
+def nm_primary_ipv4(bus, active_path):
+    """First IPv4 address of an active connection (Ip4Config AddressData[0])."""
+    config = nm_props(bus, path=active_path, iface=NM_ACTIVE_IFACE).get("Ip4Config") or "/"
+    if config == "/":
+        raise RuntimeError(f"active connection {active_path} has no IPv4 configuration")
+    addresses = nm_props(bus, path=config, iface="org.freedesktop.NetworkManager.IP4Config").get("AddressData") or []
+    if not addresses or not addresses[0].get("address"):
+        raise RuntimeError(f"active connection {active_path} has no IPv4 address")
+    return str(addresses[0]["address"])
+
+
+def portal_diagnostics(bus, key, uri=""):
+    """One line describing what NetworkManager and the server saw, for failures."""
+    try:
+        props = nm_props(bus)
+        seen = (f"Connectivity={props.get('Connectivity')} ConnectivityCheckUri={props.get('ConnectivityCheckUri')!r} "
+                f"ConnectivityCheckAvailable={props.get('ConnectivityCheckAvailable')}")
+    except Exception as error:
+        seen = f"NetworkManager properties unreadable: {error}"
+    return f"{seen} uri_written={uri!r} requests={json.dumps(portal_requests(key))[:400]}"
+
+
+def portal_requests(key):
+    log_path = portal_dir(key) / "requests.jsonl"
+    if not log_path.exists():
+        return []
+    return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+
+
+def portal_write(path, content, mode=0o600):
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(content)
+    tmp.replace(path)
+
+
+def portal(action, key):
+    """Drive NetworkManager against a local redirecting HTTP server for V-CAPTIVE-PORTAL."""
+    directory = portal_dir(key)
+    bus = nm_system_bus()
+    if action == "start":
+        if directory.exists():
+            raise RuntimeError("captive portal state directory already exists")
+        if NM_CONF_FILE.exists():
+            raise RuntimeError(f"{NM_CONF_FILE} already exists")
+        if not json.loads(call_user(sys.executable, SELF, "--portal-session", "activatable")).get("activatable"):
+            raise RuntimeError(f"{PORTAL_HELPER_NAME} is not activatable on the session bus")
+        conn = wait_for(lambda: (lambda c: c if c and c["state"] == 2 else None)(nm_main_connection(bus)), 10,
+                        "NetworkManager has no activated primary connection")
+        props = nm_props(bus)
+        orig_enabled = bool(props.get("ConnectivityCheckEnabled"))
+        orig_connectivity = int(props.get("Connectivity") or 0)
+        if orig_connectivity == 2:
+            raise RuntimeError("NetworkManager Connectivity is already PORTAL (2) before the gate")
+        nm_run_existed = NM_CONF_DIR.parent.exists()
+        conf_dir_existed = NM_CONF_DIR.exists()
+        address = nm_primary_ipv4(bus, conn["path"])
+        directory.mkdir(mode=0o700)
+        uri = ""
+        server_proc = None
+        try:
+            portal_write(directory / "address", address)
+            portal_write(directory / "orig.json", json.dumps({
+                "orig_enabled": orig_enabled,
+                "orig_connectivity": orig_connectivity,
+                "nm_run_existed": nm_run_existed,
+                "conf_dir_existed": conf_dir_existed,
+                "connection_path": conn["path"],
+                "connection_id": conn["id"],
+            }))
+            portal_write(directory / "mode", "portal")
+            with open(directory / "server.log", "w") as stderr:
+                server_proc = subprocess.Popen([sys.executable, SELF, "--portal-server", key],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=stderr, start_new_session=True)
+            ready = wait_for(lambda: json.loads((directory / "ready.json").read_text())
+                             if (directory / "ready.json").exists() else None, 10,
+                             "captive-portal HTTP server did not become ready")
+            port = int(ready["port"])
+            uri = portal_urls(address, port)[0]
+            NM_CONF_DIR.mkdir(parents=True, exist_ok=True)
+            portal_write(NM_CONF_FILE, (
+                "[connectivity]\n"
+                "enabled=true\n"
+                f"uri={uri}\n"
+                "response=NetworkManager is online\n"
+                "interval=5\n"
+            ), mode=0o644)
+            nm_reload(bus)
+            wait_for(lambda: (lambda p: p.get("ConnectivityCheckAvailable") is True
+                              and p.get("ConnectivityCheckUri") == uri)(nm_props(bus)), 10,
+                     f"NetworkManager did not reload ConnectivityCheckUri={uri}: " + portal_diagnostics(bus, key, uri))
+            if not nm_props(bus).get("ConnectivityCheckEnabled"):
+                nm_set_check_enabled(bus, True)
+                wait_for(lambda: nm_props(bus).get("ConnectivityCheckEnabled") is True, 5,
+                         "NetworkManager did not enable ConnectivityCheckEnabled")
+            checked = nm_check_connectivity(bus)
+            wait_for(lambda: int(nm_props(bus).get("Connectivity") or 0) == 2
+                     and any(r.get("path") == "/nm-check" and r.get("status") == 302
+                             for r in portal_requests(key)), 15,
+                     "NetworkManager did not reach PORTAL (2) from the redirecting HTTP server: "
+                     + portal_diagnostics(bus, key, uri))
+            return {
+                "port": port,
+                "address": address,
+                "uri": uri,
+                "connection_path": conn["path"],
+                "connection_id": conn["id"],
+                "connectivity": 2,
+                "checked": checked,
+                "original_enabled": orig_enabled,
+                "original_connectivity": orig_connectivity,
+                "requests": portal_requests(key),
+            }
+        except Exception:
+            # Reap our own child first: an unwaited child stays a zombie in /proc,
+            # which would make portal stop wait out terminate() and then raise.
+            if server_proc is not None and server_proc.poll() is None:
+                server_proc.terminate()
+                try:
+                    server_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server_proc.kill()
+                    server_proc.wait()
+            try:
+                portal("stop", key)
+            except Exception:
+                pass
+            raise
+    if action == "status":
+        return {
+            "connectivity": int(nm_props(bus).get("Connectivity") or 0),
+            "uri": str(nm_props(bus).get("ConnectivityCheckUri") or ""),
+            "requests": portal_requests(key),
+            "scene": scene(),
+        }
+    if action == "online":
+        if not directory.exists():
+            raise RuntimeError("captive portal state directory does not exist")
+        portal_write(directory / "mode", "online")
+        checked = nm_check_connectivity(bus)
+        wait_for(lambda: int(nm_props(bus).get("Connectivity") or 0) == 4, 15,
+                 "NetworkManager did not return to FULL (4) connectivity: " + portal_diagnostics(bus, key))
+        return {"connectivity": 4, "checked": checked, "requests": portal_requests(key)}
+    if action == "stop":
+        orig = None
+        if (directory / "orig.json").exists():
+            orig = json.loads((directory / "orig.json").read_text())
+        NM_CONF_FILE.unlink(missing_ok=True)
+        if orig is not None:
+            if not orig.get("conf_dir_existed") and NM_CONF_DIR.exists():
+                try:
+                    NM_CONF_DIR.rmdir()
+                except OSError:
+                    pass
+            if not orig.get("nm_run_existed") and NM_CONF_DIR.parent.exists():
+                try:
+                    NM_CONF_DIR.parent.rmdir()
+                except OSError:
+                    pass
+            try:
+                nm_set_check_enabled(bus, orig["orig_enabled"])
+            except Exception:
+                pass
+            try:
+                nm_reload(bus)
+            except Exception:
+                pass
+            if orig.get("orig_enabled"):
+                try:
+                    nm_check_connectivity(bus)
+                except Exception:
+                    pass
+            try:
+                call_user(sys.executable, SELF, "--portal-session", "close", orig["connection_path"])
+            except Exception:
+                pass
+        stopped = []
+        try:
+            pid = json.loads(call_user(sys.executable, SELF, "--portal-session", "pid")).get("pid")
+            if pid and pathlib.Path(f"/proc/{pid}").exists():
+                stopped += terminate([int(pid)], "portal helper")
+        except Exception:
+            pass
+        if (directory / "ready.json").exists():
+            try:
+                srv_pid = int(json.loads((directory / "ready.json").read_text())["pid"])
+                if pathlib.Path(f"/proc/{srv_pid}").exists():
+                    stopped += terminate([srv_pid], "portal HTTP server")
+            except Exception:
+                pass
+        for proc in pathlib.Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                cmdline = (proc / "cmdline").read_bytes().split(b"\0")
+                if b"--portal-server" in cmdline and key.encode() in cmdline:
+                    stopped += terminate([int(proc.name)], "portal HTTP server")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        wait_for(lambda: not any(w.get("app_id") == PORTAL_HELPER_NAME for w in scene()["windows"] or []), 10,
+                 f"{PORTAL_HELPER_NAME} window remains after stop")
+        shutil.rmtree(directory, ignore_errors=True)
+        return {"stopped": stopped, "restored": orig is not None}
+    raise ValueError("unknown portal action")
+
+
+# ---- V-SOUND-FEEDBACK ------------------------------------------------------
+
+def sound_dir(key):
+    return pathlib.Path(f"/run/tuna-vm-sound-{key}")
+
+
+def sound_pcm(key):
+    return RUNTIME / f"tuna-vm-gates-sound-{key}.pcm"
+
+
+def pw_objects():
+    return json.loads(call_user("pw-dump", "--no-colors", timeout=10))
+
+
+def default_sinks(objects):
+    """The default sink names in PipeWire's metadata, and the Audio/Sink nodes so named."""
+    values = [entry["value"] for obj in objects if (obj.get("props") or {}).get("metadata.name") == "default"
+              for entry in obj.get("metadata") or []
+              if entry.get("subject") == 0 and entry.get("key") == "default.audio.sink"]
+    names = [(json.loads(value) if isinstance(value, str) else value)["name"] for value in values]
+    nodes = [obj for obj in objects for props in [(obj.get("info") or {}).get("props") or {}]
+             if props.get("media.class") == "Audio/Sink" and props.get("node.name") in names]
+    return names, nodes
+
+
+def one_sink(objects):
+    names, nodes = default_sinks(objects)
+    if len(names) != 1 or len(nodes) != 1:
+        raise RuntimeError(f"default sinks {names} name {len(nodes)} Audio/Sink nodes, not one")
+    return nodes[0]
+
+
+def playing_streams(objects):
+    """Output streams PipeWire is running now (an idle, connected client is not playing)."""
+    keys = ("node.name", "media.name", "application.name", "application.process.id", "application.process.binary")
+    return [{"id": obj["id"], **{key: props[key] for key in keys if key in props}}
+            for obj in objects for info in [obj.get("info") or {}] for props in [info.get("props") or {}]
+            if props.get("media.class") == "Stream/Output/Audio" and info.get("state") == "running"]
+
+
+def recorder_linked(objects, name, sink):
+    recorders = [obj["id"] for obj in objects if ((obj.get("info") or {}).get("props") or {}).get("node.name") == name]
+    return len(recorders) == 1 and any(
+        obj.get("type") == "PipeWire:Interface:Link" and obj["info"].get("input-node-id") == recorders[0]
+        and obj["info"].get("output-node-id") == sink for obj in objects)
+
+
+def pcm_levels(data):
+    """Peak and RMS of signed 16-bit little-endian samples; the audio itself never leaves the guest."""
+    samples = array.array("h", data[:len(data) // 2 * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    count = len(samples)
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "peak": max((abs(value) for value in samples), default=0),
+            "rms": round((sum(value * value for value in samples) / count) ** 0.5, 2) if count else 0}
+
+
+def sound_module():
+    """The GTK3 module file of the installed libcanberra, as GTK_MODULES resolves it."""
+    listed = subprocess.run(["pacman", "-Ql", "libcanberra"], capture_output=True, text=True, timeout=15,
+                            check=True).stdout.splitlines()
+    paths = [pathlib.Path(line.split(" ", 1)[1]) for line in listed
+             if line.endswith("/libcanberra-gtk-module.so") and "/gtk-3.0/" in line]
+    if len(paths) != 1:
+        raise RuntimeError(f"libcanberra owns {len(paths)} GTK3 modules, not one")
+    return {"path": str(paths[0]), "realpath": str(paths[0].resolve(strict=True)),
+            "sha256": hashlib.sha256(paths[0].read_bytes()).hexdigest()}
+
+
+def module_maps(maps, module):
+    """The files named like the module (its link or its target) in a /proc/PID/maps text."""
+    names = {pathlib.Path(module[key]).name for key in ("path", "realpath")}
+    files = {fields[5] for fields in (line.split(None, 5) for line in maps.splitlines()) if len(fields) == 6}
+    return sorted(path for path in files if pathlib.Path(path.removesuffix(" (deleted)")).name in names)
+
+
+def sink_receipt(node):
+    """The sink's identity: PipeWire's own properties and the kernel driver of its card."""
+    props = node["info"]["props"]
+    keys = ("node.name", "node.description", "factory.name", "device.api", "api.alsa.path", "api.alsa.pcm.card",
+            "alsa.card", "alsa.card_name", "alsa.driver_name")
+    card = props.get("api.alsa.pcm.card", props.get("alsa.card"))
+    driver = pathlib.Path(f"/sys/class/sound/card{card}/device/driver")
+    return {"id": node["id"], **{key: props[key] for key in keys if key in props},
+            "kernel_driver": driver.resolve().name if driver.exists() else None}
+
+
+def sound_identity():
+    packages = {}
+    for name in SOUND_PACKAGES:
+        found = subprocess.run(["pacman", "-Q", name], capture_output=True, text=True, timeout=15, check=False)
+        packages[name] = found.stdout.split()[1] if found.returncode == 0 else None
+    names, nodes = default_sinks(pw_objects())
+    return {"packages": packages, "module": sound_module(),
+            # The installed version is the one the image shipped, before the fixture layer.
+            "libcanberra_shipped": f"libcanberra {packages['libcanberra']}" in SHIPPED_PACKAGES.read_text().splitlines(),
+            "sink": {"defaults": names, "sinks": [sink_receipt(node) for node in nodes]}}
+
+
+def sound_command(key, module_case, backend, module):
+    """The client's argv. The control is the same argv in a private mount
+    namespace whose module directory is an empty one: the image's files and
+    every other process keep theirs."""
+    display = []
+    if backend == "x11":
+        current = scene()
+        if not current["x11_ready"] or not re.fullmatch(r":[0-9]{1,5}", str(current["x11_display"])):
+            raise RuntimeError("Xwayland is not ready")
+        display = [f"DISPLAY={current['x11_display']}", "GDK_BACKEND=x11"]
+    client = ["runuser", "-u", OWNER.pw_name, "--", "env", *session_env(), *display,
+              "GTK_MODULES=canberra-gtk-module", sys.executable, SELF, "--sound-client", key]
+    if module_case == "present":
+        return client
+    return ["unshare", "--mount", "--propagation", "private", "sh", "-c",
+            'mount --bind "$1" "$2" && shift 2 && exec "$@"', "sh",
+            str(sound_dir(key) / "empty"), str(pathlib.Path(module["path"]).parent), *client]
+
+
+def sound_client_pids(key):
+    pids = []
+    for pid in user_pids(key):
+        try:
+            if b"--sound-client" in pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+                pids.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return pids
+
+
+def set_sink_volume(level, muted):
+    call_user("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{level:.6f}", timeout=5)
+    call_user("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0", timeout=5)
+
+
+def sound_release(key, processes=()):
+    """Retire the client, its dialog and the recorder, restore the sink and
+    remove the files. Every step runs; returns what failed. Bounded by 45 s."""
+    errors = []
+
+    def retire(find, what):
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            for pid in find():
+                try:
+                    os.kill(pid, number)
+                except ProcessLookupError:
+                    pass
+            try:
+                return wait_for(lambda: not find(), 4, f"{what} did not exit")
+            except RuntimeError:
+                if number == signal.SIGKILL:
+                    raise
+
+    def reap():
+        for process in processes:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    def restore():
+        saved = sound_dir(key) / "volume.json"
+        if saved.exists():
+            volume = json.loads(saved.read_text())
+            set_sink_volume(volume["level"], volume["muted"])
+
+    def remove():
+        state_path("sound", key).unlink(missing_ok=True)
+        sound_pcm(key).unlink(missing_ok=True)
+        if sound_dir(key).exists():
+            shutil.rmtree(sound_dir(key))
+    for step in (lambda: retire(lambda: sound_client_pids(key), "sound client"),
+                 lambda: retire(lambda: user_pids(str(sound_pcm(key))), "sound recorder"), reap, restore, remove,
+                 lambda: wait_for(lambda: not sound_windows(key), 5, "the sound dialog remains")):
+        try:
+            step()
+        except Exception as error:
+            errors.append(f"{type(error).__name__}: {error}"[:200])
+    return {"errors": errors}
+
+
+def sound_windows(key):
+    return [w for w in scene()["windows"] or [] if w.get("app_id") == app_id("sound", key)]
+
+
+def sound_prepare(key):
+    """The default sink at full level, its volume saved for sound_release."""
+    pcm, directory = sound_pcm(key), sound_dir(key)
+    if state_path("sound", key).exists() or pcm.exists() or directory.exists():
+        raise RuntimeError("a sound case already exists")
+    sink = one_sink(pw_objects())
+    volume = sink["info"]["params"]["Props"][0]
+    levels = volume["channelVolumes"]
+    if max(levels) - min(levels) > 1e-4:
+        raise RuntimeError("the sink's channels are unbalanced; wpctl could not restore them")
+    directory.mkdir(mode=0o700)
+    (directory / "volume.json").write_text(json.dumps(
+        {"level": levels[0] ** (1 / 3), "muted": bool(volume.get("mute", False))}))  # wpctl's cubic scale
+    set_sink_volume(1.0, False)
+    return sink
+
+
+def sound_record(key, sink, seconds, spawn):
+    """A recorder of `seconds` of the sink's monitor, linked and running."""
+    pcm, name, samples = sound_pcm(key), f"tuna-vm-sound-{key}", SOUND_RATE * seconds
+    os.close(os.open(pcm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    os.chown(pcm, OWNER.pw_uid, OWNER.pw_gid)
+    recorder = spawn(["runuser", "-u", OWNER.pw_name, "--", "env", *session_env(), "pw-record",
+                      f"--target={sink['info']['props']['node.name']}",
+                      "--properties=" + json.dumps({"stream.capture.sink": True, "node.name": name}),
+                      "--raw", "--format=s16", f"--rate={SOUND_RATE}", "--channels=1",
+                      f"--sample-count={samples}", str(pcm)])
+    wait_for(lambda: recorder_linked(pw_objects(), name, sink["id"]), 6, "the recorder never linked to the sink")
+    return recorder
+
+
+def stop_recorder(key):
+    """A recorder still at work flushes its file when asked to stop."""
+    for pid in user_pids(str(sound_pcm(key))):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def sound_levels(key, seconds):
+    samples = SOUND_RATE * seconds
+    with os.fdopen(os.open(sound_pcm(key), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        data = stream.read(samples * 4)
+    return {**pcm_levels(data), "expected_bytes": samples * 2}
+
+
+def sound_capture(key, module_case, backend, processes):
+    module = sound_module()
+    state, pcm = state_path("sound", key), sound_pcm(key)
+    sink = sound_prepare(key)
+    (sound_dir(key) / "empty").mkdir(mode=0o755)
+
+    def spawn(argv):
+        processes.append(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, start_new_session=True))
+        return processes[-1]
+    client_process = spawn(sound_command(key, module_case, backend, module))
+
+    def client_ready():
+        if client_process.poll() is not None:
+            raise RuntimeError(f"the sound client exited with {client_process.returncode}")
+        return state.exists() and owned_json(state)
+    client = wait_for(client_ready, 20, "the GTK3 sound client never started")
+    if client["pid"] not in sound_client_pids(key):
+        raise RuntimeError("the sound client's pid is not its own process")
+    wait_for(lambda: not playing_streams(pw_objects()), 5, "another output stream is already playing")
+
+    samples = SOUND_RATE * SOUND_SECONDS
+    recorder = sound_record(key, sink, SOUND_SECONDS, spawn)
+    os.kill(client["pid"], signal.SIGUSR1)
+    windows, shown, streams = [], False, {}
+    deadline = time.monotonic() + SOUND_SECONDS + 4
+    while recorder.poll() is None and pcm.stat().st_size < samples * 2 and time.monotonic() < deadline:
+        for stream in playing_streams(pw_objects()):
+            streams.setdefault(stream["id"], stream)
+        if not shown:
+            windows = sound_windows(key)
+            shown = len(windows) == 1 and owned_json(state)["mapped"]
+        time.sleep(0.1)
+    maps = module_maps(pathlib.Path(f"/proc/{client['pid']}/maps").read_text(), module)
+    stop_recorder(key)
+    recorder.wait(timeout=5)
+    return {"module": module_case, "backend": backend, "display": client["display"], "client_pid": client["pid"],
+            "settings": client["settings"], "module_maps": maps, "shown": shown, "windows": windows,
+            "sink": sink["info"]["props"]["node.name"],
+            "streams": list(streams.values()), "pcm": sound_levels(key, SOUND_SECONDS)}
+
+
+def sound_output():
+    """What V-NOTIFY-SOUND requires of the output before it listens: the default
+    sink, its device's active profile and channel levels, and any USB card."""
+    objects = pw_objects()
+    node = one_sink(objects)
+    props = node["info"]["props"]
+    profiles = [entry.get("name") for obj in objects if str(obj["id"]) == str(props.get("device.id"))
+                for entry in ((obj.get("info") or {}).get("params") or {}).get("Profile") or []]
+    card = usb_card(objects)
+    return {"sink": {"defaults": [props["node.name"]], "sinks": [sink_receipt(node)]},
+            "profile": profiles[0] if len(profiles) == 1 else None,
+            "channels": node["info"]["params"]["Props"][0]["channelVolumes"],
+            "usb_card": card["info"]["props"].get("device.description", card["id"]) if card else None}
+
+
+def sound_listen(key):
+    """Start one capture of the default sink and return while it runs: the
+    lane's next calls send the notification and watch its banner."""
+    try:
+        sink = sound_prepare(key)
+        wait_for(lambda: not playing_streams(pw_objects()), 10, "another output stream is already playing")
+        sound_record(key, sink, NOTIFY_SOUND_SECONDS, lambda argv: subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True))
+        (sound_dir(key) / "listening.json").write_text(json.dumps(
+            {"sink": sink["info"]["props"]["node.name"], "since": time.monotonic()}))
+    except Exception:
+        sound_release(key)
+        raise
+    return {"sink": sink["info"]["props"]["node.name"], "seconds": NOTIFY_SOUND_SECONDS}
+
+
+def sound_heard(key):
+    """What the monitor heard over sound_listen's capture, which this ends and
+    cleans up after."""
+    try:
+        listening = json.loads((sound_dir(key) / "listening.json").read_text())
+        deadline = time.monotonic() + NOTIFY_SOUND_SECONDS + 4
+        while user_pids(str(sound_pcm(key))) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        stop_recorder(key)
+        wait_for(lambda: not user_pids(str(sound_pcm(key))), 5, "the recorder did not exit")
+        result = {"sink": listening["sink"], "pcm": sound_levels(key, NOTIFY_SOUND_SECONDS)}
+    finally:
+        released = sound_release(key)
+    if released["errors"]:
+        raise RuntimeError("; ".join(released["errors"]))
+    return result
+
+
+def sound(action, key, *args):
+    """V-SOUND-FEEDBACK: the image's libcanberra GTK3 module, and what the
+    default sink's monitor hears of one dialog with and without it."""
+    if action == "identity":
+        return sound_identity()
+    if action == "output":
+        return sound_output()
+    if action == "listen":
+        return sound_listen(key)
+    if action == "heard":
+        return sound_heard(key)
+    if action == "stop":
+        return sound_release(key)
+    if action != "play":
+        raise ValueError("unknown sound action")
+    module_case, backend = args
+    if module_case not in ("present", "absent") or backend not in ("wayland", "x11"):
+        raise ValueError("invalid sound case")
+    processes, failure = [], None
+
+    def expired(*_):
+        raise TimeoutError(f"the sound case exceeded {SOUND_CASE_SECONDS} s")
+    # One bound over every wait above, so that this action always ends, cleaned
+    # up, before the lane's own guest-agent timeout.
+    signal.signal(signal.SIGALRM, expired)
+    signal.alarm(SOUND_CASE_SECONDS)
+    try:
+        result = sound_capture(key, module_case, backend, processes)
+    except Exception as error:
+        failure = f"{type(error).__name__}: {error}"
+    finally:
+        signal.alarm(0)
+        released = sound_release(key, processes)
+    problems = ([failure] if failure else []) + released["errors"]
+    if problems:
+        raise RuntimeError("; ".join(problems))
+    return result
+
+
+# ---- V-SOUND-PROFILE -------------------------------------------------------
+
+def metadata_name(objects, key):
+    """The node name in one entry of PipeWire's default metadata, or None."""
+    for obj in objects:
+        if (obj.get("props") or {}).get("metadata.name") == "default":
+            for entry in obj.get("metadata") or []:
+                if entry.get("subject") == 0 and entry.get("key") == key:
+                    value = entry["value"]
+                    return (json.loads(value) if isinstance(value, str) else value)["name"]
+    return None
+
+
+def usb_card(objects):
+    cards = [obj for obj in objects for props in [(obj.get("info") or {}).get("props") or {}]
+             if props.get("media.class") == "Audio/Device" and props.get("device.bus") == "usb"]
+    if len(cards) > 1:
+        raise RuntimeError(f"{len(cards)} USB sound cards, not one")
+    return cards[0] if cards else None
+
+
+def profile_reading(objects):
+    """The USB card's profiles, the default output, and every output under the
+    name the shell's menu gives it (audio_state.rs AudioState::ports)."""
+    default, card, outputs, default_device = metadata_name(objects, "default.audio.sink"), usb_card(objects), [], None
+    devices = {obj["id"]: (obj.get("info") or {}).get("params") or {} for obj in objects}
+    for obj in objects:
+        props = (obj.get("info") or {}).get("props") or {}
+        if props.get("media.class") != "Audio/Sink":
+            continue
+        device, port = (int(props[key]) if key in props else None for key in ("device.id", "card.profile.device"))
+        if props.get("node.name") == default:
+            default_device = device
+        name = props.get("node.description") or props.get("node.nick") or "Audio Output"
+        routes = [route for route in devices.get(device, {}).get("EnumRoute") or []
+                  if route.get("direction") == "Output" and route.get("available") != "no"
+                  and port in (route.get("devices") or [])]
+        outputs += [f"{route.get('description') or route.get('name')} \u2013 {name}" for route in routes] or [name]
+    result = {"card": None, "default": default, "default_device": default_device, "outputs": outputs,
+              "configured": metadata_name(objects, "default.configured.audio.sink")}
+    if card is not None:
+        def named(entry):
+            return {"name": entry["name"], "description": entry["description"]}
+        params = card["info"].get("params") or {}
+        active = params.get("Profile") or []
+        result["card"] = {"id": card["id"], "name": card["info"]["props"]["device.name"],
+                          "active": named(active[0]) if active else None,
+                          "profiles": [named(entry) for entry in params.get("EnumProfile") or []]}
+    return result
+
+
+def stored_profile(text, card):
+    """The profile WirePlumber's default-profile state file keeps for a card."""
+    for line in text.splitlines():
+        name, found, value = line.partition("=")
+        if found and name == card:
+            return value
+    return None
+
+
+def profile_stored(card):
+    """stored_profile from the session user's own state file, or None."""
+    state = pathlib.Path(OWNER.pw_dir) / ".local/state/wireplumber/default-profile"
+    return stored_profile(state.read_text(), card) if state.exists() else None
+
+
+def profile_read():
+    reading = profile_reading(pw_objects())
+    reading["stored"] = profile_stored(reading["card"]["name"]) if reading["card"] else None
+    return reading
+
+
+def profile_ready():
+    """A reading once the card runs a profile that has an output, or None."""
+    reading = profile_read()
+    card = reading["card"]
+    return reading if card and card["active"] and card["active"]["name"].startswith("output:") else None
+
+
+def settings_pid():
+    pids = owned_processes("gnome-control-center")
+    if len(pids) != 1:
+        raise RuntimeError(f"{len(pids)} Settings processes, not one")
+    return pids[0]
+
+
+def settings_log(key):
+    return pathlib.Path(f"/run/tuna-vm-settings-{key}.log")
+
+
+def start_settings(key, panel):
+    if owned_processes("gnome-control-center"):
+        raise RuntimeError("Settings is already running")
+    # Settings refuses to start unless the desktop is GNOME.
+    spawn_user("XDG_CURRENT_DESKTOP=Tuna:GNOME", "gnome-control-center", panel, log=str(settings_log(key)))
+    wait_for(lambda: owned_processes("gnome-control-center"), 20, "Settings did not start")
+    return {"pid": settings_pid()}
+
+
+def tail_lines(text, count=15, width=200):
+    return [line[:width] for line in text.splitlines()[-count:]]
+
+
+def journal_lines(since, *matches, width=200):
+    """The end of the journal's `matches` from `since` on, or of this boot's."""
+    start = "--boot" if since is None else f"--since=@{since}"
+    return tail_lines(subprocess.run(
+        ["journalctl", "--quiet", "--no-pager", "--output=short-precise", start, "--lines=15",
+         *matches], capture_output=True, text=True, timeout=20, check=True).stdout, width=width)
+
+
+def audio_journal(since=None):
+    """The end of the session user's audio services' journal from `since` on,
+    or of this boot's."""
+    units = [f"_SYSTEMD_USER_UNIT={name}.service" for name in ("wireplumber", "pipewire", "pipewire-pulse")]
+    return journal_lines(since, f"_UID={OWNER.pw_uid}", *units)
+
+
+def profile_control(name):
+    """Set a profile of the USB card without Settings, and read what stayed.
+    wpctl's own failure is part of the answer."""
+    card, error = usb_card(pw_objects()), None
+    if card is None:
+        raise RuntimeError("the USB sound card is gone")
+    index = next(entry["index"] for entry in card["info"]["params"]["EnumProfile"] if entry["name"] == name)
+    before = profile_read()["card"]["active"]["name"]
+    try:
+        call_user("wpctl", "set-profile", str(card["id"]), str(index), timeout=5)
+    except subprocess.CalledProcessError as failed:
+        error = " ".join(tail_lines(failed.stderr or str(failed), 2))
+    time.sleep(4)  # long enough for WirePlumber to put another profile back
+    now = profile_read()
+    return {"device": card["id"], "index": index, "before": before, "error": error,
+            "active": ((now["card"] or {}).get("active") or {}).get("name"), "stored": now["stored"]}
+
+
+def profile(action, key, *args):
+    """V-SOUND-PROFILE: the hotplugged USB card, stock Settings beside it, and
+    the default output put back afterwards. `settings-log`, `journal` and
+    `control` only explain a profile that did not change; `stored` (by card
+    name, plugged in or not) and `boot-journal` do so after a reboot, without
+    `attach`. Waits stay below the lane's own guest-agent timeouts."""
+    saved = pathlib.Path(f"/run/tuna-vm-profile-{key}.json")
+    if action == "settings-log":
+        return {"lines": tail_lines(settings_log(key).read_text(errors="replace"))}
+    if action == "journal":
+        return {"lines": audio_journal(json.loads(saved.read_text())["since"])}
+    if action == "boot-journal":
+        return {"lines": audio_journal()}
+    if action == "stored":
+        return {"stored": profile_stored(*args)}
+    if action == "control":
+        return profile_control(*args)
+    if action == "read":
+        return profile_read()
+    if action == "await":
+        return wait_for(profile_ready, 30, "the USB sound card never came up in PipeWire")
+    if action == "attach":
+        since = int(time.time()) - 5  # the lane plugged the card in just before this call
+        reading = wait_for(profile_ready, 30, "the USB sound card never came up in PipeWire")
+        saved.write_text(json.dumps({"configured": reading["configured"], "since": since}))
+
+        def card_sinks():
+            return [obj["id"] for obj in pw_objects() for props in [(obj.get("info") or {}).get("props") or {}]
+                    if props.get("media.class") == "Audio/Sink"
+                    and str(props.get("device.id")) == str(reading["card"]["id"])]
+        sinks = wait_for(card_sinks, 10, "the USB sound card has no output node")
+        # The baseline only: the profile itself is changed in Settings.
+        call_user("wpctl", "set-default", str(sinks[0]), timeout=5)
+
+        def selected():
+            now = profile_read()
+            return now if now["card"] and now["default_device"] == now["card"]["id"] else None
+        return wait_for(selected, 10, "the USB sound card never became the default output")
+    if action == "settings":
+        return start_settings(key, "sound")
+    if action == "tree":
+        return json.loads(call_user(sys.executable, SELF, "--a11y-dump-all", str(settings_pid()), timeout=40))
+    if action != "release":
+        raise ValueError("unknown profile action")
+    stopped = terminate(owned_processes("gnome-control-center"), "Settings") if saved.exists() else []
+    wait_for(lambda: usb_card(pw_objects()) is None, 15, "the USB sound card is still present")
+    if saved.exists():
+        configured, name = json.loads(saved.read_text())["configured"], "default.configured.audio.sink"
+        if configured is None:
+            call_user("pw-metadata", "-d", "0", name, timeout=5)
+        else:
+            call_user("pw-metadata", "0", name, json.dumps({"name": configured}), "Spa:String:JSON", timeout=5)
+        saved.unlink()
+    return {"stopped": stopped, "released": True}
+
+
+# ---- V-SOUND-BALANCE -------------------------------------------------------
+
+def balance_saved(key):
+    return pathlib.Path(f"/run/tuna-vm-balance-{key}.json")
+
+
+def balance_reading(objects):
+    """The default sink's identity and channel volumes, on its node and on its
+    device's active output Route (None without one). The volumes are linear."""
+    node = one_sink(objects)
+    props, volume = node["info"]["props"], node["info"]["params"]["Props"][0]
+    device, port = props.get("device.id"), props.get("card.profile.device")
+    routes = [route for obj in objects if device is not None and str(obj["id"]) == str(device)
+              for route in ((obj.get("info") or {}).get("params") or {}).get("Route") or []
+              if route.get("direction") == "Output" and str(route.get("device")) == str(port)]
+    return {"sink": {"defaults": [props["node.name"]], "sinks": [sink_receipt(node)]},
+            "node": volume["channelVolumes"], "muted": bool(volume.get("mute", False)),
+            "route": {"device": int(device), "index": routes[0]["index"], "port": int(port),
+                      "volumes": routes[0]["props"]["channelVolumes"]} if len(routes) == 1 else None}
+
+
+def balance(action, key):
+    """V-SOUND-BALANCE: the default sink's volumes, a balanced mid level to
+    start from, and the saved level and mute state put back. Settings itself
+    is opened and read by gates-profile. Waits stay below the lane's 60 s."""
+    saved = balance_saved(key)
+
+    def at_level(level):
+        """A reading once every channel is at `level` (cubic, as wpctl's), or None."""
+        now = balance_reading(pw_objects())
+        volumes = now["node"] + (now["route"]["volumes"] if now["route"] else [])
+        return now if all(abs(volume ** (1 / 3) - level) <= 0.02 for volume in volumes) else None
+    if action == "read":
+        return balance_reading(pw_objects())
+    if action == "start":
+        if saved.exists():
+            raise RuntimeError("a balance case already exists")
+        now = balance_reading(pw_objects())
+        saved.write_text(json.dumps({"level": max(now["node"]) ** (1 / 3), "muted": now["muted"]}))
+        set_sink_volume(0.5, False)
+        return wait_for(lambda: at_level(0.5), 10, "the sink never took the 50% starting level")
+    if action == "close":
+        return {"closed": terminate(owned_processes("gnome-control-center"), "Settings")}
+    if action != "release":
+        raise ValueError("unknown balance action")
+    if not saved.exists():
+        return {"released": True, "restored": None}
+    try:
+        terminate(owned_processes("gnome-control-center"), "Settings")
+    finally:
+        volume = json.loads(saved.read_text())
+        set_sink_volume(volume["level"], volume["muted"])  # one level for every channel: balanced again
+        restored = wait_for(lambda: at_level(volume["level"]), 10, "the sink's saved level was not restored")
+        saved.unlink()
+    return {"released": True, "restored": restored}
+
+
+# ---- V-SETTINGS-NETWORK ----------------------------------------------------
+
+def network_saved(key):
+    return pathlib.Path(f"/run/tuna-vm-network-{key}.json")
+
+
+def wired_reading(bus):
+    """NetworkManager's one wired device (NM_DEVICE_TYPE_ETHERNET, 1), its
+    state, the reason of its last change (NMDeviceStateReason; only evidence)
+    and the connection active on it."""
+    devices = [(path, nm_props(bus, path=path, iface=NM_DEVICE_IFACE)) for path in nm_props(bus)["Devices"]]
+    wired = [(path, props) for path, props in devices if props["DeviceType"] == 1]
+    if len(wired) != 1:
+        raise RuntimeError(f"{len(wired)} wired devices, not one")
+    (path, props), connection = wired[0], None
+    if props["ActiveConnection"] != "/":
+        try:
+            active = nm_props(bus, path=props["ActiveConnection"], iface=NM_ACTIVE_IFACE)
+            connection = {"uuid": active["Uuid"], "id": active["Id"], "path": active["Connection"]}
+        except Exception:  # it went away since the device was read: the lane reads again
+            pass
+    return {"device": path, "interface": props["Interface"], "driver": props["Driver"], "state": props["State"],
+            "reason": props.get("StateReason", (None, None))[1], "connection": connection}
+
+
+def wired_up(bus, uuid=None):
+    """A reading once the device is activated (100), on `uuid` if given, or None."""
+    now = wired_reading(bus)
+    up = now["state"] == 100 and now["connection"] and uuid in (None, now["connection"]["uuid"])
+    return now if up else None
+
+
+def settings_unit(key):
+    return f"tuna-vm-settings-{key}.service"
+
+
+def start_unit_settings(key, *panel):
+    """Settings on `panel` in the session user's own manager, as the
+    settings probe starts it. Through runuser it would be in a session of its
+    own that is not the active one, and polkit judges a caller by its session.
+    Its output is in the journal of the unit."""
+    if owned_processes("gnome-control-center"):
+        raise RuntimeError("Settings is already running")
+    call_user("systemd-run", "--user", "--quiet", "--collect", f"--unit={settings_unit(key)}",
+              *[f"--setenv={value}" for value in (*session_env(), "XDG_CURRENT_DESKTOP=Tuna:GNOME")],
+              "gnome-control-center", *panel)
+    wait_for(lambda: owned_processes("gnome-control-center"), 20, "Settings did not start")
+    return {"pid": settings_pid()}
+
+
+def close_unit_settings(key):
+    terminate(owned_processes("gnome-control-center"), "Settings")
+    # --collect unloads the unit once it has stopped, failed or not.
+    wait_for(lambda: call_user("systemctl", "--user", "show", "--property=LoadState", "--value", settings_unit(key),
+                               timeout=5) == "not-found", 5, "Settings' unit is still loaded")
+
+
+def network_session():
+    """Which logind session polkit judges Settings by: that of its cgroup, or,
+    for a process of the user's manager, the user's display session."""
+    def loginctl(*args):
+        return subprocess.run(["loginctl", *args], capture_output=True, text=True, timeout=10,
+                              check=True).stdout.strip()
+    pid = settings_pid()
+    cgroup = pathlib.Path(f"/proc/{pid}/cgroup").read_text().strip().rpartition("::")[2][:300]
+    own = re.search(r"/session-([^/]+)\.scope", cgroup)
+    judged = own[1] if own else loginctl("show-user", str(OWNER.pw_uid), "--property=Display", "--value")
+    return {"pid": pid, "cgroup": cgroup, "session": own and own[1],
+            "judged_by": tail_lines(loginctl("show-session", judged, *[f"--property={name}" for name in (
+                "Id", "Class", "Type", "Seat", "Active", "State", "Remote")]))}
+
+
+def network(action, key):
+    """V-SETTINGS-NETWORK: what NetworkManager says of the wired device, stock
+    Settings on its Network panel, and the connection that was active brought
+    back. No action takes the device down: only Settings may. `settings-log`,
+    `journal` and `session` only explain a device that did not follow the
+    switch. The waits of each action add up to less than the lane's 60 s."""
+    saved = network_saved(key)
+    if action == "settings-log":
+        return {"lines": journal_lines(json.loads(saved.read_text())["since"], f"_UID={OWNER.pw_uid}",
+                                       f"_SYSTEMD_USER_UNIT={settings_unit(key)}", width=320)}
+    if action == "journal":
+        # Wide enough for the reason at the end of NetworkManager's audit lines.
+        return {"lines": journal_lines(json.loads(saved.read_text())["since"], "_SYSTEMD_UNIT=NetworkManager.service",
+                                       "_SYSTEMD_UNIT=polkit.service", width=320)}
+    if action == "session":
+        return network_session()
+    bus = nm_system_bus()
+    if action == "read":
+        return wired_reading(bus)
+    if action == "start":
+        if saved.exists():
+            raise RuntimeError("a network case already exists")
+        now = wait_for(lambda: wired_up(bus), 15, "NetworkManager's wired device is not activated")
+        saved.write_text(json.dumps({**now, "since": int(time.time())}))
+        return now
+    if action == "settings":
+        return start_unit_settings(key, "network")
+    if action != "release":
+        raise ValueError("unknown network action")
+    if not saved.exists():
+        return {"released": True, "restored": None}
+    try:
+        close_unit_settings(key)
+    finally:
+        start = json.loads(saved.read_text())
+        uuid = start["connection"]["uuid"]
+        if not wired_up(bus, uuid):
+            nm_activate(bus, start["connection"]["path"], start["device"])
+        restored = wait_for(lambda: wired_up(bus, uuid), 25, "the saved wired connection did not come back up")
+        saved.unlink()
+    return {"released": True, "restored": restored}
+
+
+# ---- V-SETTINGS-USERS ------------------------------------------------------
+
+ACCOUNTS_BUS = "org.freedesktop.Accounts"
+
+
+def users_saved(key):
+    return pathlib.Path(f"/run/tuna-vm-users-{key}.json")
+
+
+def accounts_user(bus):
+    """The session user's AccountsService object path, user name and RealName."""
+    from gi.repository import Gio, GLib
+    path = bus.call_sync(ACCOUNTS_BUS, "/org/freedesktop/Accounts", ACCOUNTS_BUS, "FindUserById",
+                         GLib.Variant("(x)", (OWNER.pw_uid,)), GLib.VariantType("(o)"),
+                         Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    props = bus.call_sync(ACCOUNTS_BUS, path, "org.freedesktop.DBus.Properties", "GetAll",
+                          GLib.Variant("(s)", (f"{ACCOUNTS_BUS}.User",)), GLib.VariantType("(a{sv})"),
+                          Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
+    return path, {"user_name": props["UserName"], "real_name": props["RealName"]}
+
+
+def accounts_set_real_name(bus, path, name):
+    from gi.repository import Gio, GLib
+    bus.call_sync(ACCOUNTS_BUS, path, f"{ACCOUNTS_BUS}.User", "SetRealName", GLib.Variant("(s)", (name,)),
+                  None, Gio.DBusCallFlags.NONE, 10000, None)
+
+
+def users(action, key):
+    """V-SETTINGS-USERS: what AccountsService says of the session user, stock
+    Settings on its Users panel, and the original name put back. No action sets
+    the name under test: only Settings may, and `release` writes only the saved
+    one. `settings-log` and `journal` only explain a name that did not change."""
+    saved = users_saved(key)
+    if action == "settings-log":
+        return {"lines": journal_lines(json.loads(saved.read_text())["since"], f"_UID={OWNER.pw_uid}",
+                                       f"_SYSTEMD_USER_UNIT={settings_unit(key)}", width=320)}
+    if action == "journal":
+        return {"lines": journal_lines(json.loads(saved.read_text())["since"],
+                                       "_SYSTEMD_UNIT=accounts-daemon.service", "_SYSTEMD_UNIT=polkit.service",
+                                       width=320)}
+    if action == "settings":
+        return start_unit_settings(key, "system", "users")
+    if action not in ("read", "start", "release"):
+        raise ValueError("unknown users action")
+    if action == "release" and not saved.exists():
+        return {"released": True, "restored": None}
+    bus = nm_system_bus()
+    if action == "read":
+        return accounts_user(bus)[1]
+    if action == "start":
+        if saved.exists():
+            raise RuntimeError("a users case already exists")
+        now = accounts_user(bus)[1]
+        saved.write_text(json.dumps({**now, "since": int(time.time())}))
+        return now
+    try:
+        close_unit_settings(key)
+    finally:
+        name = json.loads(saved.read_text())["real_name"]
+        path, now = accounts_user(bus)
+        if now["real_name"] != name:
+            accounts_set_real_name(bus, path, name)
+
+        def back():
+            reading = accounts_user(bus)[1]
+            return reading if reading["real_name"] == name else None
+        restored = wait_for(back, 10, "the user's original name was not restored")
+        saved.unlink()
+    return {"released": True, "restored": restored}
+
+
+# ---- V-SETTINGS-REGION -----------------------------------------------------
+
+def region_saved(key):
+    return pathlib.Path(f"/run/tuna-vm-region-{key}.json")
+
+
+def system_property(bus, name, path, interface, prop):
+    from gi.repository import Gio, GLib
+    return bus.call_sync(name, path, "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", (interface,)),
+                         GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 5000, None).unpack()[0].get(prop)
+
+
+def region_reading(bus):
+    """The session user's format choice, and what the system services say of it."""
+    return {"region": call_user("gsettings", "get", "org.gnome.system.locale", "region").strip("'"),
+            "locale1": system_property(bus, "org.freedesktop.locale1", "/org/freedesktop/locale1",
+                                       "org.freedesktop.locale1", "Locale"),
+            "formats_locale": system_property(bus, ACCOUNTS_BUS, accounts_user(bus)[0], f"{ACCOUNTS_BUS}.User",
+                                              "FormatsLocale")}
+
+
+def region(action, key):
+    """V-SETTINGS-REGION: the session user's format, stock Settings on its
+    Region page, and the original format put back. No action sets the format
+    under test: only Settings may, and `release` writes only the saved one."""
+    saved = region_saved(key)
+    if action == "settings":
+        return start_unit_settings(key, "system", "region")
+    if action not in ("read", "start", "release"):
+        raise ValueError("unknown region action")
+    if action == "release" and not saved.exists():
+        return {"released": True, "restored": None}
+    bus = nm_system_bus()
+    if action == "read":
+        return region_reading(bus)
+    if action == "start":
+        if saved.exists():
+            raise RuntimeError("a region case already exists")
+        now = region_reading(bus)
+        saved.write_text(json.dumps(now))
+        return now
+    try:
+        close_unit_settings(key)
+    finally:
+        start = json.loads(saved.read_text())
+        # An empty region is the schema's default: unset it, do not store it.
+        if start["region"]:
+            call_user("gsettings", "set", "org.gnome.system.locale", "region", start["region"])
+        else:
+            call_user("gsettings", "reset", "org.gnome.system.locale", "region")
+        formats = start["formats_locale"]
+        if formats is not None and region_reading(bus)["formats_locale"] != formats:
+            from gi.repository import Gio, GLib
+            bus.call_sync(ACCOUNTS_BUS, accounts_user(bus)[0], f"{ACCOUNTS_BUS}.User", "SetFormatsLocale",
+                          GLib.Variant("(s)", (formats,)), None, Gio.DBusCallFlags.NONE, 10000, None)
+        restored = region_reading(bus)
+        saved.unlink()
+    return {"released": True, "restored": restored}
+
+
+# ---- V-SETTINGS-PRINTER-ADD ------------------------------------------------
+
+FAKE_CUPS_PORT, FAKE_QUEUE = 8631, "tuna-loopback"
+# The least a queue's driver description needs: one page size and font.
+FAKE_PPD = """*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "1.0"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "TUNA.PPD"
+*Manufacturer: "Tuna"
+*Product: "(Tuna Loopback)"
+*ModelName: "Tuna Loopback"
+*ShortNickName: "Tuna Loopback"
+*NickName: "Tuna Loopback"
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*ColorDevice: False
+*DefaultColorSpace: Gray
+*FileSystem: False
+*Throughput: "1"
+*LandscapeOrientation: Plus90
+*TTRasterizer: Type42
+*cupsFilter: "application/vnd.cups-pdf 0 -"
+*OpenUI *PageSize/Media Size: PickOne
+*OrderDependency: 10 AnySetup *PageSize
+*DefaultPageSize: A4
+*PageSize A4/A4: "<</PageSize[595 842]>>setpagedevice"
+*CloseUI: *PageSize
+*OpenUI *PageRegion: PickOne
+*OrderDependency: 10 AnySetup *PageRegion
+*DefaultPageRegion: A4
+*PageRegion A4/A4: "<</PageSize[595 842]>>setpagedevice"
+*CloseUI: *PageRegion
+*DefaultImageableArea: A4
+*ImageableArea A4/A4: "0 0 595 842"
+*DefaultPaperDimension: A4
+*PaperDimension A4/A4: "595 842"
+*DefaultFont: Courier
+*Font Courier: Standard "(001.000)" Standard ROM
+"""
+
+
+def ipp_attribute(tag, name, value):
+    data = value.to_bytes(1 if tag == 0x22 else 4, "big") if isinstance(value, int) else value.encode()
+    return (bytes([tag]) + len(name).to_bytes(2, "big") + name.encode()
+            + len(data).to_bytes(2, "big") + data)
+
+
+def ipp_reply(request, port):
+    """The answer of a CUPS server with one queue and no default to an IPP
+    request: CUPS-Get-Printers and Get-Printer-Attributes describe the queue,
+    CUPS-Get-Default finds nothing, and anything else succeeds empty."""
+    operation = int.from_bytes(request[2:4], "big")
+    status = 0x0406 if operation == 0x4001 else 0  # client-error-not-found
+    reply = (request[:2] + status.to_bytes(2, "big") + request[4:8] + b"\x01"
+             + ipp_attribute(0x47, "attributes-charset", "utf-8")
+             + ipp_attribute(0x48, "attributes-natural-language", "en"))
+    if operation in (0x4002, 0x000B):
+        reply += b"\x04" + b"".join(ipp_attribute(*attribute) for attribute in (
+            (0x42, "printer-name", FAKE_QUEUE),
+            (0x45, "printer-uri-supported", f"ipp://127.0.0.1:{port}/printers/{FAKE_QUEUE}"),
+            (0x41, "printer-location", "VM loopback"),
+            (0x23, "printer-state", 3), (0x22, "printer-is-accepting-jobs", 1)))
+    return reply + b"\x03"
+
+
+def fake_cups_server():
+    """A print server on loopback only, for Settings' Add Printer dialog to
+    find by address: IPP over POST, and the queue's PPD over GET."""
+    import http.server
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def answer(self, status, kind, body):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            request = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if len(request) < 8:
+                return self.answer(400, "text/plain", b"")
+            self.answer(200, "application/ipp", ipp_reply(request, self.server.server_address[1]))
+
+        def do_GET(self):
+            if self.path != f"/printers/{FAKE_QUEUE}.ppd":
+                return self.answer(404, "text/plain", b"")
+            self.answer(200, "application/vnd.cups-ppd", FAKE_PPD.encode())
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", FAKE_CUPS_PORT), Handler)
+
+
+def fake_cups_pids(key):
+    pids = []
+    for proc in pathlib.Path("/proc").glob("[0-9]*"):
+        try:
+            cmdline = (proc / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if b"--fake-cups" in cmdline and key.encode() in cmdline:
+            pids.append(int(proc.name))
+    return pids
+
+
+def loopback_queues():
+    """CUPS' queues whose device is the loopback server, as name: URI."""
+    # lpstat exits nonzero when there is no queue at all.
+    listed = subprocess.run(["lpstat", "-v"], capture_output=True, text=True, timeout=15, check=False,
+                            env={**os.environ, "LC_ALL": "C"}).stdout
+    found = re.findall(r"^device for ([^:]+): (\S+)$", listed, re.MULTILINE)
+    return {name: uri for name, uri in found if f"127.0.0.1:{FAKE_CUPS_PORT}/" in uri}
+
+
+def printers(action, key):
+    """V-SETTINGS-PRINTER-ADD: stock Settings on its Printers panel, beside a
+    loopback print server for it to find. No action adds a queue: only
+    Settings may, and `release` removes what it added. `journal` only explains
+    a step that failed."""
+    saved = pathlib.Path(f"/run/tuna-vm-printers-{key}.json")
+    if action == "start":
+        if saved.exists() or loopback_queues():
+            raise RuntimeError("a printer case already exists")
+        saved.write_text(json.dumps({"since": int(time.time())}))
+        subprocess.Popen([sys.executable, SELF, "--fake-cups", key], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+        def listening():
+            try:
+                socket.create_connection(("127.0.0.1", FAKE_CUPS_PORT), 1).close()
+                return True
+            except OSError:
+                return False
+        wait_for(listening, 10, "the loopback print server did not start")
+        return {"started": True, "address": f"127.0.0.1:{FAKE_CUPS_PORT}"}
+    if action == "settings":
+        return start_unit_settings(key, "printers")
+    if action == "queue":
+        return {"queues": loopback_queues()}
+    if action == "journal":
+        return {"lines": journal_lines(json.loads(saved.read_text())["since"], "_SYSTEMD_UNIT=cups.service",
+                                       "_SYSTEMD_UNIT=polkit.service", "+",
+                                       f"_SYSTEMD_USER_UNIT={settings_unit(key)}", width=320)}
+    if action != "release":
+        raise ValueError("unknown printers action")
+    left = []
+    if saved.exists():
+        try:
+            close_unit_settings(key)
+        finally:
+            try:
+                for name in loopback_queues():
+                    subprocess.run(["lpadmin", "-x", name], timeout=15, check=True)
+                left = sorted(loopback_queues())
+            finally:
+                terminate(fake_cups_pids(key), "loopback print server")
+        saved.unlink()
+    return {"released": True, "queues_left": left}
+
+
+# ---- V-TOUCHPAD-SWIPE ------------------------------------------------------
+
+def touchpad_emulator():
+    """scripts/lib/tuna-uinput-touchpad.py as a module, uinput loaded first."""
+    if not UINPUT.exists():
+        loaded = subprocess.run(["modprobe", "uinput"], capture_output=True, text=True, timeout=10)
+        if not UINPUT.exists():
+            raise RuntimeError(f"the guest kernel has no uinput module: {(loaded.stderr or '').strip()[:200]}")
+    spec = importlib.util.spec_from_file_location("tuna_uinput_touchpad", TOUCHPAD_EMULATOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def touchpad_state():
+    for _ in range(50):
+        try:
+            return json.loads(SCENE.read_text())
+        except (OSError, ValueError):
+            time.sleep(0.01)  # the writer renames atomically; retry a vanished read
+    raise RuntimeError("the compositor's state file is gone")
+
+
+def touchpad_sample(state):
+    """What the gate judges, bounded: the swipe, the overview, the workspaces."""
+    slide = state.get("workspace_slide") or {}
+    return {"swipe": state.get("touchpad_swipe"), "progress": state.get("overview_progress"),
+            "open": state.get("overview_open"), "workspace": state.get("active_workspace"),
+            "release": (state.get("overview_motion") or {}).get("release"),
+            "sliding": slide.get("in_flight") is not None, "slide": (slide.get("history") or [None])[-1]}
+
+
+def touchpad_until(predicate, seconds):
+    """(state, whether `predicate` held) within `seconds`; the last state otherwise."""
+    deadline = time.monotonic() + seconds
+    while True:
+        state = touchpad_state()
+        met = bool(predicate(state))
+        if met or time.monotonic() > deadline:
+            return state, met
+        time.sleep(0.02)
+
+
+def touchpad(step):
+    """One three-finger swipe on an emulated clickpad: the state before it,
+    after each travel with the fingers held, once released and settled, and
+    after the clickpad is gone. Only a missing device raises; the lane judges
+    the rest. The waits add up to less than the lane's 60 s."""
+    if step not in TOUCHPAD_STEPS:
+        raise ValueError("unknown touchpad step")
+    travels, pause = TOUCHPAD_STEPS[step]
+    emulator = touchpad_emulator()
+
+    def listed(state):
+        return [d for d in state.get("input_devices") or [] if d.get("name") == emulator.NAME]
+
+    def resting(state):
+        now = touchpad_sample(state)
+        return not (now["swipe"] or {}).get("active") and now["progress"] in (0, 1) and not now["sliding"]
+    if listed(touchpad_state()):
+        raise RuntimeError(f"the compositor already lists a {emulator.NAME}")
+    pad = emulator.Touchpad()
+    try:
+        state, found = touchpad_until(listed, 10)
+        if not found:
+            raise RuntimeError("the compositor never listed the emulated clickpad")
+        device = {key: listed(state)[0].get(key) for key in ("name", "kind", "natural_scroll")}
+        before = touchpad_sample(touchpad_until(resting, 5)[0])
+        held, last = [], before["progress"]
+        pad.down(3)
+        pad.hold(30)
+        for right, down, ms in travels:
+            pad.move(right, down, ms)
+
+            def followed(state, sideways=bool(right), last=last):
+                now = touchpad_sample(state)
+                return (now["swipe"] or {}).get("active") and (sideways or now["progress"] != last)
+            held.append(touchpad_sample(touchpad_until(followed, 3)[0]))
+            last = held[-1]["progress"]
+        pad.hold(pause)
+        pad.up()
+
+        def settled(state):
+            now = touchpad_sample(state)
+            return resting(state) and (now["release"], now["slide"]) != (before["release"], before["slide"])
+        after = touchpad_sample(touchpad_until(settled, 10)[0])
+    finally:
+        pad.close()
+    state, gone = touchpad_until(lambda state: not listed(state), 5)
+    return {"step": step, "device": device, "before": before, "held": held, "after": after,
+            "end": touchpad_sample(state), "device_gone": gone}
+
+
 def stop(key):
     """Retire every fixture of this nonce, the tray stub, the notification
-    monitor and waiters and the app-grid entries; confirm absence."""
+    monitor and waiters, the captive-portal stub, the sound client and recorder,
+    the search providers with their files, icon theme and settings, the background pictures,
+    and the app-grid entries; confirm absence."""
+    clock_error = None
+    try:
+        clock_step("restore")  # a gate that died may have left it stepped
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        clock_error = error  # reported once everything else is retired
     stopped = []
     for role, value in fixtures(key).items():
-        if value["alive"]:
+        if role == "hung":
+            stopped += retire_hung(key)
+        elif value["alive"]:
             stopped += terminate([value["pid"]], f"{role} fixture")
         state_path(role, key).unlink(missing_ok=True)
     tray_stopped = tray("stop", key)["stopped"]
     notify_stopped = notify("stop", key)["stopped"]
+    portal_active = portal_dir(key).exists()
+    portal_stopped = portal("stop", key)["stopped"] if portal_active else []
+    sound_errors = sound_release(key)["errors"]  # reported; a dialog left behind still fails below
+    search_stopped = search("stop", key)
     apps_removed = apps("stop", key)["removed"]
+    wallpaper("stop", key)
+    settings_log(key).unlink(missing_ok=True)
 
     def remaining():
-        return [w["id"] for w in scene()["windows"] or [] if f".n{key}." in (w.get("app_id") or "")]
+        return [w["id"] for w in scene()["windows"] or []
+                if f".n{key}." in (w.get("app_id") or "")
+                or (portal_active and w.get("app_id") == PORTAL_HELPER_NAME)]
     wait_for(lambda: not remaining(), 10, "fixture windows remain after their clients exited")
+    if clock_error:
+        raise RuntimeError(f"clock not restored: {clock_error}") from clock_error
     return {"stopped": stopped, "tray_stopped": tray_stopped, "notify_stopped": notify_stopped,
-            "apps_removed": apps_removed, "confirmed": True, "scene": scene()}
+            "portal_stopped": portal_stopped, "sound_errors": sound_errors,
+            "search_stopped": search_stopped, "apps_removed": apps_removed, "confirmed": True, "scene": scene()}
 
 
 def main():
@@ -922,11 +4136,49 @@ def main():
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--a11y-dump":
         print(json.dumps(a11y_dump()))
         return
-    if len(sys.argv) == 3 and sys.argv[1] == "--a11y-client":
-        a11y_client(nonce(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--a11y-dump-whole":
+        print(json.dumps(a11y_dump(whole=True)))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--a11y-dump-all":
+        print(json.dumps(a11y_dump(everything=True)))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--password-entry":
+        print(json.dumps(password_entry_observe()))
+        return
+    if len(sys.argv) == 4 and sys.argv[1] == "--a11y-client":
+        nonce(sys.argv[2])  # names this process, as every fixture's does
+        a11y_client(sys.argv[3])
+        return
+    if sys.argv[1:] == ["--gtk-focus-property"]:
+        print(json.dumps(gtk_focus_property()))
+        return
+    if sys.argv[1:] == ["--screensaver-user-keys"]:
+        print(json.dumps(screensaver_user_keys()))
+        return
+    if sys.argv[1:] == ["--search-user-keys"]:
+        print(json.dumps(search_user_keys()))
         return
     if len(sys.argv) == 3 and sys.argv[1] == "--notify-monitor":
         notify_monitor(nonce(sys.argv[2]))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--fake-cups":
+        nonce(sys.argv[2])
+        fake_cups_server().serve_forever()
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--portal-server":
+        portal_server(nonce(sys.argv[2]))
+        return
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--portal-session":
+        print(json.dumps(portal_session(sys.argv[2], *sys.argv[3:4])))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--sound-client":
+        sound_client(nonce(sys.argv[2]))
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "--search-provider":
+        search_provider(nonce(sys.argv[2]))
+        return
+    if len(sys.argv) in (3, 6) and sys.argv[1] == "--picture":
+        print(json.dumps(picture(*sys.argv[2:])))
         return
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--display-scale":
         print(json.dumps(display_scale(sys.argv[2], *sys.argv[3:4])))
@@ -940,22 +4192,89 @@ def main():
         result = {"fixtures": fixtures(nonce(args[0])), "scene": scene()}
     elif action == "gates-watch":
         result = watch(nonce(args[0]), args[1], int(args[2]), float(args[3]), *args[4:5])
+    elif action == "gates-hang":
+        result = hang(nonce(args[0]), args[1])
     elif action == "gates-settings":
         result = settings(*args)
+    elif action == "gates-motion":
+        result = motion_settings(*args)
+    elif action == "gates-night-light":
+        result = night_light_settings(*args)
+    elif action == "gates-appearance":
+        result = appearance(*args)
+    elif action == "gates-screensaver":
+        result = screensaver(*args)
+    elif action == "gates-wallpaper":
+        result = wallpaper(args[0], nonce(args[1]))
+    elif action == "gates-clock":
+        result = clock_step(*args)
+    elif action == "gates-background-persist":
+        result = background_persist(args[0], nonce(args[1]))
+    elif action == "gates-stock-background":
+        result = stock_background(*args)
     elif action.startswith("gates-tray-"):
         result = tray(action.removeprefix("gates-tray-"), nonce(args[0]))
     elif action == "gates-a11y":
         result = a11y(args)
+    elif action == "gates-a11y-whole":
+        result = a11y_whole()
     elif action == "gates-a11y-client":
-        result = a11y_client_gate(nonce(args[0]))
+        result = a11y_client_gate(nonce(args[0]), *args[1:])
+    elif action == "gates-a11y-menu":
+        result = a11y_menu(*args)
+    elif action == "gates-a11y-focus":
+        result = a11y_focus(*args)
+    elif action == "gates-shell":
+        result = shell_identity()
     elif action == "gates-watch-layer":
         result = watch_layer(args[0], float(args[1]))
     elif action == "gates-apps":
         result = apps(args[0], nonce(args[1]))
     elif action == "gates-notify":
         result = notify(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-notify-lock":
+        result = notify_lock(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-notify-app":
+        result = notify_app(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-notify-panel":
+        result = notify_panel(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-notify-persist":
+        result = notify_persist(args[0], nonce(args[1]), *args[2:])
     elif action == "gates-banners":
         result = banners(*args)
+    elif action == "gates-portal":
+        result = portal(args[0], nonce(args[1]))
+    elif action == "gates-search":
+        result = search(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-sound":
+        result = sound(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-profile":
+        result = profile(args[0], nonce(args[1]), *args[2:])
+    elif action == "gates-balance":
+        result = balance(args[0], nonce(args[1]))
+    elif action == "gates-network":
+        result = network(args[0], nonce(args[1]))
+    elif action == "gates-users":
+        result = users(args[0], nonce(args[1]))
+    elif action == "gates-region":
+        result = region(args[0], nonce(args[1]))
+    elif action == "gates-printers":
+        result = printers(args[0], nonce(args[1]))
+    elif action == "gates-touchpad":
+        result = touchpad(*args)
+    elif action == "gates-password-entry":
+        result = password_entry_state()
+    elif action == "gates-lockdown-setting":
+        result = lockdown_setting(*args)
+    elif action == "gates-switch-user-fixture":
+        result = switch_user_fixture(*args)
+    elif action == "gates-dconf-lockdown":
+        result = dconf_lockdown(*args)
+    elif action == "gates-media-state":
+        result = media_state()
+    elif action == "gates-lockdown-probes":
+        result = lockdown_probes()
+
     elif action == "gates-scale":
         result = scale(*args)
     elif action == "gates-stop":

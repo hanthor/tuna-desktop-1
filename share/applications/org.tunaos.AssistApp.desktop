@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Help
+Comment=Ask someone on your local network to see your screen, or see theirs
+Exec=tuna-assist-app
+Icon=preferences-desktop-remote-desktop
+Terminal=false

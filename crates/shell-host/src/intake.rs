@@ -5,7 +5,9 @@
 //! into the shared [`NotificationCenter`]. Banner presses route back
 //! through [`NotificationBus::invoke_action`] and
 //! [`NotificationBus::dismiss_banner`], which report to the sending app
-//! as `ActionInvoked` / `NotificationClosed` signals.
+//! as `ActionInvoked` / `NotificationClosed` signals, and a reply typed
+//! into a banner through [`NotificationBus::reply`] as
+//! `NotificationReplied`.
 //!
 //! The core ([`NotificationCenter`], queueing, paint) is wire-free. This
 //! D-Bus edge mirrors [`WatcherBus`](crate::watcher::WatcherBus): the
@@ -26,10 +28,12 @@ use gio::glib;
 use zbus::object_server::SignalEmitter;
 
 use crate::gtk_notifications::{
-    AppLookup, GtkNotifications, GTK_NOTIFICATIONS_NAME, GTK_NOTIFICATIONS_PATH,
+    AppLookup, AppOpener, GtkNotifications, GTK_NOTIFICATIONS_NAME, GTK_NOTIFICATIONS_PATH,
 };
+use crate::notification_image::image_hint;
 use crate::notifications::{
-    Incoming, NotificationAction, NotificationCenter, NotificationError, Sound, Urgency,
+    GtkOrigin, Incoming, NotificationAction, NotificationCenter, NotificationError, Sound, Thread,
+    Urgency,
 };
 
 /// Well-known notifications name (freedesktop Desktop Notifications).
@@ -40,6 +44,12 @@ pub const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 /// `NotificationClosed` reason for a notification its app closed with
 /// `CloseNotification` (GNOME's `SOURCE_CLOSED`).
 const CLOSED_BY_CALL: u32 = 3;
+
+/// The action key a sender offers to take a typed reply, and the
+/// capability that says the shell does (KDE Plasma's extension of the
+/// specification, which GNOME lacks). The reply goes back as
+/// `NotificationReplied`.
+pub const INLINE_REPLY: &str = "inline-reply";
 
 /// Pair a freedesktop `actions` list (`[id, label, ...]`) into
 /// invokable actions. A trailing odd entry carries no label and is
@@ -107,6 +117,29 @@ fn system_scope_hint(hints: &HashMap<String, zbus::OwnedVariant>) -> bool {
     string_hint(hints, "x-gnome-privacy-scope") == "system"
 }
 
+/// The `resident` hint: the notification outlives its actions. GNOME reads
+/// it by JavaScript truthiness (`!!hints.resident`), so a number that is
+/// not zero counts as well as `true`.
+fn resident_hint(hints: &HashMap<String, zbus::OwnedVariant>) -> bool {
+    match hint_value(hints, "resident") {
+        Some(zbus::Variant::Bool(on)) => on,
+        Some(zbus::Variant::U8(n)) => n != 0,
+        Some(zbus::Variant::I32(n)) => n != 0,
+        Some(zbus::Variant::U32(n)) => n != 0,
+        _ => false,
+    }
+}
+
+/// The conversation the notification belongs to: Tuna's `x-tuna-thread`
+/// hint, told apart by the standard `category`. A category alone names
+/// none.
+fn thread_hint(hints: &HashMap<String, zbus::OwnedVariant>) -> Option<Thread> {
+    Thread::new(
+        string_hint(hints, "category"),
+        string_hint(hints, "x-tuna-thread"),
+    )
+}
+
 /// Run after a wire call changed the center (on a zbus thread).
 pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 
@@ -121,11 +154,74 @@ struct Notifications {
     deliver_in: Option<glib::MainContext>,
 }
 
+#[derive(Default)]
+struct NotifyCall {
+    app_name: String,
+    replaces_id: u32,
+    app_icon: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    hints: HashMap<String, zbus::OwnedVariant>,
+    sender_pid: Option<u32>,
+}
+
 impl Notifications {
     fn changed(&self) {
         if let Some(on_change) = &self.on_change {
             on_change();
         }
+    }
+
+    async fn file_notify(&self, call: NotifyCall) -> u32 {
+        // Decoded and stored without the center's lock, which the shell
+        // paints under.
+        let icons = self.center.lock().ok().and_then(|c| c.icon_dir());
+        let picture = image_hint(&call.hints, icons.clone());
+        // The source's notification policy (GNOME Settings) decides
+        // whether it is filed at all, its banner and its sound.
+        let incoming = Incoming {
+            app: call.app_name,
+            icon: call.app_icon,
+            title: call.summary,
+            body: call.body,
+            markup: true,
+            actions: pair_actions(&call.actions),
+            urgency: urgency_hint(&call.hints),
+            replaces_id: (call.replaces_id != 0).then_some(call.replaces_id as u64),
+            desktop_entry: string_hint(&call.hints, "desktop-entry"),
+            sound: sound_hints(&call.hints),
+            system_scope: system_scope_hint(&call.hints),
+            image: picture
+                .as_ref()
+                .map(|picture| picture.image.clone())
+                .unwrap_or_default(),
+            gtk: None,
+            thread: thread_hint(&call.hints),
+            resident: resident_hint(&call.hints),
+            sender_pid: call.sender_pid,
+        };
+        drop(call.hints);
+        let center = self.center.clone();
+        let file = move || {
+            center
+                .lock()
+                .map(|mut center| {
+                    if let Some(picture) = &picture {
+                        picture.restore(icons);
+                    }
+                    center.deliver(incoming)
+                })
+                .unwrap_or(0) as u32
+        };
+        // The reply waits for the filing, so the sender's next call
+        // (and a settings read) sees its registration.
+        let id = match &self.deliver_in {
+            Some(context) => context.spawn(async move { file() }).await.unwrap_or(0),
+            None => file(),
+        };
+        self.changed();
+        id
     }
 }
 
@@ -137,6 +233,8 @@ impl Notifications {
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
         app_name: String,
         replaces_id: u32,
         app_icon: String,
@@ -146,37 +244,27 @@ impl Notifications {
         hints: HashMap<String, zbus::OwnedVariant>,
         _expire_timeout: i32,
     ) -> u32 {
-        // The source's notification policy (GNOME Settings) decides
-        // whether it is filed at all, its banner and its sound.
-        let incoming = Incoming {
-            app: app_name,
-            icon: app_icon,
-            title: summary,
+        let sender_pid = match header.sender() {
+            Some(sender) => match zbus::fdo::DBusProxy::new(conn).await {
+                Ok(dbus) => dbus
+                    .get_connection_unix_process_id(sender.to_owned().into())
+                    .await
+                    .ok(),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        self.file_notify(NotifyCall {
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
             body,
-            actions: pair_actions(&actions),
-            urgency: urgency_hint(&hints),
-            replaces_id: (replaces_id != 0).then_some(replaces_id as u64),
-            desktop_entry: string_hint(&hints, "desktop-entry"),
-            sound: sound_hints(&hints),
-            system_scope: system_scope_hint(&hints),
-            image: String::new(),
-            gtk: None,
-        };
-        let center = self.center.clone();
-        let file = move || {
-            center
-                .lock()
-                .map(|mut center| center.deliver(incoming))
-                .unwrap_or(0) as u32
-        };
-        // The reply waits for the filing, so the sender's next call
-        // (and a settings read) sees its registration.
-        let id = match &self.deliver_in {
-            Some(context) => context.spawn(async move { file() }).await.unwrap_or(0),
-            None => file(),
-        };
-        self.changed();
-        id
+            actions,
+            hints,
+            sender_pid,
+        })
+        .await
     }
 
     /// The app closed its notification: as GNOME 51's
@@ -203,13 +291,20 @@ impl Notifications {
     }
 
     /// Server capabilities: banner actions, queue persistence and, as
-    /// notificationDaemon.js 51 lists it, `sound` (banners play their
-    /// `sound-name` or `sound-file`).
+    /// notificationDaemon.js 51 lists them, `body-markup`
+    /// ([`crate::body_markup`]) and `sound` (banners play their
+    /// `sound-name` or `sound-file`). `x-tuna-thread`, in the
+    /// specification's form for vendor capabilities, says that the hint
+    /// of that name groups a conversation ([`thread_hint`]).
+    /// [`INLINE_REPLY`] is Tuna's too: GNOME takes no typed reply.
     fn get_capabilities(&self) -> Vec<String> {
         vec![
             "actions".to_owned(),
+            "body-markup".to_owned(),
+            INLINE_REPLY.to_owned(),
             "persistence".to_owned(),
             "sound".to_owned(),
+            "x-tuna-thread".to_owned(),
         ]
     }
 
@@ -232,6 +327,15 @@ impl Notifications {
         emitter: &SignalEmitter<'_>,
         id: u32,
         action_key: String,
+    ) -> zbus::Result<()>;
+
+    /// A reply was typed into a banner (emitted by
+    /// [`NotificationBus::reply`]).
+    #[zbus(signal)]
+    async fn notification_replied(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        text: String,
     ) -> zbus::Result<()>;
 
     /// A banner left the queue (emitted by
@@ -257,6 +361,8 @@ pub struct NotificationBus {
     lookup: AppLookup,
     /// Mints the activation token an activated app gets.
     token: Option<TokenSource>,
+    /// Falls back to opening the app when `ActivateAction` sees `ServiceUnknown`.
+    open_app: Option<AppOpener>,
 }
 
 /// Mints an XDG activation token for the app (by id) a notification
@@ -286,6 +392,7 @@ impl NotificationBus {
             deliver_in: None,
             lookup: Arc::new(crate::gtk_notifications::system_app),
             token: None,
+            open_app: None,
         }
     }
 
@@ -300,6 +407,13 @@ impl NotificationBus {
     /// (GNOME's `global.create_app_launch_context()`).
     pub fn activation_tokens(&mut self, token: TokenSource) {
         self.token = Some(token);
+    }
+
+    /// Open `app_id` (from a worker thread) when an `org.gtk.Notifications`
+    /// `app.` action fails with `ServiceUnknown` because the app owns no
+    /// bus name and has no D-Bus activation.
+    pub fn on_open_app(&mut self, open_app: impl Fn(&str) + Send + Sync + 'static) {
+        self.open_app = Some(Arc::new(open_app));
     }
 
     /// Run `on_change` (on a zbus thread) after every wire call that
@@ -427,17 +541,78 @@ impl NotificationBus {
             self.emit_action_invoked(id, action);
             return Ok(Invoked::Freedesktop);
         };
+        self.activate_gtk(origin, action, None)
+    }
+
+    /// Activate an `org.gtk.Notifications` notification's `action`, already
+    /// spent, with the text typed for a `reply` button.
+    fn activate_gtk(
+        &self,
+        origin: GtkOrigin,
+        action: &str,
+        reply: Option<&str>,
+    ) -> Result<Invoked, NotificationError> {
         let activation = crate::gtk_notifications::activation(&origin, action)
             .ok_or(NotificationError::UnknownAction)?;
         let token = self.token.as_ref().and_then(|token| token(&origin.app_id));
         let open_app = match self.conn.as_ref() {
-            Some(conn) => crate::gtk_notifications::activate(conn, &origin, activation, token),
+            Some(conn) => crate::gtk_notifications::activate(
+                conn,
+                &origin,
+                activation,
+                reply,
+                token,
+                self.open_app.clone(),
+            ),
             None => activation == crate::gtk_notifications::GtkActivation::OpenApp,
         };
         Ok(Invoked::Gtk {
             app_id: origin.app_id,
             open_app,
         })
+    }
+
+    /// Send the reply typed for a notification's `action`: spend the
+    /// action, which dismisses the banner, then tell the app the text.
+    /// Replay-guarded like [`NotificationBus::invoke_action`]. An action
+    /// that takes no reply is refused unspent.
+    ///
+    /// The freedesktop [`INLINE_REPLY`] action is reported as
+    /// `NotificationReplied` instead of `ActionInvoked`. An
+    /// `org.gtk.Notifications` reply button activates its app like any
+    /// button, with the text added
+    /// ([`crate::gtk_notifications::REPLY_PURPOSE`]).
+    pub fn reply(&self, id: u32, action: &str, text: &str) -> Result<Invoked, NotificationError> {
+        let origin = {
+            let mut center = self
+                .center
+                .lock()
+                .map_err(|_| NotificationError::UnknownNotification)?;
+            let origin = center
+                .history()
+                .iter()
+                .find(|n| n.id == id as u64)
+                .ok_or(NotificationError::UnknownNotification)?
+                .gtk()
+                .cloned();
+            let takes_reply = match &origin {
+                Some(origin) => origin.takes_reply(action),
+                None => action == INLINE_REPLY,
+            };
+            if !takes_reply {
+                return Err(NotificationError::UnknownAction);
+            }
+            center.invoke_action(id as u64, action)?;
+            // A resident notification's banner survives its actions, but
+            // not a reply: the field it was typed in is done.
+            center.dismiss(id as u64)?;
+            origin
+        };
+        let Some(origin) = origin else {
+            self.emit_notification_replied(id, text);
+            return Ok(Invoked::Freedesktop);
+        };
+        self.activate_gtk(origin, action, Some(text))
     }
 
     /// Banner dismissal: drop the banner, then tell the app why it
@@ -482,6 +657,24 @@ impl NotificationBus {
         }
     }
 
+    /// Broadcast `NotificationReplied` for a typed reply. Same
+    /// log-and-keep-mutation rule as
+    /// [`NotificationBus::emit_action_invoked`]; the text is never logged.
+    fn emit_notification_replied(&self, id: u32, text: &str) {
+        let Some(conn) = self.conn.as_ref() else {
+            return;
+        };
+        if let Err(e) = zbus::block_on(conn.emit_signal(
+            None::<&str>,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_NAME,
+            "NotificationReplied",
+            &(id, text),
+        )) {
+            eprintln!("tuna-shell-host: notification signal NotificationReplied failed: {e}");
+        }
+    }
+
     /// Broadcast `NotificationClosed` for a banner dismissal. Same
     /// log-and-keep-mutation rule as
     /// [`NotificationBus::emit_action_invoked`].
@@ -504,6 +697,128 @@ impl NotificationBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_markup_is_advertised_and_read() {
+        let center = Arc::new(Mutex::new(NotificationCenter::new()));
+        let daemon = Notifications {
+            center: center.clone(),
+            on_change: None,
+            deliver_in: None,
+        };
+        assert!(daemon.get_capabilities().iter().any(|c| c == "body-markup"));
+        zbus::block_on(daemon.file_notify(NotifyCall {
+            app_name: "Chat".to_owned(),
+            summary: "Hello".to_owned(),
+            body: "<b>Ada</b> <blink>".to_owned(),
+            ..Default::default()
+        }));
+        let center = center.lock().unwrap();
+        let n = &center.history()[0];
+        assert_eq!(n.body_pango(), "<b>Ada</b> &lt;blink&gt;");
+        assert_eq!(n.body_text(), "Ada <blink>");
+    }
+
+    /// The capability list, whole: a sender decides what to send by it.
+    #[test]
+    fn capabilities_list_what_a_sender_may_use() {
+        let daemon = Notifications {
+            center: Arc::new(Mutex::new(NotificationCenter::new())),
+            on_change: None,
+            deliver_in: None,
+        };
+        assert_eq!(
+            daemon.get_capabilities(),
+            [
+                "actions",
+                "body-markup",
+                "inline-reply",
+                "persistence",
+                "sound",
+                "x-tuna-thread",
+            ]
+        );
+    }
+
+    /// A typed reply reaches the sender once as `NotificationReplied`,
+    /// with its text as typed, and takes the banner away. Over a
+    /// peer-to-peer connection, so it needs no bus daemon.
+    #[test]
+    fn a_reply_reaches_the_sender_once_as_notification_replied() {
+        use futures_lite::{future, StreamExt};
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let (shell, app) = zbus::block_on(future::try_zip(
+            zbus::connection::Builder::unix_stream(ours)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .build(),
+            zbus::connection::Builder::unix_stream(theirs).p2p().build(),
+        ))
+        .expect("peer connection");
+        let mut signals = zbus::MessageStream::from(&app);
+
+        let center = Arc::new(Mutex::new(NotificationCenter::new()));
+        let mut bus = NotificationBus::new(center.clone());
+        bus.conn = Some(shell);
+        let file = |key: &str| {
+            center.lock().unwrap().deliver(Incoming {
+                app: "Chat".to_owned(),
+                title: "Ada".to_owned(),
+                actions: pair_actions(&[key.to_owned(), "Reply".to_owned()]),
+                ..Default::default()
+            }) as u32
+        };
+        let plain = file("open");
+        let id = file(INLINE_REPLY);
+
+        assert_eq!(
+            bus.reply(plain, INLINE_REPLY, "hi"),
+            Err(NotificationError::UnknownAction),
+            "only a notification that offers a reply takes one"
+        );
+        assert_eq!(
+            bus.reply(id, INLINE_REPLY, "On my way, 5 min ☕"),
+            Ok(Invoked::Freedesktop)
+        );
+        let msg = zbus::block_on(signals.next())
+            .expect("a signal arrives")
+            .expect("the signal decodes");
+        assert_eq!(
+            msg.header().member().map(|m| m.as_str()),
+            Some("NotificationReplied")
+        );
+        assert_eq!(
+            msg.header().interface().map(|i| i.as_str()),
+            Some(NOTIFICATIONS_NAME)
+        );
+        let body: (u32, String) = msg.body().deserialize().expect("reply signal body");
+        assert_eq!(body, (id, "On my way, 5 min ☕".to_owned()));
+        assert!(
+            center
+                .lock()
+                .unwrap()
+                .banners()
+                .iter()
+                .all(|n| n.id != id as u64),
+            "a reply dismisses the banner"
+        );
+
+        // Sent twice, it is told once: the next signal is another one's.
+        assert_eq!(
+            bus.reply(id, INLINE_REPLY, "again"),
+            Err(NotificationError::ActionReplayed)
+        );
+        bus.dismiss_banner(plain, 2)
+            .expect("the other banner closes");
+        let msg = zbus::block_on(signals.next())
+            .expect("a signal arrives")
+            .expect("the signal decodes");
+        assert_eq!(
+            msg.header().member().map(|m| m.as_str()),
+            Some("NotificationClosed")
+        );
+    }
 
     #[test]
     fn actions_pair_id_with_label_and_drop_a_trailing_odd_entry() {
@@ -582,6 +897,7 @@ mod tests {
             ("sound-file", Variant::from("/usr/share/sounds/proof.oga")),
             ("suppress-sound", Variant::Bool(true)),
             ("x-gnome-privacy-scope", Variant::from("system")),
+            ("resident", Variant::Bool(true)),
         ]);
         assert_eq!(urgency_hint(&hints), Urgency::Critical);
         assert_eq!(string_hint(&hints, "desktop-entry"), "tuna-proof-notes");
@@ -592,6 +908,11 @@ mod tests {
             ("message-new-instant", "/usr/share/sounds/proof.oga")
         );
         assert!(system_scope_hint(&hints));
+        assert!(resident_hint(&hints));
+        assert!(resident_hint(&wrapped_hints(&[(
+            "resident",
+            Variant::I32(1)
+        )])));
 
         let hints = wrapped_hints(&[("sound-name", Variant::from("message-new-instant"))]);
         assert_eq!(sound_hints(&hints).name, "message-new-instant");
@@ -600,11 +921,125 @@ mod tests {
         let hints = wrapped_hints(&[
             ("urgency", Variant::U8(0)),
             ("x-gnome-privacy-scope", Variant::from("user")),
+            ("resident", Variant::Bool(false)),
         ]);
         assert_eq!(urgency_hint(&hints), Urgency::Low);
         assert_eq!(string_hint(&hints, "desktop-entry"), "");
         assert!(sound_hints(&hints).is_empty());
         assert!(!system_scope_hint(&hints));
+        assert!(!resident_hint(&hints));
+        assert!(!resident_hint(&wrapped_hints(&[])));
+    }
+
+    #[test]
+    fn a_conversation_needs_an_x_tuna_thread_hint() {
+        use zbus::Variant;
+
+        let read = |pairs: &[(&str, Variant<'static>)]| {
+            thread_hint(&wrapped_hints(pairs)).map(|t| (t.category, t.id))
+        };
+        let category = ("category", Variant::from("im.received"));
+        let id = ("x-tuna-thread", Variant::from("room-7"));
+        assert_eq!(
+            read(&[category.clone(), id.clone()]),
+            Some(("im.received".to_owned(), "room-7".to_owned()))
+        );
+        assert_eq!(
+            read(std::slice::from_ref(&id)),
+            Some((String::new(), "room-7".to_owned()))
+        );
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(std::slice::from_ref(&category)), None);
+        assert_eq!(
+            read(&[category.clone(), ("x-tuna-thread", Variant::from(""))]),
+            None
+        );
+        assert_eq!(
+            read(&[category.clone(), ("x-tuna-thread", Variant::U8(7))]),
+            None
+        );
+        let long = "t".repeat(crate::notifications::MAX_NAME_BYTES + 1);
+        assert_eq!(
+            read(&[category, ("x-tuna-thread", Variant::from(long.clone()))]),
+            None
+        );
+        assert_eq!(read(&[("category", Variant::from(long)), id]), None);
+    }
+
+    #[test]
+    fn conversations_are_advertised_and_filed() {
+        use zbus::Variant;
+
+        let daemon = Notifications {
+            center: Arc::new(Mutex::new(NotificationCenter::new())),
+            on_change: None,
+            deliver_in: None,
+        };
+        assert!(daemon
+            .get_capabilities()
+            .iter()
+            .any(|c| c == "x-tuna-thread"));
+        zbus::block_on(daemon.file_notify(NotifyCall {
+            app_name: "Chat".to_owned(),
+            summary: "Hello".to_owned(),
+            hints: wrapped_hints(&[("x-tuna-thread", Variant::from("room-7"))]),
+            ..Default::default()
+        }));
+        let center = daemon.center.lock().unwrap();
+        assert_eq!(
+            center.history()[0].thread(),
+            Thread::new(String::new(), "room-7".to_owned()).as_ref()
+        );
+    }
+
+    /// The image hints reach the card's image through `Notify`; a
+    /// replacement updates or clears it and its old file goes.
+    #[test]
+    fn notify_files_the_image_hint_and_a_replacement_updates_it() {
+        use zbus::Variant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut center = NotificationCenter::new();
+        center.icon_dir_override = Some(dir.path().to_owned());
+        let daemon = Notifications {
+            center: Arc::new(Mutex::new(center)),
+            on_change: None,
+            deliver_in: None,
+        };
+        let notify = |replaces: u32, hints: &[(&str, Variant<'static>)]| {
+            let id = zbus::block_on(daemon.file_notify(NotifyCall {
+                app_name: "Chat".into(),
+                replaces_id: replaces,
+                app_icon: "chat-app".into(),
+                summary: "Sender".into(),
+                body: "Hello".into(),
+                hints: wrapped_hints(hints),
+                ..Default::default()
+            }));
+            let center = daemon.center.lock().unwrap();
+            let newest = center.history().back().unwrap();
+            assert_eq!(newest.id, u64::from(id));
+            (id, newest.image().to_owned())
+        };
+        let pixel = |v: u8| Variant::from((1i32, 1i32, 3i32, false, 8i32, 3i32, vec![v; 3]));
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        let (id, first) = notify(0, &[("image-data", pixel(1))]);
+        assert!(std::path::Path::new(&first).is_file());
+        assert_eq!(notify(id, &[("image-data", pixel(1))]), (id, first.clone()));
+        assert!(std::path::Path::new(&first).is_file(), "same picture");
+        let (_, second) = notify(id, &[("image-data", pixel(2))]);
+        assert_ne!(first, second);
+        assert_eq!(files(), 1, "the replaced picture is gone");
+        assert_eq!(
+            notify(id, &[("image-path", Variant::from("face-smile"))]).1,
+            "face-smile"
+        );
+        assert_eq!(files(), 0);
+        notify(id, &[("image-data", pixel(3))]);
+        assert_eq!(notify(id, &[]).1, "", "no hint clears it");
+        assert_eq!(files(), 0);
+        assert_eq!(notify(0, &[("image-data", Variant::U8(1))]).1, "");
     }
 
     /// Live stubs over a private session bus: a stub client speaks
@@ -773,8 +1208,11 @@ mod tests {
                 caps,
                 vec![
                     "actions".to_owned(),
+                    "body-markup".to_owned(),
+                    "inline-reply".to_owned(),
                     "persistence".to_owned(),
-                    "sound".to_owned()
+                    "sound".to_owned(),
+                    "x-tuna-thread".to_owned()
                 ]
             );
 
@@ -935,6 +1373,42 @@ mod tests {
             let _ = daemon.kill();
         }
 
+        #[test]
+        fn notify_records_dbus_sender_unix_process_id() {
+            let Some((address, mut daemon)) = private_bus() else {
+                eprintln!("SKIP live notification test: no usable dbus-daemon on PATH");
+                return;
+            };
+            let center = shared_center();
+            let Some(bus) = owned_bus(center.clone(), &address) else {
+                let _ = daemon.kill();
+                eprintln!("SKIP live notification test: private bus refused connections");
+                return;
+            };
+            let Some(client) = client_conn(&address) else {
+                let _ = daemon.kill();
+                eprintln!("SKIP live notification test: private bus refused connections");
+                return;
+            };
+            let Some(proxy) = notify_proxy(&client) else {
+                let _ = daemon.kill();
+                panic!("intake proxy builds on a private bus");
+            };
+
+            let id = stub_notify(&proxy, Vec::new());
+            let pid = center
+                .lock()
+                .expect("center lock")
+                .history()
+                .iter()
+                .find(|n| n.id == u64::from(id))
+                .and_then(|n| n.sender_pid());
+            assert_eq!(pid, Some(std::process::id()));
+
+            let _ = bus;
+            let _ = daemon.kill();
+        }
+
         /// A policy store that reports which thread each call ran on.
         struct ThreadStore(std::sync::mpsc::Sender<std::thread::ThreadId>);
 
@@ -1049,73 +1523,172 @@ mod tests {
             }
         }
 
-        #[test]
-        fn gtk_notifications_file_activate_and_remove_like_gnome_shell() {
-            use crate::gtk_notifications::{
-                SourceApp, GTK_NOTIFICATIONS_NAME, GTK_NOTIFICATIONS_PATH,
-            };
-            use std::collections::HashMap;
-            use zbus::{OwnedVariant, Variant};
+        struct FailingApp {
+            calls: std::sync::mpsc::Sender<String>,
+        }
+
+        #[zbus::interface(name = "org.freedesktop.Application")]
+        impl FailingApp {
+            fn activate_action(
+                &self,
+                name: String,
+                _parameter: Vec<zbus::OwnedVariant>,
+                _platform_data: std::collections::HashMap<String, zbus::OwnedVariant>,
+            ) -> zbus::fdo::Result<()> {
+                let _ = self.calls.send(name);
+                Err(zbus::fdo::Error::Failed("action failed".into()))
+            }
+        }
+
+        fn gtk_wrap(v: zbus::Variant<'static>) -> zbus::OwnedVariant {
+            zbus::Variant::Variant(Box::new(v))
+                .try_to_owned()
+                .expect("owned variant")
+        }
+
+        fn gtk_button(
+            label: &str,
+            action: &str,
+            target: zbus::Variant<'static>,
+        ) -> zbus::Variant<'static> {
+            let mut b: std::collections::HashMap<String, zbus::OwnedVariant> =
+                std::collections::HashMap::new();
+            b.insert(
+                "label".into(),
+                gtk_wrap(zbus::Variant::from(label.to_owned())),
+            );
+            b.insert(
+                "action".into(),
+                gtk_wrap(zbus::Variant::from(action.to_owned())),
+            );
+            b.insert("target".into(), gtk_wrap(target));
+            zbus::Variant::from(b)
+        }
+
+        fn gtk_notification(
+            title: &str,
+            default_action: Option<(&str, zbus::Variant<'static>)>,
+            buttons: Vec<zbus::Variant<'static>>,
+        ) -> std::collections::HashMap<String, zbus::OwnedVariant> {
+            let mut n = std::collections::HashMap::new();
+            n.insert(
+                "title".to_owned(),
+                gtk_wrap(zbus::Variant::from(title.to_owned())),
+            );
+            n.insert(
+                "body".to_owned(),
+                gtk_wrap(zbus::Variant::from("body".to_owned())),
+            );
+            n.insert(
+                "priority".to_owned(),
+                gtk_wrap(zbus::Variant::from("high".to_owned())),
+            );
+            if let Some((action, target)) = default_action {
+                n.insert(
+                    "default-action".to_owned(),
+                    gtk_wrap(zbus::Variant::from(action.to_owned())),
+                );
+                n.insert("default-action-target".to_owned(), gtk_wrap(target));
+            }
+            if !buttons.is_empty() {
+                n.insert(
+                    "buttons".to_owned(),
+                    gtk_wrap(zbus::Variant::Array(zbus::wire::Array::from(buttons))),
+                );
+            }
+            n
+        }
+
+        struct GtkBusSetup {
+            address: String,
+            daemon: std::process::Child,
+            center: Arc<Mutex<NotificationCenter>>,
+            bus: NotificationBus,
+            client: zbus::Connection,
+            opened: std::sync::mpsc::Receiver<String>,
+        }
+
+        fn gtk_bus_setup(
+            known_apps: &'static [(&'static str, &'static str)],
+        ) -> Option<GtkBusSetup> {
+            use crate::gtk_notifications::SourceApp;
 
             let Some((address, mut daemon)) = private_bus() else {
                 eprintln!("SKIP live notification test: no usable dbus-daemon on PATH");
-                return;
+                return None;
             };
             let center = shared_center();
             let mut bus = NotificationBus::new(center.clone());
-            bus.app_lookup(Arc::new(|app_id: &str| {
-                (app_id == "org.example.Notes").then(|| SourceApp {
-                    name: "Notes".into(),
-                    icon: Some("org.example.Notes".into()),
-                })
+            bus.app_lookup(Arc::new(move |app_id: &str| {
+                known_apps
+                    .iter()
+                    .find(|(id, _)| *id == app_id)
+                    .map(|(_, name)| SourceApp {
+                        name: (*name).to_owned(),
+                        icon: Some(app_id.to_owned()),
+                    })
             }));
             bus.activation_tokens(Box::new(|_| Some("token-42".to_owned())));
+            let (open_tx, opened) = std::sync::mpsc::channel();
+            bus.on_open_app(move |app_id: &str| {
+                let _ = open_tx.send(app_id.to_owned());
+            });
             let (Some(bus), Some(client)) = (owned_bus_with(bus, &address), client_conn(&address))
             else {
                 let _ = daemon.kill();
                 eprintln!("SKIP live notification test: private bus refused connections");
+                return None;
+            };
+            Some(GtkBusSetup {
+                address,
+                daemon,
+                center,
+                bus,
+                client,
+                opened,
+            })
+        }
+
+        fn gtk_proxy(client: &zbus::Connection) -> zbus::Proxy<'_> {
+            use crate::gtk_notifications::{GTK_NOTIFICATIONS_NAME, GTK_NOTIFICATIONS_PATH};
+
+            zbus::block_on(zbus::Proxy::new(
+                client,
+                GTK_NOTIFICATIONS_NAME,
+                GTK_NOTIFICATIONS_PATH,
+                GTK_NOTIFICATIONS_NAME,
+            ))
+            .expect("org.gtk.Notifications is owned")
+        }
+
+        #[test]
+        fn gtk_notifications_file_activate_and_remove_like_gnome_shell() {
+            use crate::gtk_notifications::GTK_NOTIFICATIONS_NAME;
+            use std::collections::HashMap;
+            use zbus::{OwnedVariant, Variant};
+
+            let Some(mut setup) = gtk_bus_setup(&[("org.example.Notes", "Notes")]) else {
                 return;
             };
             // The app, running and owning its id, as GApplication does.
             let (calls, called) = std::sync::mpsc::channel();
             let app = zbus::block_on(
-                zbus::connection::Builder::address(address.as_str())
+                zbus::connection::Builder::address(setup.address.as_str())
                     .name("org.example.Notes")
                     .serve_at("/org/example/Notes", StubApp { calls })
                     .build(),
             )
             .expect("stub app connects");
-            let gtk = zbus::block_on(zbus::Proxy::new(
-                &client,
-                GTK_NOTIFICATIONS_NAME,
-                GTK_NOTIFICATIONS_PATH,
-                GTK_NOTIFICATIONS_NAME,
-            ))
-            .expect("org.gtk.Notifications is owned");
-            let wrap = |v: Variant<'static>| Variant::Variant(Box::new(v)).try_to_owned().unwrap();
-            let button = |label: &str, action: &str, target: Variant<'static>| {
-                let mut b: HashMap<String, OwnedVariant> = HashMap::new();
-                b.insert("label".into(), wrap(Variant::from(label.to_owned())));
-                b.insert("action".into(), wrap(Variant::from(action.to_owned())));
-                b.insert("target".into(), wrap(target));
-                Variant::from(b)
-            };
-            let notification = |title: &str| -> HashMap<String, OwnedVariant> {
-                let mut n = HashMap::new();
-                n.insert("title".to_owned(), wrap(Variant::from(title.to_owned())));
-                n.insert("body".to_owned(), wrap(Variant::from("body".to_owned())));
-                n.insert(
-                    "priority".to_owned(),
-                    wrap(Variant::from("high".to_owned())),
-                );
-                n.insert(
-                    "buttons".to_owned(),
-                    wrap(Variant::Array(zbus::wire::Array::from(vec![
-                        button("Reply", "app.reply", Variant::from("thread-7".to_owned())),
-                        button("Snooze", "snooze", Variant::U32(5)),
-                    ]))),
-                );
-                n
+            let gtk = gtk_proxy(&setup.client);
+            let notification = |title: &str| {
+                gtk_notification(
+                    title,
+                    None,
+                    vec![
+                        gtk_button("Reply", "app.reply", Variant::from("thread-7".to_owned())),
+                        gtk_button("Snooze", "snooze", Variant::U32(5)),
+                    ],
+                )
             };
 
             // An app without a desktop file is refused, as GNOME refuses it.
@@ -1134,7 +1707,7 @@ mod tests {
                 }
                 other => panic!("expected InvalidApp, got {other:?}"),
             }
-            assert!(center.lock().unwrap().history().is_empty());
+            assert!(setup.center.lock().unwrap().history().is_empty());
 
             zbus::block_on(gtk.call::<&str, _, ()>(
                 "AddNotification",
@@ -1148,7 +1721,7 @@ mod tests {
             ))
             .expect("AddNotification replaces");
             let id = {
-                let center = center.lock().unwrap();
+                let center = setup.center.lock().unwrap();
                 assert_eq!(center.history().len(), 1, "the same id replaces");
                 let n = &center.history()[0];
                 assert_eq!((n.app(), n.summary()), ("Notes", "Second"));
@@ -1165,7 +1738,7 @@ mod tests {
             // The app. button activates the app's action, with its target
             // and an activation token.
             assert_eq!(
-                bus.invoke_action(id, "button-0"),
+                setup.bus.invoke_action(id, "button-0"),
                 Ok(Invoked::Gtk {
                     app_id: "org.example.Notes".into(),
                     open_app: false
@@ -1189,12 +1762,12 @@ mod tests {
                     .expect("signal rule");
                 zbus::block_on(zbus::MessageStream::for_match_rule(
                     rule,
-                    &client,
+                    &setup.client,
                     std::num::NonZeroUsize::new(8),
                 ))
                 .expect("signal subscription")
             };
-            assert!(bus.invoke_action(id, "button-1").is_ok());
+            assert!(setup.bus.invoke_action(id, "button-1").is_ok());
             let message = zbus::block_on(async { invoked.next().await })
                 .expect("ActionInvoked emitted")
                 .expect("signal message");
@@ -1215,26 +1788,332 @@ mod tests {
                 "token-42"
             );
             assert_eq!(
-                bus.invoke_action(id, "button-1"),
+                setup.bus.invoke_action(id, "button-1"),
                 Err(NotificationError::ActionReplayed),
                 "single use, as every banner action"
             );
             // No default action: the shell opens the app.
             assert_eq!(
-                bus.invoke_action(id, "default"),
+                setup.bus.invoke_action(id, "default"),
                 Ok(Invoked::Gtk {
                     app_id: "org.example.Notes".into(),
                     open_app: true
                 })
+            );
+            assert!(
+                setup.opened.try_recv().is_err(),
+                "running app and synchronous OpenApp do not fire fallback"
             );
 
             zbus::block_on(
                 gtk.call::<&str, _, ()>("RemoveNotification", &("org.example.Notes", "n1")),
             )
             .expect("RemoveNotification");
-            assert!(center.lock().unwrap().history().is_empty(), "removed");
+            assert!(setup.center.lock().unwrap().history().is_empty(), "removed");
             drop(app);
-            let _ = daemon.kill();
+            let _ = setup.daemon.kill();
+        }
+
+        /// A reply button's text follows the portal's documented layout:
+        /// after the target for an `app.` action, after the target and the
+        /// platform data for any other.
+        #[test]
+        fn a_gtk_reply_button_sends_its_text_once_after_the_target() {
+            use crate::gtk_notifications::{GTK_NOTIFICATIONS_NAME, REPLY_PURPOSE};
+            use crate::intake::INLINE_REPLY;
+            use std::collections::HashMap;
+            use zbus::{OwnedVariant, Variant};
+
+            let Some(mut setup) = gtk_bus_setup(&[
+                ("org.example.Chat", "Chat"),
+                ("org.example.NoOwner", "No Owner"),
+            ]) else {
+                return;
+            };
+            let (calls, called) = std::sync::mpsc::channel();
+            let app = zbus::block_on(
+                zbus::connection::Builder::address(setup.address.as_str())
+                    .name("org.example.Chat")
+                    .serve_at("/org/example/Chat", StubApp { calls })
+                    .build(),
+            )
+            .expect("stub app connects");
+            let button = |action: &str, target: Option<&str>, purpose: Option<&str>| {
+                let mut b: HashMap<String, OwnedVariant> = HashMap::new();
+                for (key, text) in [
+                    ("label", Some("Reply")),
+                    ("action", Some(action)),
+                    ("target", target),
+                    ("purpose", purpose),
+                ] {
+                    if let Some(text) = text {
+                        b.insert(key.into(), gtk_wrap(Variant::from(text.to_owned())));
+                    }
+                }
+                Variant::from(b)
+            };
+            let gtk = gtk_proxy(&setup.client);
+            let file = |app_id: &str| {
+                let payload = gtk_notification(
+                    "Lunch?",
+                    None,
+                    vec![
+                        button("app.reply", Some("thread-7"), Some(REPLY_PURPOSE)),
+                        button("app.reply", None, Some(REPLY_PURPOSE)),
+                        button("reply", Some("thread-7"), Some(REPLY_PURPOSE)),
+                        button("reply", None, Some(REPLY_PURPOSE)),
+                        button("app.mute", None, None),
+                    ],
+                );
+                zbus::block_on(
+                    gtk.call::<&str, _, ()>("AddNotification", &(app_id, "n1", payload)),
+                )
+                .expect("AddNotification files");
+                setup
+                    .center
+                    .lock()
+                    .unwrap()
+                    .gtk_notification(app_id, "n1")
+                    .expect("notification id") as u32
+            };
+            let id = file("org.example.Chat");
+            let texts = |params: &[OwnedVariant]| {
+                params
+                    .iter()
+                    .map(|p| String::try_from(p.clone()).expect("a string"))
+                    .collect::<Vec<_>>()
+            };
+            let sent = Ok(Invoked::Gtk {
+                app_id: "org.example.Chat".into(),
+                open_app: false,
+            });
+
+            for key in ["button-4", "button-5", "default", INLINE_REPLY] {
+                assert_eq!(
+                    setup.bus.reply(id, key, "hi"),
+                    Err(NotificationError::UnknownAction),
+                    "{key} takes no reply"
+                );
+            }
+            for (key, parameter) in [
+                ("button-0", vec!["thread-7", "On my way ☕"]),
+                ("button-1", vec!["On my way ☕"]),
+            ] {
+                assert_eq!(setup.bus.reply(id, key, "On my way ☕"), sent);
+                let (name, params, token) = called
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("ActivateAction reaches the app");
+                assert_eq!(name, "reply");
+                assert_eq!(texts(&params), parameter);
+                assert_eq!(token.as_deref(), Some("token-42"));
+            }
+            assert_eq!(
+                setup.bus.reply(id, "button-0", "again"),
+                Err(NotificationError::ActionReplayed)
+            );
+            assert!(called.recv_timeout(Duration::from_millis(100)).is_err());
+
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(GTK_NOTIFICATIONS_NAME)
+                .member("ActionInvoked")
+                .build()
+                .expect("signal rule");
+            let mut invoked = zbus::block_on(zbus::MessageStream::for_match_rule(
+                rule,
+                &setup.client,
+                std::num::NonZeroUsize::new(8),
+            ))
+            .expect("signal subscription");
+            for (key, target) in [("button-2", Some("thread-7")), ("button-3", None)] {
+                assert_eq!(setup.bus.reply(id, key, "On my way ☕"), sent);
+                assert_eq!(
+                    setup.bus.reply(id, key, "again"),
+                    Err(NotificationError::ActionReplayed)
+                );
+                let message = zbus::block_on(async { invoked.next().await })
+                    .expect("ActionInvoked emitted")
+                    .expect("signal message");
+                let (app_id, nid, action, mut params, platform): (
+                    String,
+                    String,
+                    String,
+                    Vec<OwnedVariant>,
+                    HashMap<String, OwnedVariant>,
+                ) = message.body().deserialize().expect("ActionInvoked body");
+                assert_eq!(
+                    (app_id.as_str(), nid.as_str(), action.as_str()),
+                    ("org.example.Chat", "n1", "reply")
+                );
+                let text = params.pop().expect("the text");
+                assert_eq!(texts(&[text]), ["On my way ☕"]);
+                let data = params.pop().expect("the platform data");
+                assert_eq!(data.value_signature().to_string(), "a{sv}");
+                let data = HashMap::<String, OwnedVariant>::try_from(data).expect("a{sv}");
+                for data in [data, platform] {
+                    assert_eq!(
+                        String::try_from(data["activation-token"].clone()).unwrap(),
+                        "token-42"
+                    );
+                }
+                assert_eq!(texts(&params), target.into_iter().collect::<Vec<_>>());
+            }
+
+            // An app that is not on the bus is opened, as for any button.
+            let id = file("org.example.NoOwner");
+            assert!(setup.bus.reply(id, "button-0", "hi").is_ok());
+            assert_eq!(
+                setup.opened.recv_timeout(Duration::from_secs(10)),
+                Ok("org.example.NoOwner".to_owned())
+            );
+            drop(app);
+            let _ = setup.daemon.kill();
+        }
+
+        #[test]
+        fn gtk_notifications_open_app_when_action_owner_is_missing() {
+            let Some(mut setup) = gtk_bus_setup(&[("org.example.NoOwner", "No Owner")]) else {
+                return;
+            };
+            let gtk = gtk_proxy(&setup.client);
+            let payload = gtk_notification(
+                "No Owner",
+                Some(("app.open", zbus::Variant::U32(42))),
+                vec![gtk_button(
+                    "Reply",
+                    "app.reply",
+                    zbus::Variant::from("thread-7".to_owned()),
+                )],
+            );
+            zbus::block_on(
+                gtk.call::<&str, _, ()>("AddNotification", &("org.example.NoOwner", "n1", payload)),
+            )
+            .expect("AddNotification files");
+            let id = setup
+                .center
+                .lock()
+                .unwrap()
+                .gtk_notification("org.example.NoOwner", "n1")
+                .expect("notification id") as u32;
+
+            // Button app. action with no bus owner falls back to opening the app.
+            assert_eq!(
+                setup.bus.invoke_action(id, "button-0"),
+                Ok(Invoked::Gtk {
+                    app_id: "org.example.NoOwner".into(),
+                    open_app: false,
+                })
+            );
+            assert_eq!(
+                setup.opened.recv_timeout(Duration::from_secs(10)),
+                Ok("org.example.NoOwner".to_owned()),
+                "ServiceUnknown falls back to opening the app"
+            );
+            assert_eq!(
+                setup.bus.invoke_action(id, "button-0"),
+                Err(NotificationError::ActionReplayed),
+                "consumed action key cannot fire twice"
+            );
+
+            // Default app. action with no bus owner falls back too.
+            assert_eq!(
+                setup.bus.invoke_action(id, "default"),
+                Ok(Invoked::Gtk {
+                    app_id: "org.example.NoOwner".into(),
+                    open_app: false,
+                })
+            );
+            assert_eq!(
+                setup.opened.recv_timeout(Duration::from_secs(10)),
+                Ok("org.example.NoOwner".to_owned()),
+                "default app. action with no owner falls back to opening the app"
+            );
+            assert_eq!(
+                setup.bus.invoke_action(id, "default"),
+                Err(NotificationError::ActionReplayed),
+                "consumed default key cannot fire twice"
+            );
+            assert!(
+                setup.opened.try_recv().is_err(),
+                "no duplicate fallback calls"
+            );
+
+            let _ = setup.daemon.kill();
+        }
+
+        #[test]
+        fn gtk_notifications_failing_running_app_action_does_not_open_app() {
+            let Some(mut setup) = gtk_bus_setup(&[
+                ("org.example.Failing", "Failing"),
+                ("org.example.NoOwner", "No Owner"),
+            ]) else {
+                return;
+            };
+            let (calls, failed_calls) = std::sync::mpsc::channel();
+            let failing_app = zbus::block_on(
+                zbus::connection::Builder::address(setup.address.as_str())
+                    .name("org.example.Failing")
+                    .serve_at("/org/example/Failing", FailingApp { calls })
+                    .build(),
+            )
+            .expect("failing app connects");
+            let gtk = gtk_proxy(&setup.client);
+            for (app_id, nid) in [
+                ("org.example.Failing", "n-fail"),
+                ("org.example.NoOwner", "n-missing"),
+            ] {
+                let payload =
+                    gtk_notification(nid, Some(("app.open", zbus::Variant::U32(42))), Vec::new());
+                zbus::block_on(gtk.call::<&str, _, ()>("AddNotification", &(app_id, nid, payload)))
+                    .expect("AddNotification files");
+            }
+            let fail_id = setup
+                .center
+                .lock()
+                .unwrap()
+                .gtk_notification("org.example.Failing", "n-fail")
+                .expect("failing id") as u32;
+            let missing_id = setup
+                .center
+                .lock()
+                .unwrap()
+                .gtk_notification("org.example.NoOwner", "n-missing")
+                .expect("missing id") as u32;
+
+            assert_eq!(
+                setup.bus.invoke_action(fail_id, "default"),
+                Ok(Invoked::Gtk {
+                    app_id: "org.example.Failing".into(),
+                    open_app: false,
+                })
+            );
+            assert_eq!(
+                failed_calls.recv_timeout(Duration::from_secs(10)),
+                Ok("open".to_owned()),
+                "running app still receives ActivateAction"
+            );
+            assert_eq!(
+                setup.bus.invoke_action(missing_id, "default"),
+                Ok(Invoked::Gtk {
+                    app_id: "org.example.NoOwner".into(),
+                    open_app: false,
+                })
+            );
+            assert_eq!(
+                setup.opened.recv_timeout(Duration::from_secs(10)),
+                Ok("org.example.NoOwner".to_owned()),
+                "only ServiceUnknown triggers the open-app fallback"
+            );
+            assert!(
+                setup
+                    .opened
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err(),
+                "running app's non-ServiceUnknown error must not open the app"
+            );
+
+            drop(failing_app);
+            let _ = setup.daemon.kill();
         }
     }
 }

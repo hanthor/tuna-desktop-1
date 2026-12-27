@@ -39,7 +39,20 @@ pub const HOVER_TIMEOUT_MS: u64 = 300;
 /// widgets/_dash.scss:105): the label's gap above the item.
 pub const LABEL_Y_OFFSET: i32 = 8;
 
-/// One ease-out-quad value on the animation clock.
+/// The room the drag placeholder's child asks for, (width, height), at
+/// 64 px icons: the icon's size by half of it along the dash
+/// (`this.iconSize`, `this.iconSize / 2`, dash.js `handleDragOver`),
+/// turned for a dock down a side.
+pub fn placeholder_size(vertical: bool) -> (i32, i32) {
+    if vertical {
+        (32, 64)
+    } else {
+        (64, 32)
+    }
+}
+
+/// One eased value on the animation clock, ease-out-quad unless said
+/// otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tween {
     pub from: f64,
@@ -47,6 +60,7 @@ pub struct Tween {
     pub start: Duration,
     /// After the slow-down factor; 0 lands at once.
     pub duration_ms: f64,
+    pub curve: Curve,
 }
 
 impl Tween {
@@ -69,6 +83,7 @@ impl Tween {
             } else {
                 0.0
             },
+            curve: Curve::OutQuad,
         }
     }
 
@@ -82,7 +97,7 @@ impl Tween {
         if t >= 1.0 {
             (self.to, true)
         } else {
-            (lerp(self.from, self.to, Curve::OutQuad.at(t)), false)
+            (lerp(self.from, self.to, self.curve.at(t)), false)
         }
     }
 }
@@ -122,6 +137,33 @@ pub fn item_tweens(
     (scale, opacity)
 }
 
+/// The room an item asks for: its child's `size` times its `scale`, in
+/// whole pixels.
+fn scaled_size(size: i32, scale: f64) -> i32 {
+    (f64::from(size) * scale).round() as i32
+}
+
+/// The padding around a dash button's icon, both sides together (the
+/// 64 px icon's button is 80 px wide).
+const ICON_PADDING: f64 = 16.0;
+
+/// The side of the box an `icon` px icon is drawn in, at item `scale`.
+/// GNOME lays the item's button out in the scaled width, leaving the icon
+/// that width less the padding, and then scales the button again.
+fn icon_box(icon: i32, scale: f64) -> f64 {
+    let button = (f64::from(icon) + ICON_PADDING) * scale;
+    (button - ICON_PADDING).clamp(0.0, f64::from(icon)) * scale
+}
+
+/// What [`IconScale`] scales its child by: the item scales the whole
+/// button by `scale` already, so this is what is left to [`icon_box`].
+fn icon_factor(icon: i32, scale: f64) -> f64 {
+    if icon <= 0 || scale <= 0.0 {
+        return 0.0;
+    }
+    icon_box(icon, scale) / (f64::from(icon) * scale)
+}
+
 /// A label's opacity eases in (150 ms) or out (100 ms) from `drawn`; a
 /// fade, so Reduced Motion keeps it.
 pub fn label_tween(drawn: f64, shown: bool, start: Duration, policy: Motion) -> Tween {
@@ -134,8 +176,8 @@ pub fn label_tween(drawn: f64, shown: bool, start: Duration, policy: Motion) -> 
 }
 
 /// The dash's fade while a window preview is dragged in the overview
-/// (`_onWindowDragBegin`/`_onWindowDragEnd`, dash.js): 125 ms
-/// ease-out-quad to opacity 128 of 255 and back to 255.
+/// (`_onWindowDragBegin`/`_onWindowDragEnd`, dash.js): 125 ms to opacity
+/// 128 of 255 ease-out-quad, and back to 255 ease-in-quad.
 pub const DRAG_FADE_MS: f64 = 125.0;
 pub const DRAG_OPACITY: f64 = 128.0 / 255.0;
 
@@ -144,14 +186,22 @@ pub const DRAG_OPACITY: f64 = 128.0 / 255.0;
 /// land it at once.
 pub fn drag_fade_tween(drawn: f64, dragging: bool, start: Duration, policy: Motion) -> Tween {
     let to = if dragging { DRAG_OPACITY } else { 1.0 };
-    Tween::new(
+    let tween = Tween::new(
         drawn,
         to,
         start,
         DRAG_FADE_MS,
         policy.allows_fades(),
         policy,
-    )
+    );
+    Tween {
+        curve: if dragging {
+            Curve::OutQuad
+        } else {
+            Curve::InQuad
+        },
+        ..tween
+    }
 }
 
 /// Drives a widget's opacity through [`drag_fade_tween`].
@@ -160,7 +210,9 @@ pub struct DragFade {
     tween: Cell<Option<Tween>>,
     /// The opacity drawn, exactly (GTK keeps a widget's in 1/255 steps).
     drawn: Cell<Option<f64>>,
+    target: Cell<Option<bool>>,
     ticking: Rc<Cell<bool>>,
+    unrealize_hooked: Cell<bool>,
 }
 
 impl DragFade {
@@ -168,22 +220,45 @@ impl DragFade {
     /// from the opacity drawn now.
     pub fn set(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, dragging: bool) {
         let widget = widget.as_ref();
+        if !self.unrealize_hooked.replace(true) {
+            let ticking = self.ticking.clone();
+            widget.connect_unrealize(move |_| ticking.set(false));
+        }
+        if self.target.replace(Some(dragging)) == Some(dragging) {
+            return;
+        }
         let drawn = self.drawn.get().unwrap_or_else(|| widget.opacity());
+        let to = if dragging { DRAG_OPACITY } else { 1.0 };
+        if (drawn - to).abs() < 1e-6 && self.tween.get().is_none() {
+            self.drawn.set(Some(to));
+            widget.set_opacity(to);
+            return;
+        }
         let animate = widget.is_mapped();
-        let start = if animate {
+        let policy = crate::motion::current();
+        let start = if animate && policy.allows_fades() {
             crate::anim_clock::now()
         } else {
             Duration::ZERO
         };
-        let mut tween = drag_fade_tween(drawn, dragging, start, crate::motion::current());
+        let mut tween = drag_fade_tween(drawn, dragging, start, policy);
         if !animate {
             tween.duration_ms = 0.0;
         }
-        trace(format_args!(
-            "drag fade {} from={drawn:.4} ms={:.0}",
-            if dragging { "dim" } else { "restore" },
-            tween.duration_ms
-        ));
+        let way = if dragging { "dim" } else { "restore" };
+        if tween.duration_ms <= 0.0 {
+            trace(format_args!(
+                "drag-fade {way} instant opacity={to:.4} motion={}",
+                policy.level.as_str()
+            ));
+        } else {
+            trace(format_args!(
+                "drag-fade {way} start from={drawn:.4} ms={:.0} motion={} clock={}",
+                tween.duration_ms,
+                policy.level.as_str(),
+                clock_name(policy)
+            ));
+        }
         self.tween.set(Some(tween));
         if self.step(widget) && !self.ticking.replace(true) {
             let me = self.clone();
@@ -204,10 +279,16 @@ impl DragFade {
             return false;
         };
         let (value, done) = tween.at(crate::anim_clock::now());
-        self.drawn.set(Some(value));
+        let prev = self.drawn.replace(Some(value));
+        if tween.duration_ms > 0.0 && prev != Some(value) {
+            trace(format_args!("drag-fade frame opacity={value:.4}"));
+        }
         widget.set_opacity(value);
         if done {
             self.tween.set(None);
+            if tween.duration_ms > 0.0 {
+                trace(format_args!("drag-fade settle opacity={value:.4}"));
+            }
         }
         !done
     }
@@ -320,6 +401,101 @@ type Settled = Box<dyn FnOnce(&DashItem)>;
 mod imp {
     use super::*;
 
+    pub struct IconScale {
+        pub child: RefCell<Option<gtk::Widget>>,
+        pub image: RefCell<Option<gtk::Image>>,
+        /// The scale of the dash item around it.
+        pub item_scale: Cell<f64>,
+        /// The drawn size last traced.
+        pub traced: Cell<(f32, f32)>,
+    }
+
+    impl Default for IconScale {
+        fn default() -> Self {
+            Self {
+                child: RefCell::default(),
+                image: RefCell::default(),
+                item_scale: Cell::new(1.0),
+                traced: Cell::default(),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for IconScale {
+        const NAME: &'static str = "TunaDashIconScale";
+        type Type = super::IconScale;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for IconScale {
+        fn dispose(&self) {
+            if let Some(child) = self.child.borrow_mut().take() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for IconScale {
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            // The child's own size: the item's room does not change.
+            match self.child.borrow().as_ref() {
+                Some(child) => child.measure(orientation, for_size),
+                None => (0, 0, -1, -1),
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            let (Some(child), Some(image)) =
+                (self.child.borrow().clone(), self.image.borrow().clone())
+            else {
+                return;
+            };
+            let item_scale = self.item_scale.get();
+            if item_scale == 1.0 {
+                child.allocate(width, height, baseline, None);
+            } else {
+                // About the centre; never zero, as in the item.
+                let factor = icon_factor(image.pixel_size(), item_scale).max(1e-3) as f32;
+                let centre = gtk::graphene::Point::new(width as f32 / 2.0, height as f32 / 2.0);
+                let transform = gtk::gsk::Transform::new()
+                    .translate(&centre)
+                    .scale(factor, factor)
+                    .translate(&gtk::graphene::Point::new(-centre.x(), -centre.y()));
+                child.allocate(width, height, baseline, Some(transform));
+            }
+            if *TRACING {
+                self.trace_drawn(&image, item_scale);
+            }
+        }
+    }
+
+    impl IconScale {
+        /// The size the image is drawn at, both scales applied, as GTK
+        /// has it.
+        fn trace_drawn(&self, image: &gtk::Image, item_scale: f64) {
+            let obj = self.obj();
+            let Some(item) = obj
+                .ancestor(super::DashItem::static_type())
+                .and_downcast::<super::DashItem>()
+            else {
+                return;
+            };
+            let Some(bounds) = image.compute_bounds(&item) else {
+                return;
+            };
+            let drawn = (bounds.width(), bounds.height());
+            if self.traced.replace(drawn) != drawn {
+                trace(format_args!(
+                    "item {} icon drawn={:.1}x{:.1} scale={item_scale:.4}",
+                    item.key(),
+                    drawn.0,
+                    drawn.1
+                ));
+            }
+        }
+    }
+
     pub struct DashItem {
         /// The item's one child (its popover label is a child too).
         pub child: RefCell<Option<gtk::Widget>>,
@@ -336,6 +512,8 @@ mod imp {
         pub settled: RefCell<Option<Settled>>,
         pub(super) label: RefCell<Option<HoverLabel>>,
         pub label_text: RefCell<String>,
+        /// The app icon that follows the item's scale, if it has one.
+        pub icon: RefCell<Option<super::IconScale>>,
     }
 
     impl Default for DashItem {
@@ -353,6 +531,7 @@ mod imp {
                 settled: RefCell::new(None),
                 label: RefCell::new(None),
                 label_text: RefCell::default(),
+                icon: RefCell::default(),
             }
         }
     }
@@ -392,8 +571,7 @@ mod imp {
             // the item's scale.
             let (min, natural, _, _) = child.measure(orientation, -1);
             let scale = self.scale.get().max(0.0);
-            let share = |v: i32| (f64::from(v) * scale).round() as i32;
-            (share(min), share(natural), -1, -1)
+            (scaled_size(min, scale), scaled_size(natural, scale), -1, -1)
         }
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
@@ -424,6 +602,33 @@ mod imp {
 }
 
 glib::wrapper! {
+    /// A dash button's app icon: laid out at its own size and drawn at
+    /// GNOME's while its item zooms ([`icon_box`]).
+    pub struct IconScale(ObjectSubclass<imp::IconScale>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl IconScale {
+    /// Around `child`, which holds `image`, at rest.
+    pub fn new(child: &impl IsA<gtk::Widget>, image: &gtk::Image) -> Self {
+        let wrapper: Self = glib::Object::new();
+        wrapper.set_halign(child.halign());
+        wrapper.set_valign(child.valign());
+        child.set_parent(&wrapper);
+        wrapper.imp().child.replace(Some(child.clone().upcast()));
+        wrapper.imp().image.replace(Some(image.clone()));
+        wrapper
+    }
+
+    fn set_item_scale(&self, scale: f64) {
+        if self.imp().item_scale.replace(scale) != scale {
+            self.queue_allocate();
+        }
+    }
+}
+
+glib::wrapper! {
     /// GNOME's DashItemContainer: one dash item, sized by its scale.
     pub struct DashItem(ObjectSubclass<imp::DashItem>)
         @extends gtk::Widget,
@@ -440,6 +645,18 @@ impl DashItem {
         item.imp().key.replace(key.to_owned());
         item.set_label_text(label);
         item
+    }
+
+    /// Draw the [`IconScale`] around `image` at GNOME's size as this
+    /// item zooms.
+    pub fn follow_icon(&self, image: &gtk::Image) {
+        let icon = image
+            .ancestor(IconScale::static_type())
+            .and_downcast::<IconScale>();
+        if let Some(icon) = icon.as_ref() {
+            icon.set_item_scale(self.imp().scale.get());
+        }
+        self.imp().icon.replace(icon);
     }
 
     pub fn key(&self) -> String {
@@ -470,6 +687,9 @@ impl DashItem {
         imp.opacity.set(opacity);
         self.set_opacity(opacity.clamp(0.0, 1.0));
         if imp.scale.replace(scale) != scale {
+            if let Some(icon) = imp.icon.borrow().as_ref() {
+                icon.set_item_scale(scale);
+            }
             self.queue_resize();
         }
     }
@@ -705,7 +925,15 @@ impl Labels {
         let motion = gtk::EventControllerMotion::new();
         {
             let (labels, item) = (Rc::downgrade(self), item.downgrade());
-            motion.connect_enter(move |_, _, _| {
+            motion.connect_enter(move |motion, _, _| {
+                // No label over the item's own open menu (the dock's
+                // window previews).
+                if motion
+                    .widget()
+                    .is_some_and(|w| w.has_css_class("menu-open"))
+                {
+                    return;
+                }
                 if let (Some(labels), Some(item)) = (labels.upgrade(), item.upgrade()) {
                     labels.sync(&item, true);
                 }
@@ -755,7 +983,10 @@ impl Labels {
                 };
                 labels.show_timeout.borrow_mut().take();
                 labels.showing.set(true);
-                if let Some(item) = target.upgrade() {
+                if let Some(item) = target
+                    .upgrade()
+                    .filter(|item| !crate::dock::menu_open(item.upcast_ref()))
+                {
                     item.ease_label(true);
                 }
             });
@@ -900,6 +1131,251 @@ mod tests {
         assert!(close(again.at(ms(125)).0, 0.25 + 0.75 * 0.75));
     }
 
+    /// GNOME 51.2's dash during a window drag (run 51813661867, artifact
+    /// gnome51-overview-drag): 125 ms with no delay, `EASE_OUT_QUAD` to
+    /// dim and `EASE_IN_QUAD` to restore, and the opacity sampled at
+    /// these times.
+    #[test]
+    fn the_window_drag_dash_fade_matches_the_gnome_51_capture() {
+        const TIMES: [u64; 8] = [0, 50, 100, 125, 150, 200, 250, 300];
+        const DIM: [f64; 8] = [255.0, 173.0, 133.0, 128.0, 128.0, 128.0, 128.0, 128.0];
+        const RESTORE: [f64; 8] = [128.0, 148.0, 209.0, 255.0, 255.0, 255.0, 255.0, 255.0];
+        for (dragging, from, gnome) in [(true, 1.0, DIM), (false, DRAG_OPACITY, RESTORE)] {
+            let tween = drag_fade_tween(from, dragging, ms(0), FULL);
+            assert_eq!(tween.duration_ms, 125.0);
+            for (t, gnome) in TIMES.into_iter().zip(gnome) {
+                let ours = tween.at(ms(t)).0 * 255.0;
+                assert!(
+                    (ours - gnome).abs() <= 1.0,
+                    "dragging {dragging}, {t} ms: {ours}, GNOME {gnome}"
+                );
+            }
+        }
+    }
+
+    /// GNOME 51.2's dash as an app's item is added and removed (run
+    /// 51888072513, artifact gnome51-overview-dash): scale and opacity
+    /// over 200 ms `EASE_OUT_QUAD`, started at the first sample
+    /// (`since_ms` 0) with no delay, so a sample's time is the tween's.
+    #[test]
+    fn items_match_the_gnome_51_capture() {
+        /// The item's width at rest: 64 px icons.
+        const SIZE: i32 = 80;
+        const TIMES: [u64; 6] = [0, 50, 100, 125, 150, 200];
+        struct Gnome {
+            shown: bool,
+            scale: [f64; 6],
+            opacity: [f64; 6],
+            /// The item's drawn width (its rectangle's).
+            drawn: [f64; 6],
+            /// The left edges of the row's first and last items (Files
+            /// and Show Apps), on either side of the sampled one.
+            first: [i32; 6],
+            last: [i32; 6],
+        }
+        let add = Gnome {
+            shown: true,
+            scale: [0.0, 0.4375, 0.75, 0.8594, 0.9375, 1.0],
+            opacity: [0.0, 111.0, 191.0, 219.0, 239.0, 255.0],
+            drawn: [0.0, 15.3125, 45.0, 59.0859, 70.3125, 80.0],
+            first: [475, 458, 445, 441, 438, 435],
+            last: [724, 742, 754, 758, 762, 764],
+        };
+        let remove = Gnome {
+            shown: false,
+            scale: [1.0, 0.5625, 0.25, 0.1406, 0.0625, 0.0],
+            opacity: [255.0, 143.0, 63.0, 35.0, 15.0, 0.0],
+            drawn: [80.0, 25.3125, 5.0, 1.582, 0.3125, 0.0],
+            first: [440, 457, 470, 474, 477, 480],
+            last: [760, 742, 730, 725, 722, 720],
+        };
+        for gnome in [add, remove] {
+            let shown = gnome.shown;
+            let from = if shown { 0.0 } else { 1.0 };
+            let (scale, opacity) = item_tweens((from, from), shown, true, ms(0), FULL);
+            for tween in [scale, opacity] {
+                assert_eq!((tween.duration_ms, tween.curve), (200.0, Curve::OutQuad));
+            }
+            // The row without the item: at the end that has none of it.
+            let gone = if shown { 0 } else { 5 };
+            let row = |i: usize| gnome.last[i] - gnome.first[i];
+            for (i, t) in TIMES.into_iter().enumerate() {
+                let at = format!("shown {shown}, {t} ms");
+                let ours = scale.at(ms(t)).0;
+                // The capture keeps four decimals.
+                assert!((ours - gnome.scale[i]).abs() <= 1e-4, "{at}: scale {ours}");
+                let level = opacity.at(ms(t)).0 * 255.0;
+                assert!(
+                    (level - gnome.opacity[i]).abs() <= 1.0,
+                    "{at}: opacity {level}, GNOME {}",
+                    gnome.opacity[i]
+                );
+                // Its room in the row: GNOME draws that width scaled.
+                let width = scaled_size(SIZE, ours);
+                if gnome.scale[i] > 0.0 {
+                    let room = gnome.drawn[i] / gnome.scale[i];
+                    assert!(
+                        (f64::from(width) - room).abs() <= 1.0,
+                        "{at}: width {width}, GNOME {room}"
+                    );
+                }
+                // And what the row grew by.
+                let grown = row(i) - row(gone);
+                assert!(
+                    (width - grown).abs() <= 1,
+                    "{at}: width {width}, GNOME's row grew {grown}"
+                );
+            }
+        }
+    }
+
+    /// GNOME 51.2's dash drag placeholder shown and hidden (run
+    /// 51915584814, artifact gnome51-overview-dash, image
+    /// `8bcb8cb669a7283fab1fc92795bd4db1a99b9ec52e6f93e6fe744700056dd273`):
+    /// scale and opacity over 200 ms `EASE_OUT_QUAD`, `since_ms` and delay
+    /// 0. Its frames show only the dash in the slot: `_dash.scss`'s
+    /// `.placeholder` has no background.
+    #[test]
+    fn the_placeholder_matches_the_gnome_51_capture() {
+        const TIMES: [u64; 6] = [0, 50, 100, 125, 150, 200];
+        struct Gnome {
+            shown: bool,
+            scale: [f64; 6],
+            opacity: [f64; 6],
+            /// The placeholder's drawn width (its rectangle's).
+            drawn: [f64; 6],
+            /// The left edges of the items before and after the slot
+            /// (Calculator, 80 px wide, and Text Editor).
+            before: [i32; 6],
+            after: [i32; 6],
+        }
+        let show = Gnome {
+            shown: true,
+            scale: [0.0, 0.4375, 0.75, 0.8594, 0.9375, 1.0],
+            opacity: [0.0, 111.0, 191.0, 219.0, 239.0, 255.0],
+            drawn: [0.0, 12.25, 36.0, 47.2656, 56.25, 64.0],
+            before: [560, 546, 536, 532, 530, 528],
+            after: [640, 654, 664, 667, 670, 672],
+        };
+        let hide = Gnome {
+            shown: false,
+            scale: [1.0, 0.5625, 0.25, 0.1406, 0.0625, 0.0],
+            opacity: [255.0, 143.0, 63.0, 35.0, 15.0, 0.0],
+            drawn: [64.0, 20.25, 4.0, 1.2656, 0.25, 0.0],
+            before: [528, 542, 552, 555, 558, 560],
+            after: [672, 658, 648, 644, 642, 640],
+        };
+        let size = placeholder_size(false).0;
+        for gnome in [show, hide] {
+            let shown = gnome.shown;
+            let from = if shown { 0.0 } else { 1.0 };
+            let (scale, opacity) = item_tweens((from, from), shown, true, ms(0), FULL);
+            for tween in [scale, opacity] {
+                assert_eq!(
+                    (tween.duration_ms, tween.curve, tween.start),
+                    (200.0, Curve::OutQuad, ms(0))
+                );
+            }
+            for (i, t) in TIMES.into_iter().enumerate() {
+                let at = format!("shown {shown}, {t} ms");
+                let ours = scale.at(ms(t)).0;
+                assert!((ours - gnome.scale[i]).abs() <= 1e-4, "{at}: scale {ours}");
+                let level = opacity.at(ms(t)).0 * 255.0;
+                assert!(
+                    (level - gnome.opacity[i]).abs() <= 1.0,
+                    "{at}: opacity {level}, GNOME {}",
+                    gnome.opacity[i]
+                );
+                let width = scaled_size(size, ours);
+                if gnome.scale[i] > 0.0 {
+                    let room = gnome.drawn[i] / gnome.scale[i];
+                    assert!(
+                        (f64::from(width) - room).abs() <= 1.0,
+                        "{at}: width {width}, GNOME {room}"
+                    );
+                }
+                let gap = gnome.after[i] - (gnome.before[i] + 80);
+                assert!(
+                    (width - gap).abs() <= 1,
+                    "{at}: width {width}, GNOME's gap {gap}"
+                );
+            }
+        }
+        // A placeholder moved to another slot (`show(false)`) is there at
+        // once.
+        let (scale, opacity) = item_tweens((0.0, 0.0), true, false, ms(0), FULL);
+        assert_eq!(
+            (scale.at(ms(0)), opacity.at(ms(0))),
+            ((1.0, true), (1.0, true))
+        );
+        // And nothing is painted in the slot.
+        assert!(
+            !include_str!("style.css").contains(".dash-placeholder"),
+            "GNOME 51 draws no placeholder fill"
+        );
+    }
+
+    /// The same capture's frames: the glyph of the started app's 64 px
+    /// icon fills 60/64 of its box, and was read 7, 30, 43 and 52 px wide
+    /// at 50, 100, 125 and 150 ms of the add and 60 px at rest.
+    #[test]
+    fn icons_match_the_gnome_51_frames() {
+        for (t, scale, glyph) in [
+            (50, 0.4375, 7.0),
+            (100, 0.75, 30.0),
+            (125, 0.8594, 43.0),
+            (150, 0.9375, 52.0),
+            (200, 1.0, 60.0),
+        ] {
+            let ours = icon_box(64, scale) * 60.0 / 64.0;
+            assert!(
+                (ours - glyph).abs() <= 1.0,
+                "{t} ms: glyph {ours}, GNOME {glyph}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_icon_box_ends_at_nothing_and_at_rest_is_whole() {
+        assert_eq!(icon_box(64, 0.0), 0.0);
+        assert_eq!(icon_box(64, 1.0), 64.0);
+        assert_eq!(icon_box(32, 1.0), 32.0);
+        // A removal, 50, 100 and 125 ms in: (80s - 16)s, never negative.
+        let (scale, _) = item_tweens((1.0, 1.0), false, true, ms(0), FULL);
+        for (t, side) in [(50, 16.3125), (100, 1.0), (125, 0.0)] {
+            let ours = icon_box(64, scale.at(ms(t)).0);
+            assert!((ours - side).abs() <= 0.01, "{t} ms: {ours}");
+        }
+    }
+
+    /// The same capture's hover label over Files, driven by the pointer:
+    /// 150 ms in and 100 ms out, `EASE_OUT_QUAD`, `since_ms` and delay 0.
+    #[test]
+    fn labels_match_the_gnome_51_capture() {
+        const SHOW: &[(u64, f64)] = &[
+            (0, 0.0),
+            (25, 77.0),
+            (50, 141.0),
+            (75, 191.0),
+            (100, 226.0),
+            (125, 247.0),
+            (150, 255.0),
+        ];
+        const HIDE: &[(u64, f64)] = &[(0, 255.0), (25, 143.0), (50, 63.0), (75, 15.0), (100, 0.0)];
+        for (shown, from, duration, gnome) in [(true, 0.0, 150.0, SHOW), (false, 1.0, 100.0, HIDE)]
+        {
+            let tween = label_tween(from, shown, ms(0), FULL);
+            assert_eq!((tween.duration_ms, tween.curve), (duration, Curve::OutQuad));
+            for &(t, gnome) in gnome {
+                let ours = tween.at(ms(t)).0 * 255.0;
+                assert!(
+                    (ours - gnome).abs() <= 1.0,
+                    "shown {shown}, {t} ms: {ours}, GNOME {gnome}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_window_drag_dims_the_dash_to_128_over_125_ms_and_restores_it() {
         let dim = drag_fade_tween(1.0, true, ms(0), FULL);
@@ -921,6 +1397,14 @@ mod tests {
             drag_fade_tween(1.0, true, ms(0), off).at(ms(0)),
             (DRAG_OPACITY, true)
         );
+        // Reduced Motion: it is a fade, so it still runs over 125 ms.
+        let reduced = Motion::from_gnome(true, true, 1.0);
+        let red_dim = drag_fade_tween(1.0, true, ms(0), reduced);
+        assert_eq!(red_dim.duration_ms, DRAG_FADE_MS);
+        assert_eq!(red_dim.at(ms(125)), (DRAG_OPACITY, true));
+        // Slow-down factor scales it.
+        let slow = Motion::from_gnome(true, false, 2.0);
+        assert_eq!(drag_fade_tween(1.0, true, ms(0), slow).duration_ms, 250.0);
     }
 
     #[test]

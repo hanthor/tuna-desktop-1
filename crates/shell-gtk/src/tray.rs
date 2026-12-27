@@ -43,10 +43,12 @@ use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
-use tuna_extension::tray::{basename, superseded, SupersedeRule, TrayIdentity};
+use tuna_extension::tray::{superseded, SupersedeRule, TrayIdentity};
 use tuna_shell_host::watcher::{
     pick_pixmap, split_service, Change, ItemInfo, ItemMethods, MenuNode, Toggle, WatcherBus,
 };
+
+use crate::tray_identity::read_identity;
 
 /// While the watcher is not ours (no bus, another watcher holds the
 /// name) or its change signals are unavailable, how often the worker
@@ -196,60 +198,6 @@ struct Worker {
     /// GIO's session connection for those reads (the watcher's own
     /// connection is zbus's).
     bus: Option<gio::DBusConnection>,
-}
-
-/// An item's `Id` and the basenames of its owner's executable and
-/// `argv[0]`, for superseding rules. Empty parts when unknown.
-fn read_identity(bus: &gio::DBusConnection, service: &str) -> (String, Vec<String>) {
-    use gio::prelude::*;
-    let (name, path) = split_service(service);
-    let call = |dest: &str, path: &str, iface: &str, method: &str, args: glib::Variant| {
-        bus.call_sync(
-            Some(dest),
-            path,
-            iface,
-            method,
-            Some(&args),
-            None,
-            gio::DBusCallFlags::NO_AUTO_START,
-            500,
-            gio::Cancellable::NONE,
-        )
-        .ok()
-    };
-    let id = call(
-        &name,
-        &path,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        ("org.kde.StatusNotifierItem", "Id").to_variant(),
-    )
-    .and_then(|reply| reply.child_value(0).as_variant())
-    .and_then(|v| v.str().map(str::to_owned))
-    .unwrap_or_default();
-    let pid = call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "GetConnectionUnixProcessID",
-        (name.as_str(),).to_variant(),
-    )
-    .and_then(|reply| reply.child_value(0).get::<u32>());
-    let mut processes = Vec::new();
-    if let Some(pid) = pid {
-        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-            processes.push(basename(&exe.to_string_lossy()));
-        }
-        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            if let Some(argv0) = cmdline.split(|b| *b == 0).next() {
-                let argv0 = basename(&String::from_utf8_lossy(argv0));
-                if !argv0.is_empty() && !processes.contains(&argv0) {
-                    processes.push(argv0);
-                }
-            }
-        }
-    }
-    (id, processes)
 }
 
 /// Re-read the registered items and send them on when they changed;
@@ -1143,6 +1091,69 @@ fn tooltip_text(title: &str, body: &str) -> Option<String> {
         (true, false) => Some(body.to_owned()),
         (false, false) => Some(format!("{title}\n{body}")),
     }
+}
+
+/// A tray button whose menu has a check row, a submenu and a separator,
+/// for the accessible bounds test. The tray has no worker.
+#[cfg(test)]
+pub(crate) fn bounds_preview() -> (gtk::MenuButton, Box<dyn std::any::Any>) {
+    let (to_worker, worker) = mpsc::channel();
+    let tray = Rc::new(Tray {
+        row: gtk::Box::new(gtk::Orientation::Horizontal, 4),
+        slots: RefCell::new(Vec::new()),
+        items: RefCell::new(Vec::new()),
+        to_worker,
+        on_popdown: Rc::new(|| {}),
+        escape_guard: Rc::default(),
+        on_tray_escape: Rc::new(|_| glib::Propagation::Proceed),
+    });
+    let row = |id, label: &str| MenuNode {
+        id,
+        label: label.to_owned(),
+        enabled: true,
+        separator: false,
+        submenu: false,
+        toggle: Toggle::None,
+        icon_name: String::new(),
+        icon_data: Vec::new(),
+        children: Vec::new(),
+    };
+    let item = Item {
+        service: ":1.1/StatusNotifierItem".into(),
+        accessible_name: "Bounds".into(),
+        icon_name: String::new(),
+        icon_theme_path: String::new(),
+        pixmap: None,
+        label: String::new(),
+        tooltip: None,
+        menu: vec![
+            MenuNode {
+                toggle: Toggle::Check(true),
+                ..row(1, "Enabled")
+            },
+            MenuNode {
+                separator: true,
+                ..row(2, "")
+            },
+            MenuNode {
+                submenu: true,
+                children: vec![row(4, "Inside")],
+                ..row(3, "More")
+            },
+            row(5, "Quit"),
+        ],
+        methods: ItemMethods::from_introspection(None),
+        identity: TrayIdentity {
+            id: "bounds".into(),
+            title: String::new(),
+            processes: Vec::new(),
+        },
+    };
+    let slot = tray.slot(&item);
+    tray.row.append(&slot.button);
+    tray.row.remove(&slot.button);
+    let button = slot.button.clone();
+    (button, Box::new((tray, slot, worker)))
 }
 
 #[cfg(test)]

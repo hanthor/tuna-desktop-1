@@ -174,10 +174,26 @@ pub fn frame_at(from: Rect, to: Rect, progress: f64, motion: Motion) -> Frame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub id: u64,
-    /// The window's geometry before the change.
+    /// The window's geometry before the change, or where it was drawn.
     pub old: Rect,
     /// Its geometry after.
     pub new: Rect,
+    /// It was drawn scaled to `old`, on its way to a place in the mosaic
+    /// (#2035).
+    pub scaled: bool,
+}
+
+impl Request {
+    /// The frame on screen before the change, for a client that last drew
+    /// `committed`: at the old position in that size, unless the window
+    /// was drawn scaled.
+    fn from(&self, committed: Size<i32, Logical>) -> Rect {
+        if self.scaled {
+            self.old
+        } else {
+            Rect::new(self.old.loc, committed)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,6 +302,11 @@ impl<T> Default for SizeChanges<T> {
 }
 
 impl<T> SizeChanges<T> {
+    pub fn clear(&mut self) {
+        self.requests.clear();
+        self.entries.clear();
+    }
+
     /// Whether a request or a running change still names window `id`.
     pub fn holds(&self, id: u64) -> bool {
         self.entries.contains_key(&id) || self.requests.iter().any(|r| r.id == id)
@@ -294,10 +315,24 @@ impl<T> SizeChanges<T> {
     /// Queue a layout change. Several before one frame fold into one:
     /// the first old geometry, the last new one.
     pub fn request(&mut self, id: u64, old: Rect, new: Rect) {
+        self.queue(id, old, new, false);
+    }
+
+    /// [`request`](Self::request) for a window drawn scaled to `old`.
+    pub fn request_scaled(&mut self, id: u64, old: Rect, new: Rect) {
+        self.queue(id, old, new, true);
+    }
+
+    fn queue(&mut self, id: u64, old: Rect, new: Rect, scaled: bool) {
         if let Some(pending) = self.requests.iter_mut().find(|r| r.id == id) {
             pending.new = new;
         } else {
-            self.requests.push(Request { id, old, new });
+            self.requests.push(Request {
+                id,
+                old,
+                new,
+                scaled,
+            });
         }
     }
 
@@ -567,17 +602,46 @@ pub struct Snapshot {
     pub id: smithay::backend::renderer::element::Id,
 }
 
+/// The part of `source`, stretched over `destination`, that lands inside
+/// `clip`, and where it lands. `None` when nothing does.
+fn clipped_source(
+    source: RectF,
+    destination: Rectangle<i32, smithay::utils::Physical>,
+    clip: Option<Rectangle<i32, smithay::utils::Physical>>,
+) -> Option<(RectF, Rectangle<i32, smithay::utils::Physical>)> {
+    let Some(clip) = clip else {
+        return Some((source, destination));
+    };
+    let shown = destination
+        .intersection(clip)
+        .filter(|shown| !shown.is_empty())?;
+    let sx = source.size.w / f64::from(destination.size.w);
+    let sy = source.size.h / f64::from(destination.size.h);
+    let off = shown.loc - destination.loc;
+    let cut = Rectangle::new(
+        (
+            source.loc.x + f64::from(off.x) * sx,
+            source.loc.y + f64::from(off.y) * sy,
+        )
+            .into(),
+        (f64::from(shown.size.w) * sx, f64::from(shown.size.h) * sy).into(),
+    );
+    Some((cut, shown))
+}
+
 fn snapshot_source(size: Size<i32, smithay::utils::Buffer>) -> RectF {
     Rectangle::from_size((f64::from(size.w), f64::from(size.h)).into())
 }
 
 /// The snapshot drawn for one output (`view`) as a texture element in
-/// physical pixels; draw it at scale 1.
+/// physical pixels, cut to `clip` (physical, as the live window is); draw
+/// it at scale 1.
 pub fn snapshot_element(
     renderer: &smithay::backend::renderer::gles::GlesRenderer,
     snapshot: &Snapshot,
     frame: &Frame,
     view: crate::runtime::View,
+    clip: Option<Rectangle<i32, smithay::utils::Physical>>,
 ) -> Option<
     smithay::backend::renderer::element::texture::TextureRenderElement<
         smithay::backend::renderer::gles::GlesTexture,
@@ -598,6 +662,7 @@ pub fn snapshot_element(
         snapshot,
         frame.snapshot_alpha,
         Rectangle::new(start, (w, h).into()),
+        clip,
     )
 }
 
@@ -608,6 +673,7 @@ pub fn snapshot_element_in_rect(
     snapshot: &Snapshot,
     alpha: f32,
     destination: Rectangle<i32, smithay::utils::Physical>,
+    clip: Option<Rectangle<i32, smithay::utils::Physical>>,
 ) -> Option<
     smithay::backend::renderer::element::texture::TextureRenderElement<
         smithay::backend::renderer::gles::GlesTexture,
@@ -616,11 +682,16 @@ pub fn snapshot_element_in_rect(
     use smithay::backend::renderer::element::texture::TextureRenderElement;
     use smithay::backend::renderer::element::Kind;
     use smithay::backend::renderer::{Renderer, Texture};
-    let start = destination.loc;
-    let (w, h) = (destination.size.w, destination.size.h);
-    if alpha <= 0.0 || w <= 0 || h <= 0 {
+    if alpha <= 0.0 || destination.size.w <= 0 || destination.size.h <= 0 {
         return None;
     }
+    // An implicit source rectangle follows the destination logical size
+    // in Smithay, cropping a shrinking snapshot to its upper-left area.
+    // Sample the entire imported texture while scaling its destination.
+    let (source, destination) =
+        clipped_source(snapshot_source(snapshot.texture.size()), destination, clip)?;
+    let start = destination.loc;
+    let (w, h) = (destination.size.w, destination.size.h);
     Some(TextureRenderElement::from_static_texture(
         snapshot.id.clone(),
         renderer.context_id(),
@@ -629,10 +700,7 @@ pub fn snapshot_element_in_rect(
         1,
         smithay::utils::Transform::Normal,
         Some(alpha),
-        // An implicit source rectangle follows the destination logical size
-        // in Smithay, cropping a shrinking snapshot to its upper-left area.
-        // Sample the entire imported texture while scaling its destination.
-        Some(snapshot_source(snapshot.texture.size())),
+        Some(source),
         Some((w, h).into()),
         None,
         Kind::Unspecified,
@@ -708,6 +776,9 @@ pub fn step_frame(
             Some("overview-or-swipe")
         } else if committed.is_none_or(|size| size.w <= 0 || size.h <= 0) {
             Some("no-buffer")
+        } else if manager.mosaic_stash(id).is_some() {
+            // Drawn in its slot, not at the rectangles the change names.
+            Some("mosaic-stash")
         } else {
             None
         };
@@ -724,11 +795,13 @@ pub fn step_frame(
             continue;
         };
         // The frame drawn now: mid-flight, where the live window is;
-        // otherwise the old position at the size the client last drew.
+        // in Mosaic's stash, its miniature; otherwise the frame it changed
+        // from.
         let from = manager
-            .size_changes()
-            .drawn_rect(id)
-            .unwrap_or(Rect::new(request.old.loc, committed));
+            .window_lifecycle()
+            .drawn_miniature(id)
+            .or_else(|| manager.size_changes().drawn_rect(id))
+            .unwrap_or(request.from(committed));
         let scale = state.scale_for(from).fractional_scale();
         let Some(texture) = render_snapshot(renderer, &surface, committed, scale) else {
             manager
@@ -750,11 +823,13 @@ pub fn step_frame(
     let shown: HashMap<u64, Live> = manager
         .render_entries()
         .into_iter()
+        // One stashed meanwhile is drawn in its slot: its transition ends.
+        .filter(|(id, _, _)| manager.mosaic_stash(*id).is_none())
         .filter_map(|(id, window, mut target)| {
             let committed = committed_size(window.wl_surface()?.as_ref())?;
             // Transitions run in workspace coordinates; a switch's slide
             // offset is added only when drawing.
-            target.loc.x -= manager.slide_dx(id);
+            target.loc -= manager.slide_offset(id);
             Some((id, Live { target, committed }))
         })
         .collect();
@@ -766,6 +841,22 @@ pub fn step_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clipped_snapshot_samples_only_the_part_that_shows() {
+        use smithay::utils::Physical;
+        let source = RectF::new((0.0, 0.0).into(), (400.0, 200.0).into());
+        let at = |x, w| Rectangle::<i32, Physical>::new((x, 0).into(), (w, 100).into());
+        // Drawn at half size across both edges of the clip.
+        let (cut, shown) = clipped_source(source, at(-50, 200), Some(at(0, 100))).unwrap();
+        assert_eq!(shown, at(0, 100));
+        assert_eq!(cut, RectF::new((100.0, 0.0).into(), (200.0, 200.0).into()));
+        assert_eq!(clipped_source(source, at(100, 200), Some(at(0, 100))), None);
+        assert_eq!(
+            clipped_source(source, at(100, 200), None),
+            Some((source, at(100, 200)))
+        );
+    }
 
     #[test]
     fn shrinking_snapshot_samples_full_texture_instead_of_destination_crop() {
@@ -912,16 +1003,30 @@ mod tests {
                 Request {
                     id: 1,
                     old: floating(),
-                    new: rect(0, 32, 640, 688)
+                    new: rect(0, 32, 640, 688),
+                    scaled: false,
                 },
                 Request {
                     id: 2,
                     old: floating(),
-                    new: maximized()
+                    new: maximized(),
+                    scaled: false,
                 },
             ]
         );
         assert!(changes.take_requests().is_empty());
+    }
+
+    /// A window springing in the mosaic is drawn scaled: its transition
+    /// starts at that size, any other at the size its client drew (#2035).
+    #[test]
+    fn a_scaled_window_starts_at_the_size_it_is_drawn() {
+        let mut changes = SizeChanges::<()>::default();
+        changes.request(1, floating(), maximized());
+        changes.request_scaled(2, floating(), maximized());
+        let taken = changes.take_requests();
+        assert_eq!(taken[0].from(size(500, 320)), rect(300, 200, 500, 320));
+        assert_eq!(taken[1].from(size(500, 320)), floating());
     }
 
     #[test]

@@ -131,8 +131,9 @@ pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// Largest coordinate or size a saved rectangle may carry.
 const MAX_COORDINATE: i64 = 1 << 20;
 
-/// A window's state, numbered as Mutter's `WindowState`
-/// (`meta-wayland-xdg-session-state.c`).
+/// A window's state, numbered like Mutter's `WindowState`
+/// (`meta-wayland-xdg-session-state.c`), with Tuna's quarter states
+/// appended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowState {
     /// Nothing worth restoring (never placed).
@@ -146,6 +147,14 @@ pub enum WindowState {
     TiledLeft,
     /// Filling the right half.
     TiledRight,
+    /// Filling the top-left quarter.
+    TiledTopLeft,
+    /// Filling the top-right quarter.
+    TiledTopRight,
+    /// Filling the bottom-left quarter.
+    TiledBottomLeft,
+    /// Filling the bottom-right quarter.
+    TiledBottomRight,
     /// Covering the output.
     Fullscreen,
 }
@@ -159,6 +168,10 @@ impl WindowState {
             WindowState::TiledLeft => 3,
             WindowState::TiledRight => 4,
             WindowState::Fullscreen => 5,
+            WindowState::TiledTopLeft => 6,
+            WindowState::TiledTopRight => 7,
+            WindowState::TiledBottomLeft => 8,
+            WindowState::TiledBottomRight => 9,
         }
     }
 
@@ -170,6 +183,10 @@ impl WindowState {
             3 => WindowState::TiledLeft,
             4 => WindowState::TiledRight,
             5 => WindowState::Fullscreen,
+            6 => WindowState::TiledTopLeft,
+            7 => WindowState::TiledTopRight,
+            8 => WindowState::TiledBottomLeft,
+            9 => WindowState::TiledBottomRight,
             _ => return None,
         })
     }
@@ -780,7 +797,7 @@ pub(crate) fn track_initial_commit(surface: &WlSurface) {
     });
 }
 
-fn has_committed(surface: &WlSurface) -> bool {
+pub(crate) fn has_committed(surface: &WlSurface) -> bool {
     with_states(surface, |states| {
         states.data_map.get::<ToplevelCommitted>().is_some()
     })
@@ -986,8 +1003,12 @@ impl WindowSessions {
 
     /// Every toplevel in a session, with what the window manager last
     /// placed: recorded at compositor exit, as Mutter records each window
-    /// it unmanages when its display closes.
-    pub(crate) fn record_all(&mut self, snapshot: impl Fn(&WlSurface) -> Option<ToplevelState>) {
+    /// it unmanages when its display closes. Returns how many it recorded.
+    pub(crate) fn record_all(
+        &mut self,
+        snapshot: impl Fn(&WlSurface) -> Option<ToplevelState>,
+    ) -> usize {
+        let mut recorded = 0;
         let now = now_micros();
         let bound: Vec<(WlSurface, Binding)> = self
             .bindings
@@ -996,6 +1017,7 @@ impl WindowSessions {
             .collect();
         for (surface, binding) in bound {
             if let Some(state) = snapshot(&surface) {
+                recorded += 1;
                 if self
                     .store
                     .record(&binding.session, &binding.name, state, now)
@@ -1004,6 +1026,7 @@ impl WindowSessions {
                 }
             }
         }
+        recorded
     }
 
     /// A toplevel's window is going away: record its last state
@@ -1249,11 +1272,19 @@ impl WindowSessions {
     /// stays as recorded, and its toplevels become inert without being
     /// recorded again (Mutter's `xdg_session_destructor`). Toplevels the
     /// client destroyed before are recorded when their window goes, as
-    /// Mutter recorded them in their destructor.
-    fn session_gone(&mut self, handle: &SessionHandle) {
-        if self.live_session(handle).is_some() {
-            self.forget_live(&handle.id, true);
-        }
+    /// Mutter recorded them in their destructor. Returns how many open
+    /// toplevels went unrecorded.
+    fn session_gone(&mut self, handle: &SessionHandle) -> usize {
+        let Some(live) = self.live_session(handle) else {
+            return 0;
+        };
+        let open = live
+            .toplevels
+            .values()
+            .filter(|surface| self.bindings.get(*surface).is_some_and(|b| !b.closed))
+            .count();
+        self.forget_live(&handle.id, true);
+        open
     }
 
     fn rename(&mut self, resource: &XdgToplevelSessionV1, handle: &ToplevelHandle, name: String) {
@@ -1391,7 +1422,14 @@ impl Dispatch<XdgSessionV1, SessionHandle> for State {
         _resource: &XdgSessionV1,
         handle: &SessionHandle,
     ) {
-        state.window_sessions.session_gone(handle);
+        let open = state.window_sessions.session_gone(handle);
+        if open > 0 {
+            // At a shutdown this says the app went before the compositor and
+            // its latest layout is lost; the Corral journey reads it (#1632).
+            eprintln!(
+                "tuna-compositor: a client left its window session: {open} open windows not recorded"
+            );
+        }
     }
 }
 
@@ -1487,11 +1525,15 @@ mod tests {
             (3, WindowState::TiledLeft),
             (4, WindowState::TiledRight),
             (5, WindowState::Fullscreen),
+            (6, WindowState::TiledTopLeft),
+            (7, WindowState::TiledTopRight),
+            (8, WindowState::TiledBottomLeft),
+            (9, WindowState::TiledBottomRight),
         ] {
             assert_eq!(state.code(), code);
             assert_eq!(WindowState::from_code(code), Some(state));
         }
-        assert_eq!(WindowState::from_code(6), None);
+        assert_eq!(WindowState::from_code(10), None);
     }
 
     #[test]
@@ -1513,7 +1555,7 @@ mod tests {
         let text = r#"{"version":1,"sessions":{"s":{"version":1,"toplevels":{
             "a":{"state":"floating","floating-rect":[1,2,3,4],"workspace":2},
             "b":{"state":1,"floating-rect":[1,2,0,4],"is-minimized":"yes","workspace":"x"},
-            "c":{"state":9,"tiled-rect":[0,0,10,10,5],"output":7},
+            "c":{"state":10,"tiled-rect":[0,0,10,10,5],"output":7},
             "d":{"state":2,"floating-rect":[1,2,3,4999999999],"workspace":-7}}}}}"#;
         let store = SessionStore::parse(text).unwrap();
         let a = store.toplevel("s", "a").unwrap();

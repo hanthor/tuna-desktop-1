@@ -10,9 +10,10 @@
 //! [`keybindings::bindings`] and [`keybindings::switcher_keys`], so a
 //! rebound key shows its new chord, and an open overlay rebuilds when
 //! any of them changes. Dakota's and Bluefin's overrides are dconf and
-//! schema-override defaults of those same keys, so they show as set. The
-//! compositor's own chords (scroll mode, Super+Shift+T) and the touch
-//! gestures are listed beside them.
+//! schema-override defaults of those same keys, so they show as set.
+//! Scroll mode's shortcuts (`org.tuna.shell.strip.keybindings`) are read
+//! the same way. The compositor's fixed chords (Super+Shift+T, Mosaic),
+//! its Super+wheel binds and the touch gestures are listed beside them.
 //!
 //! The layout follows ChromeOS's shortcut viewer, drawn natively with
 //! libadwaita: categories in a sidebar on the left, a search over the
@@ -24,26 +25,25 @@
 //! overlay's own key closes it. The surface asks for no output, and the
 //! compositor opens [`NAMESPACE`] on the current monitor (the pointer's,
 //! else the focused window's).
+//!
+//! Footer buttons start the whole tour, or Scrolling's or Mosaic's (#2015). It is an action, not
+//! a shortcut, so it is not an [`Entry`] and stays up through any search.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use gio::prelude::*;
 
-use gtk4 as gtk;
-use gtk4::gio;
-use gtk4::prelude::*;
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use libadwaita as adw;
-use libadwaita::prelude::*;
-
+use tuna_shell_control::scroll_chords::{WheelAxis, SCROLL_WHEEL_BINDS};
 use tuna_shell_control::{
     SwitcherKeyKind, MODE_NORMAL, MODE_OVERVIEW, MOD_ALT, MOD_CTRL, MOD_LOGO, MOD_SHIFT,
 };
 
 use crate::clipboard;
 use crate::keybindings::{self, Action, Binding, Target};
+use crate::layout_mode::{self, Layout};
 
 /// Tuna's own shell keybindings.
 pub const SCHEMA: &str = "org.tuna.shell.keybindings";
+/// What the overlay calls its own key.
+pub const OWN_TITLE: &str = "Show keyboard shortcuts";
 /// The overlay's key in [`SCHEMA`].
 pub const KEY: &str = "show-keyboard-shortcuts";
 /// [`KEY`]'s default, used too when the schema is not installed.
@@ -95,7 +95,7 @@ impl Category {
         }
     }
 
-    fn icon(self) -> &'static str {
+    pub fn icon(self) -> &'static str {
         match self {
             Category::Popular => "starred-symbolic",
             Category::Windows => "focus-windows-symbolic",
@@ -120,6 +120,8 @@ pub struct Entry {
     pub gestures: Vec<&'static str>,
     /// Only in scroll mode (the compositor's strip chords).
     pub scroll_mode: bool,
+    /// Only in the Mosaic layout (`org.tuna.shell.wm layout-mode` = `mosaic`).
+    pub mosaic: bool,
     /// Also listed under [`Category::Popular`].
     pub popular: bool,
 }
@@ -132,6 +134,7 @@ impl Entry {
             accels: Vec::new(),
             gestures: Vec::new(),
             scroll_mode: false,
+            mosaic: false,
             popular: false,
         }
     }
@@ -142,8 +145,8 @@ impl Entry {
             && self
                 .accels
                 .iter()
-                .filter_map(|a| crate::shell_dbus::parse_accelerator(a))
-                .any(|(_, mods)| mods & held == held)
+                .filter_map(|a| accel_mods(a))
+                .any(|mods| mods & held == held)
     }
 
     /// Whether the search `query` finds it: its description, its keys
@@ -189,6 +192,9 @@ impl Entry {
         if self.scroll_mode {
             out.push_str(" (scroll mode)");
         }
+        if self.mosaic {
+            out.push_str(" (Mosaic)");
+        }
         out
     }
 }
@@ -196,7 +202,7 @@ impl Entry {
 /// The key caps of a Mutter accelerator, modifiers first in GNOME's
 /// order: `<Shift><Super>Page_Up` is Super, Shift, Page Up.
 pub fn key_caps(accelerator: &str) -> Option<Vec<String>> {
-    let (_, mods) = crate::shell_dbus::parse_accelerator(accelerator)?;
+    let mods = accel_mods(accelerator)?;
     let key = accelerator.rsplit('>').next()?.trim();
     let mut caps: Vec<String> = [
         (MOD_LOGO, "Super"),
@@ -229,6 +235,8 @@ pub fn key_label(name: &str) -> String {
         "Home" => "Home",
         "End" => "End",
         "Print" => "Print",
+        WHEEL_VERTICAL => "Wheel ↑↓",
+        WHEEL_HORIZONTAL => "Wheel ←→",
         "Up" => "↑",
         "Down" => "↓",
         "Left" => "←",
@@ -269,9 +277,8 @@ pub fn key_label(name: &str) -> String {
     if name.len() > 1 && name.starts_with('F') && name[1..].chars().all(|c| c.is_ascii_digit()) {
         return name.to_owned();
     }
-    if let Some(c) = gtk::gdk::Key::from_name(name)
-        .and_then(|k| k.to_unicode())
-        .filter(|c| !c.is_control() && !c.is_whitespace())
+    if let Some(c) =
+        crate::keysyms::character(name).filter(|c| !c.is_control() && !c.is_whitespace())
     {
         return c.to_uppercase().collect();
     }
@@ -330,6 +337,7 @@ fn describe(action: Action) -> (Category, String, bool) {
             format!("Open a new window of app {n} in the dash"),
             false,
         ),
+        Action::NewWindowOfFocusedApp => s(C::Tiling, "Open a new window of the app"),
         Action::ToggleMessageTray => p(C::Overview, "Show the notification list"),
         Action::ToggleClipboardHistory => s(C::Overview, "Show clipboard history"),
         Action::ToggleQuickSettings => s(C::Overview, "Open the quick settings menu"),
@@ -338,8 +346,11 @@ fn describe(action: Action) -> (Category, String, bool) {
         Action::ShiftOverviewDown => s(C::Overview, "Move down through the overview"),
         Action::FocusPanel { backward: false } => s(C::Overview, "Switch system controls"),
         Action::FocusPanel { backward: true } => s(C::Overview, "Switch system controls backward"),
-        Action::ShowKeyboardShortcuts => p(C::Overview, "Show keyboard shortcuts"),
+        Action::ShowKeyboardShortcuts => p(C::Overview, OWN_TITLE),
+        Action::OpenAgent => s(C::Overview, "Open the default coding agent"),
         Action::SwitchMonitor => s(C::System, "Switch monitor"),
+        Action::RotateMonitor => s(C::System, "Rotate monitor"),
+        Action::PowerOffMonitors => s(C::System, "Turn off the displays"),
         Action::LockScreen => p(C::System, "Lock screen"),
         Action::ShowScreenshotUi => p(C::System, "Take a screenshot interactively"),
         Action::ShowScreenRecordingUi => s(C::System, "Record a screencast interactively"),
@@ -367,9 +378,20 @@ fn describe(action: Action) -> (Category, String, bool) {
         Action::BrightnessCycle => s(C::Media, "Cycle screen brightness"),
         Action::BrightnessCycleMonitor => s(C::Media, "Cycle this monitor's brightness"),
         Action::Window(action) => describe_window(action),
+        // The entry says these work in scroll mode only (`entries`).
+        Action::WorkspaceInColumn(target) | Action::MoveToWorkspaceInColumn(target) => {
+            let up = target == Target::Left;
+            let title = match (action, up) {
+                (Action::WorkspaceInColumn(_), true) => "Move to workspace above",
+                (Action::WorkspaceInColumn(_), false) => "Move to workspace below",
+                (_, true) => "Move window one workspace up",
+                (_, false) => "Move window one workspace down",
+            };
+            s(C::Workspaces, title)
+        }
         // GNOME grabs these so the chord does not reach the focused app,
         // even though the layout gives them nothing to do.
-        Action::Swallow => s(C::System, "Reserved by the desktop (does nothing)"),
+        Action::Swallow => s(C::System, "Reserved (does nothing)"),
     }
 }
 
@@ -396,6 +418,13 @@ fn describe_window(action: tuna_shell_control::WindowAction) -> (Category, Strin
         W::Maximize => s("Maximize window"),
         W::ToggleTiledLeft => s("View split on left"),
         W::ToggleTiledRight => s("View split on right"),
+        W::ToggleTiledTopLeft => s("Tile window to top left"),
+        W::ToggleTiledTopRight => s("Tile window to top right"),
+        W::ToggleTiledBottomLeft => s("Tile window to bottom left"),
+        W::ToggleTiledBottomRight => s("Tile window to bottom right"),
+        W::ToggleMosaicFloat => s("Float window above the mosaic"),
+        W::ToggleCaptureExclusion => s("Hide window from screen sharing"),
+        W::ToggleStripFloat => s("Float window above the strip, or tile it"),
         W::ToggleFullscreen => s("Toggle fullscreen"),
         W::Raise => s("Raise window above other windows"),
         W::Lower => s("Lower window below other windows"),
@@ -445,47 +474,54 @@ fn describe_switcher(kind: SwitcherKeyKind) -> (&'static str, bool) {
     }
 }
 
-/// The compositor's own scroll-mode chords
-/// (`crates/compositor/src/windows.rs` `on_workspace_key`): fixed keys,
-/// active only once Super+Shift+T switched the session to scroll mode,
-/// except that toggle itself.
-const SCROLL_CHORDS: [(&str, &str, bool); 15] = [
+/// Scroll mode's rows that are neither keys of [`STRIP_SCHEMA`] nor in
+/// [`SCROLL_WHEEL_BINDS`], as `(title, accelerator, scroll mode only)`: the
+/// toggle into and out of it, which the compositor takes in every mode, and
+/// the shell's own grab ([`keybindings::scroll_bindings`]).
+const SCROLL_CHORDS: [(&str, &str, bool); 2] = [
     (
         "Switch between floating and scroll mode",
         "<Super><Shift>t",
         false,
     ),
-    ("Focus the column on the left", "<Super>Left", true),
-    ("Focus the column on the right", "<Super>Right", true),
-    ("Move the column left", "<Super><Shift>Left", true),
-    ("Move the column right", "<Super><Shift>Right", true),
-    ("Focus the window above in the column", "<Super>Up", true),
-    ("Focus the window below in the column", "<Super>Down", true),
-    ("Move the window up in the column", "<Super><Shift>Up", true),
-    (
-        "Move the window down in the column",
-        "<Super><Shift>Down",
-        true,
-    ),
-    ("Cycle the column width", "<Super>r", true),
-    ("Cycle the column width backward", "<Super><Shift>r", true),
-    (
-        "Move the window into or out of the column on the left",
-        "<Super>bracketleft",
-        true,
-    ),
-    (
-        "Move the window into or out of the column on the right",
-        "<Super>bracketright",
-        true,
-    ),
-    (
-        "Take the next column's top window into this column",
-        "<Super>comma",
-        true,
-    ),
-    ("Move the column's bottom window out", "<Super>period", true),
+    ("Open a new window of the app", "<Super>Return", true),
 ];
+
+/// The compositor's scroll-mode shortcuts, one key per action (#2002). A
+/// row's title is its key's summary.
+const STRIP_SCHEMA: &str = "org.tuna.shell.strip.keybindings";
+
+/// The wheel's names in an [`Entry`]'s accelerators, where GDK has none.
+const WHEEL_VERTICAL: &str = "Wheel_Vertical";
+const WHEEL_HORIZONTAL: &str = "Wheel_Horizontal";
+
+/// The `(title, accelerator)` of every scroll-mode wheel bind.
+fn wheel_chords() -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for bind in SCROLL_WHEEL_BINDS {
+        for (mods, axis) in bind.wheels {
+            let held: String = [(MOD_CTRL, "<Control>"), (MOD_SHIFT, "<Shift>")]
+                .iter()
+                .filter(|(bit, _)| mods & bit != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            let wheel = match axis {
+                WheelAxis::Vertical => WHEEL_VERTICAL,
+                WheelAxis::Horizontal => WHEEL_HORIZONTAL,
+            };
+            out.push((bind.title, format!("<Super>{held}{wheel}")));
+        }
+    }
+    out
+}
+
+/// The modifiers of an [`Entry`]'s accelerator, a wheel's too.
+fn accel_mods(accelerator: &str) -> Option<u32> {
+    let key = accelerator
+        .replace(WHEEL_VERTICAL, "Up")
+        .replace(WHEEL_HORIZONTAL, "Left");
+    crate::shell_dbus::parse_accelerator(&key).map(|(_, mods)| mods)
+}
 
 /// The touch gestures GNOME 51 has (swipeTracker.js, keyboard.js), as
 /// `(category, title, gesture)`: the title merges with a keyboard row of
@@ -508,8 +544,35 @@ const GESTURES: [(Category, &str, &str); 4] = [
     ),
     (
         Category::System,
-        "Show the on-screen keyboard",
-        "Swipe up from the bottom edge of a touchscreen",
+        // A gesture cannot wrap, so the longer half goes in the title.
+        "Show the on-screen keyboard on a touchscreen",
+        "Swipe up from the bottom",
+    ),
+];
+
+/// The compositor's Mosaic chords (`crates/compositor/src/windows.rs`
+/// `mosaic_key`): fixed keys, active only while `org.tuna.shell.wm
+/// layout-mode` is `mosaic`.
+const MOSAIC_CHORDS: [(&str, &str); 8] = [
+    ("Focus the window on the left", "<Super><Control>Left"),
+    ("Focus the window on the right", "<Super><Control>Right"),
+    ("Focus the window above", "<Super><Control>Up"),
+    ("Focus the window below", "<Super><Control>Down"),
+    (
+        "Swap the window with the one on the left",
+        "<Super><Control><Shift>Left",
+    ),
+    (
+        "Swap the window with the one on the right",
+        "<Super><Control><Shift>Right",
+    ),
+    (
+        "Swap the window with the one above",
+        "<Super><Control><Shift>Up",
+    ),
+    (
+        "Swap the window with the one below",
+        "<Super><Control><Shift>Down",
     ),
 ];
 
@@ -533,7 +596,8 @@ const LISTED_MEDIA_KEYS: [&str; 14] = [
     "magnifier-zoom-out",
 ];
 
-/// One more gnome-settings-daemon media key: `(key, summary, accels)`.
+/// One key of a shortcuts schema (gnome-settings-daemon's media keys, or
+/// [`STRIP_SCHEMA`]): `(key, summary, accels)`.
 pub type MediaKey = (String, String, Vec<String>);
 
 /// gnome-settings-daemon's other bound keys (launchers, playback, power),
@@ -613,6 +677,8 @@ pub struct Sources {
     /// `org.gnome.mutter overlay-key`, alone it shows the overview.
     pub overlay_key: Option<String>,
     pub media: Vec<MediaKey>,
+    /// [`STRIP_SCHEMA`]'s keys.
+    pub strip: Vec<MediaKey>,
     pub custom: Vec<Custom>,
 }
 
@@ -636,12 +702,15 @@ pub fn entries(sources: &Sources) -> Vec<Entry> {
             }
             existing.popular |= entry.popular;
             existing.scroll_mode &= entry.scroll_mode;
+            existing.mosaic &= entry.mosaic;
         } else {
             out.push(entry);
         }
     };
     if let Some(key) = sources.overlay_key.as_deref().filter(|k| !k.is_empty()) {
         let mut entry = Entry::new(Category::Overview, "Show the overview");
+        // GNOME 51's default names both Super keys, which is no keysym.
+        let key = if key == "Super" { "Super_L" } else { key };
         entry.accels.push(key.to_owned());
         entry.popular = true;
         add(entry);
@@ -651,6 +720,10 @@ pub fn entries(sources: &Sources) -> Vec<Entry> {
         let mut entry = Entry::new(category, title);
         entry.accels.push(binding.accelerator.clone());
         entry.popular = popular;
+        entry.scroll_mode = matches!(
+            binding.action,
+            Action::WorkspaceInColumn(_) | Action::MoveToWorkspaceInColumn(_)
+        );
         add(entry);
     }
     for (accel, kind) in &sources.switcher {
@@ -664,6 +737,27 @@ pub fn entries(sources: &Sources) -> Vec<Entry> {
         let mut entry = Entry::new(Category::Tiling, title);
         entry.accels.push(accel.to_owned());
         entry.scroll_mode = scroll;
+        add(entry);
+    }
+    for (_, summary, accels) in &sources.strip {
+        let accels = accels.iter().filter(|a| !a.is_empty());
+        let mut entry = Entry::new(Category::Tiling, summary);
+        entry.accels.extend(accels.cloned());
+        entry.scroll_mode = true;
+        if !entry.accels.is_empty() {
+            add(entry);
+        }
+    }
+    for (title, accel) in wheel_chords() {
+        let mut entry = Entry::new(Category::Tiling, title);
+        entry.accels.push(accel);
+        entry.scroll_mode = true;
+        add(entry);
+    }
+    for (title, accel) in MOSAIC_CHORDS {
+        let mut entry = Entry::new(Category::Tiling, title);
+        entry.accels.push(accel.to_owned());
+        entry.mosaic = true;
         add(entry);
     }
     for (category, title, gesture) in GESTURES {
@@ -708,26 +802,107 @@ pub fn visible<'a>(all: &'a [Entry], category: Category, query: &str) -> Vec<&'a
         .collect()
 }
 
-/// The overlay's own bindings: [`KEY`] from [`SCHEMA`] when installed,
-/// else [`DEFAULT_ACCELERATOR`].
-pub fn own_bindings(settings: Option<&gio::Settings>) -> Vec<Binding> {
-    let accels: Vec<String> = match settings.filter(|s| {
-        s.settings_schema()
-            .is_some_and(|schema| schema.has_key(KEY))
-    }) {
-        Some(s) => s.strv(KEY).iter().map(|a| a.to_string()).collect(),
-        None => vec![DEFAULT_ACCELERATOR.to_owned()],
-    };
-    accels
+/// The footer's tour controls, in the order shown. Scrolling's is last, so
+/// one Shift+Tab from the search entry reaches it.
+pub const TOURS: [(Layout, &str, &str); 3] = [
+    (Layout::Windowed, layout_mode::WHOLE_TOUR_TITLE, "Tuna Tour"),
+    (
+        Layout::Mosaic,
+        layout_mode::MOSAIC_TOUR_TITLE,
+        "Mosaic Tour",
+    ),
+    (Layout::Scrolling, layout_mode::TOUR_TITLE, "Scrolling Tour"),
+];
+
+/// The tours whose footer control the search `query` names, as
+/// `(button, heading)`.
+pub fn finds_tour(query: &str) -> Vec<(&'static str, &'static str)> {
+    let query = query.to_lowercase();
+    TOURS
         .into_iter()
-        .filter(|a| !a.is_empty())
-        .map(|accelerator| Binding {
-            action: Action::ShowKeyboardShortcuts,
-            accelerator,
-            modes: MODE_NORMAL | MODE_OVERVIEW,
-            flags: 0,
+        .filter(|(_, button, _)| {
+            let button = button.to_lowercase();
+            let mut words = query.split_whitespace().peekable();
+            words.peek().is_some() && words.all(|word| button.contains(word))
         })
+        .map(|(_, button, heading)| (button, heading))
         .collect()
+}
+
+/// What a result list with no rows says, as `(title, description)`; `tours`
+/// is whether the footer has the tours' controls.
+pub fn empty_state(query: &str, tours: bool) -> (&'static str, String) {
+    let found = if tours { finds_tour(query) } else { Vec::new() };
+    match found[..] {
+        [] => ("No Results Found", "Try a different search".to_owned()),
+        [(button, heading)] => (heading, format!("Choose {button} below")),
+        _ => {
+            let buttons: Vec<_> = found.iter().map(|(button, _)| *button).collect();
+            let buttons = buttons.join(" or ");
+            ("Layout Tours", format!("Choose {buttons} below"))
+        }
+    }
+}
+
+/// [`SCHEMA`]'s key that opens the default coding agent (#1912); unbound
+/// by default.
+pub const OPEN_AGENT_KEY: &str = "open-agent";
+
+/// [`SCHEMA`]'s key that turns the displays off until the next input
+/// (#2031); unbound by default.
+pub const POWER_OFF_MONITORS_KEY: &str = "power-off-monitors";
+
+/// [`SCHEMA`]'s toggles on the focused window, unbound by default: tile it
+/// to a quarter, or untile it (#1644; `org.tuna.shell.wm corner-tiling`
+/// governs dragging only, so these work without it), and float it above
+/// the Mosaic layout, or tile it again (#2038).
+const WINDOW_TOGGLE_KEYS: [(&str, tuna_shell_control::WindowAction); 5] = {
+    use tuna_shell_control::WindowAction as W;
+    [
+        ("toggle-tiled-top-left", W::ToggleTiledTopLeft),
+        ("toggle-tiled-top-right", W::ToggleTiledTopRight),
+        ("toggle-tiled-bottom-left", W::ToggleTiledBottomLeft),
+        ("toggle-tiled-bottom-right", W::ToggleTiledBottomRight),
+        ("toggle-mosaic-float", W::ToggleMosaicFloat),
+    ]
+};
+
+/// Tuna's own bindings from [`SCHEMA`]: the overlay's [`KEY`] (else
+/// [`DEFAULT_ACCELERATOR`]), [`OPEN_AGENT_KEY`],
+/// [`POWER_OFF_MONITORS_KEY`] and [`WINDOW_TOGGLE_KEYS`] (else none) when
+/// installed.
+pub fn own_bindings(settings: Option<&gio::Settings>) -> Vec<Binding> {
+    let read = |key: &str, default: &[&str]| -> Vec<String> {
+        match settings.filter(|s| {
+            s.settings_schema()
+                .is_some_and(|schema| schema.has_key(key))
+        }) {
+            Some(s) => s.strv(key).iter().map(|a| a.to_string()).collect(),
+            None => default.iter().map(|a| (*a).to_owned()).collect(),
+        }
+    };
+    [
+        (
+            Action::ShowKeyboardShortcuts,
+            read(KEY, &[DEFAULT_ACCELERATOR]),
+        ),
+        (Action::OpenAgent, read(OPEN_AGENT_KEY, &[])),
+        (Action::PowerOffMonitors, read(POWER_OFF_MONITORS_KEY, &[])),
+    ]
+    .into_iter()
+    .chain(WINDOW_TOGGLE_KEYS.map(|(key, action)| (Action::Window(action), read(key, &[]))))
+    .flat_map(|(action, accels)| {
+        accels
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .map(move |accelerator| Binding {
+                action,
+                accelerator,
+                modes: MODE_NORMAL | MODE_OVERVIEW,
+                flags: action.grab_flags(),
+            })
+    })
+    .collect()
 }
 
 /// A schema's settings when installed.
@@ -742,19 +917,21 @@ pub fn settings() -> Option<gio::Settings> {
     schema(SCHEMA)
 }
 
-/// The GSettings the overlay reads, held for change notification.
-struct Watched {
+/// The GSettings the overlay reads, held for change notification. The
+/// layout tour's prompts read them too.
+pub struct Watched {
     shell: Option<gio::Settings>,
     wm: Option<gio::Settings>,
     mutter_keys: Option<gio::Settings>,
     media: Option<gio::Settings>,
-    own: Option<gio::Settings>,
+    pub own: Option<gio::Settings>,
     mutter: Option<gio::Settings>,
     clipboard: Option<gio::Settings>,
+    strip: Option<gio::Settings>,
 }
 
 impl Watched {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             shell: keybindings::settings(),
             wm: keybindings::wm_settings(),
@@ -763,10 +940,11 @@ impl Watched {
             own: settings(),
             mutter: schema(MUTTER_SCHEMA),
             clipboard: clipboard::settings(),
+            strip: schema(STRIP_SCHEMA),
         }
     }
 
-    fn all(&self) -> impl Iterator<Item = &gio::Settings> {
+    pub fn all(&self) -> impl Iterator<Item = &gio::Settings> {
         [
             &self.shell,
             &self.wm,
@@ -775,13 +953,14 @@ impl Watched {
             &self.own,
             &self.mutter,
             &self.clipboard,
+            &self.strip,
         ]
         .into_iter()
         .flatten()
     }
 
     /// Read every source now.
-    fn read(&self) -> Sources {
+    pub fn read(&self) -> Sources {
         // gsd's keys too: the overlay lists them whoever grabs them.
         let mut bindings = keybindings::bindings(
             self.shell.as_ref(),
@@ -805,31 +984,46 @@ impl Watched {
         let mut custom = Vec::new();
         if let Some(settings) = self.media.as_ref() {
             if let Some(schema) = settings.settings_schema() {
-                for key in schema.list_keys() {
-                    let schema_key = schema.key(&key);
-                    if schema_key.value_type().as_str() != "as" {
-                        continue;
-                    }
-                    let summary = schema_key
-                        .summary()
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    let accels = settings.strv(&key).iter().map(|a| a.to_string()).collect();
-                    media.push((key.to_string(), summary, accels));
-                }
+                media = accelerator_keys(settings, &schema);
                 if schema.has_key("custom-keybindings") {
                     custom = custom_shortcuts(settings);
                 }
             }
         }
+        let mut strip = self
+            .strip
+            .as_ref()
+            .and_then(|s| Some(accelerator_keys(s, &s.settings_schema()?)))
+            .unwrap_or_default();
+        // The schema lists its keys in no order.
+        strip.sort();
         Sources {
             bindings,
             switcher: keybindings::switcher_keys(self.wm.as_ref()),
             overlay_key,
             media,
+            strip,
             custom,
         }
     }
+}
+
+/// A schema's accelerator lists: every key holding an array of strings.
+fn accelerator_keys(settings: &gio::Settings, schema: &gio::SettingsSchema) -> Vec<MediaKey> {
+    schema
+        .list_keys()
+        .iter()
+        .filter(|key| schema.key(key).value_type().as_str() == "as")
+        .map(|key| {
+            let summary = schema.key(key).summary();
+            let accels = settings.strv(key).iter().map(|a| a.to_string()).collect();
+            (
+                key.to_string(),
+                summary.map(|s| s.to_string()).unwrap_or_default(),
+                accels,
+            )
+        })
+        .collect()
 }
 
 /// The custom shortcuts' relocatable settings, in the list's order.
@@ -855,534 +1049,47 @@ fn custom_shortcuts(media: &gio::Settings) -> Vec<Custom> {
         .collect()
 }
 
-const CSS: &str = "
-.tuna-shortcuts {
-  background-color: @dialog_bg_color;
-  color: @dialog_fg_color;
-  border-radius: 15px;
-  box-shadow: 0 1px 3px 1px rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(0, 0, 0, 0.5);
-  font-family: \"Adwaita Sans\", \"Cantarell\", sans-serif;
-  font-size: 11pt;
-}
-.tuna-shortcuts .tuna-shortcuts-header { padding: 12px 18px; }
-.tuna-shortcuts .tuna-shortcuts-sidebar { background: transparent; padding: 6px; }
-.tuna-shortcuts .tuna-shortcuts-results { padding: 12px 18px 18px 18px; }
-.tuna-shortcuts .tuna-shortcuts-modifiers { padding: 0 18px 12px 18px; }
-.tuna-keycap {
-  min-width: 20px;
-  min-height: 24px;
-  padding: 1px 7px;
-  border-radius: 6px;
-  background-color: alpha(currentColor, 0.1);
-  box-shadow: inset 0 -2px alpha(currentColor, 0.15);
-  font-size: smaller;
-  font-weight: bold;
-}
-.tuna-shortcut-row.uses-held .tuna-keycap {
-  background-color: @accent_bg_color;
-  color: @accent_fg_color;
-  box-shadow: inset 0 -2px alpha(black, 0.2);
-}
-.tuna-shortcut-row.held-dimmed { opacity: 0.45; }
-.tuna-modifier-cap:checked .tuna-keycap,
-.tuna-modifier-cap.held .tuna-keycap {
-  background-color: @accent_bg_color;
-  color: @accent_fg_color;
-}
-.tuna-modifier-cap { padding: 2px; min-height: 0; min-width: 0; }
-.tuna-gesture-chip {
-  padding: 1px 8px;
-  border-radius: 99px;
-  background-color: alpha(currentColor, 0.07);
-  font-size: smaller;
-}
-.tuna-scroll-tag {
-  padding: 1px 8px;
-  border-radius: 99px;
-  background-color: alpha(@accent_bg_color, 0.25);
-  font-size: smaller;
-}
-";
-
-/// A chord's caps, side by side.
-fn chord_widget(accel: &str) -> Option<gtk::Box> {
-    let caps = key_caps(accel)?;
-    let chord = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    chord.set_valign(gtk::Align::Center);
-    for cap in caps {
-        let label = gtk::Label::new(Some(&cap));
-        label.add_css_class("tuna-keycap");
-        chord.append(&label);
-    }
-    Some(chord)
-}
-
-const MODIFIERS: [(u32, &str); 4] = [
-    (MOD_LOGO, "Super"),
-    (MOD_CTRL, "Ctrl"),
-    (MOD_ALT, "Alt"),
-    (MOD_SHIFT, "Shift"),
-];
-
-fn mods_from_state(state: gtk::gdk::ModifierType) -> u32 {
-    use gtk::gdk::ModifierType as M;
-    let mut bits = 0;
-    if state.contains(M::SUPER_MASK) {
-        bits |= MOD_LOGO;
-    }
-    if state.contains(M::CONTROL_MASK) {
-        bits |= MOD_CTRL;
-    }
-    if state.contains(M::ALT_MASK) {
-        bits |= MOD_ALT;
-    }
-    if state.contains(M::SHIFT_MASK) {
-        bits |= MOD_SHIFT;
-    }
-    bits
-}
-
-/// The overlay.
-pub struct ShortcutsOverlay {
-    window: gtk::Window,
-    fade: crate::transient::ModalFade,
-    search: gtk::SearchEntry,
-    sidebar: gtk::ListBox,
-    results: gtk::Box,
-    modifier_caps: Vec<(u32, gtk::ToggleButton)>,
-    watched: Watched,
-    entries: RefCell<Vec<Entry>>,
-    rows: RefCell<Vec<(adw::ActionRow, Entry)>>,
-    category: Cell<Category>,
-    /// Modifiers physically held in the overlay.
-    held: Cell<u32>,
-}
-
-impl ShortcutsOverlay {
-    pub fn new(app: &gtk::Application) -> Rc<Self> {
-        if let Some(display) = gtk::gdk::Display::default() {
-            let provider = gtk::CssProvider::new();
-            provider.load_from_string(CSS);
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-            );
-        }
-        let window = gtk::Window::new();
-        window.set_application(Some(app));
-        window.set_title(Some(TITLE));
-        // The ModalDialog vignette behind it, as the run dialog has.
-        window.add_css_class("tuna-end-session");
-        window.add_css_class("tuna-shortcuts-window");
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some(NAMESPACE));
-        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-            window.set_anchor(edge, true);
-        }
-        window.set_exclusive_zone(-1);
-        window.set_keyboard_mode(KeyboardMode::Exclusive);
-
-        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        card.add_css_class("tuna-shortcuts");
-        card.set_halign(gtk::Align::Center);
-        card.set_valign(gtk::Align::Center);
-        card.set_size_request(860, 580);
-        card.set_overflow(gtk::Overflow::Hidden);
-        card.set_accessible_role(gtk::AccessibleRole::Dialog);
-        card.update_property(&[gtk::accessible::Property::Label(TITLE)]);
-
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        header.add_css_class("tuna-shortcuts-header");
-        let title = gtk::Label::new(Some(TITLE));
-        title.add_css_class("title-2");
-        title.set_hexpand(true);
-        title.set_xalign(0.0);
-        let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Search shortcuts"));
-        search.set_width_chars(28);
-        search.update_property(&[gtk::accessible::Property::Label("Search shortcuts")]);
-        let close = gtk::Button::from_icon_name("window-close-symbolic");
-        close.add_css_class("circular");
-        close.add_css_class("flat");
-        close.set_valign(gtk::Align::Center);
-        close.set_tooltip_text(Some("Close"));
-        close.update_property(&[gtk::accessible::Property::Label("Close")]);
-        header.append(&title);
-        header.append(&search);
-        header.append(&close);
-        card.append(&header);
-
-        // ChromeOS's keyboard view, reduced to the modifiers: held or
-        // toggled, a cap lights the shortcuts that use it.
-        let modifiers = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        modifiers.add_css_class("tuna-shortcuts-modifiers");
-        let hint = gtk::Label::new(Some("Hold or select a modifier to see its shortcuts"));
-        hint.add_css_class("dim-label");
-        hint.set_xalign(0.0);
-        hint.set_hexpand(true);
-        modifiers.append(&hint);
-        let mut modifier_caps = Vec::new();
-        for (bit, name) in MODIFIERS {
-            let cap = gtk::Label::new(Some(name));
-            cap.add_css_class("tuna-keycap");
-            let toggle = gtk::ToggleButton::new();
-            toggle.set_child(Some(&cap));
-            toggle.add_css_class("flat");
-            toggle.add_css_class("tuna-modifier-cap");
-            toggle.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Show shortcuts using {name}"
-            ))]);
-            modifiers.append(&toggle);
-            modifier_caps.push((bit, toggle));
-        }
-        card.append(&modifiers);
-        card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-
-        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        body.set_vexpand(true);
-        let sidebar = gtk::ListBox::new();
-        sidebar.add_css_class("navigation-sidebar");
-        sidebar.add_css_class("tuna-shortcuts-sidebar");
-        sidebar.set_selection_mode(gtk::SelectionMode::Browse);
-        sidebar.update_property(&[gtk::accessible::Property::Label("Categories")]);
-        for category in Category::ALL {
-            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row_box.set_margin_top(6);
-            row_box.set_margin_bottom(6);
-            row_box.set_margin_start(6);
-            row_box.set_margin_end(6);
-            row_box.append(&gtk::Image::from_icon_name(category.icon()));
-            let label = gtk::Label::new(Some(category.title()));
-            label.set_xalign(0.0);
-            row_box.append(&label);
-            let row = gtk::ListBoxRow::new();
-            row.set_child(Some(&row_box));
-            row.update_property(&[gtk::accessible::Property::Label(category.title())]);
-            sidebar.append(&row);
-        }
-        let sidebar_scroll = gtk::ScrolledWindow::new();
-        sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        sidebar_scroll.set_child(Some(&sidebar));
-        sidebar_scroll.set_size_request(230, -1);
-        body.append(&sidebar_scroll);
-        body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        let results = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        results.add_css_class("tuna-shortcuts-results");
-        let results_scroll = gtk::ScrolledWindow::new();
-        results_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        results_scroll.set_hexpand(true);
-        results_scroll.set_child(Some(&results));
-        body.append(&results_scroll);
-        card.append(&body);
-        window.set_child(Some(&card));
-
-        let ui = Rc::new(Self {
-            fade: crate::transient::ModalFade::new(&window),
-            window,
-            search,
-            sidebar,
-            results,
-            modifier_caps,
-            watched: Watched::new(),
-            entries: RefCell::new(Vec::new()),
-            rows: RefCell::new(Vec::new()),
-            category: Cell::new(Category::Popular),
-            held: Cell::new(0),
-        });
-        ui.connect();
-        ui
-    }
-
-    fn connect(self: &Rc<Self>) {
-        // Typing anywhere searches (GtkShortcutsWindow's key capture).
-        self.search.set_key_capture_widget(Some(&self.window));
-        {
-            let weak = Rc::downgrade(self);
-            self.search.connect_search_changed(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.render();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.sidebar.connect_row_selected(move |_, row| {
-                let (Some(ui), Some(row)) = (weak.upgrade(), row) else {
-                    return;
-                };
-                if let Some(category) = usize::try_from(row.index())
-                    .ok()
-                    .and_then(|i| Category::ALL.get(i))
-                {
-                    if ui.category.replace(*category) != *category {
-                        ui.render();
-                    }
-                }
-            });
-        }
-        for (_, toggle) in &self.modifier_caps {
-            let weak = Rc::downgrade(self);
-            toggle.connect_toggled(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.highlight();
-                }
-            });
-        }
-        if let Some(close) = self
-            .window
-            .child()
-            .and_then(|card| card.first_child())
-            .and_then(|header| header.last_child())
-            .and_downcast::<gtk::Button>()
-        {
-            let weak = Rc::downgrade(self);
-            close.connect_clicked(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.close();
-                }
-            });
-        }
-        // Escape and the overlay's own key close it; held modifiers
-        // light their shortcuts.
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        {
-            let weak = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, state| {
-                let Some(ui) = weak.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                if key == gtk::gdk::Key::Escape || ui.is_own_key(key, state) {
-                    ui.close();
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            keys.connect_modifiers(move |_, state| {
-                if let Some(ui) = weak.upgrade() {
-                    let held = mods_from_state(state);
-                    if ui.held.replace(held) != held {
-                        ui.highlight();
-                    }
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        self.window.add_controller(keys);
-        {
-            let weak = Rc::downgrade(self);
-            self.window.connect_close_request(move |_| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.close();
-                }
-                glib::Propagation::Stop
-            });
-        }
-        // Live: a rebinding while open shows at once.
-        for settings in self.watched.all() {
-            let weak = Rc::downgrade(self);
-            settings.connect_changed(None, move |_, _| {
-                if let Some(ui) = weak.upgrade() {
-                    if ui.window.is_visible() {
-                        ui.reload();
-                    }
-                }
-            });
-        }
-    }
-
-    /// Whether this press is one of the overlay's own chords (its key,
-    /// Shift aside: `<Super>question` is typed with Shift).
-    fn is_own_key(&self, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
-        let pressed = mods_from_state(state) & !MOD_SHIFT;
-        let keyval = gtk::glib::translate::IntoGlib::into_glib(key.to_lower());
-        own_bindings(self.watched.own.as_ref()).iter().any(|b| {
-            crate::shell_dbus::parse_accelerator(&b.accelerator)
-                .is_some_and(|(sym, mods)| sym == keyval && mods & !MOD_SHIFT == pressed)
-        })
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.window.is_visible()
-    }
-
-    /// Open, or close when open (the overlay's key toggles it).
-    pub fn toggle(&self) {
-        if self.is_open() {
-            self.close();
-        } else {
-            self.open();
-        }
-    }
-
-    pub fn open(&self) {
-        self.search.set_text("");
-        self.held.set(0);
-        for (_, toggle) in &self.modifier_caps {
-            toggle.set_active(false);
-        }
-        self.category.set(Category::Popular);
-        if let Some(row) = self.sidebar.row_at_index(0) {
-            self.sidebar.select_row(Some(&row));
-        }
-        self.reload();
-        self.fade.present();
-        self.search.grab_focus();
-        eprintln!(
-            "tuna-shell-gtk: keyboard shortcuts overlay open: {} shortcuts",
-            self.entries.borrow().len()
-        );
-    }
-
-    pub fn close(&self) {
-        self.fade.hide();
-    }
-
-    fn reload(&self) {
-        *self.entries.borrow_mut() = entries(&self.watched.read());
-        self.render();
-    }
-
-    /// Rebuild the result list for the category or search.
-    fn render(&self) {
-        while let Some(child) = self.results.first_child() {
-            self.results.remove(&child);
-        }
-        let query = self.search.text().to_string();
-        let entries = self.entries.borrow();
-        let shown = visible(&entries, self.category.get(), &query);
-        let mut rows = Vec::new();
-        if shown.is_empty() {
-            let empty = adw::StatusPage::builder()
-                .icon_name("edit-find-symbolic")
-                .title("No Results Found")
-                .description("Try a different search")
-                .vexpand(true)
-                .build();
-            self.results.append(&empty);
-        }
-        let searching = !query.trim().is_empty();
-        let mut groups: Vec<(Category, gtk::ListBox)> = Vec::new();
-        for entry in shown {
-            // A search groups its finds by category; a category is one list.
-            let heading = if searching {
-                entry.category
-            } else {
-                self.category.get()
-            };
-            let list = match groups.iter().find(|(c, _)| *c == heading) {
-                Some((_, list)) => list.clone(),
-                None => {
-                    let title = gtk::Label::new(Some(heading.title()));
-                    title.add_css_class("heading");
-                    title.set_xalign(0.0);
-                    if groups.is_empty() {
-                        title.set_margin_top(0);
-                    } else {
-                        title.set_margin_top(12);
-                    }
-                    self.results.append(&title);
-                    if heading == Category::Tiling {
-                        let note = gtk::Label::new(Some(
-                            "Super+Shift+T switches the session between floating windows and \
-                             scroll mode's strip of columns; the marked shortcuts work in \
-                             scroll mode.",
-                        ));
-                        note.add_css_class("dim-label");
-                        note.set_wrap(true);
-                        note.set_xalign(0.0);
-                        self.results.append(&note);
-                    }
-                    let list = gtk::ListBox::new();
-                    list.add_css_class("boxed-list");
-                    list.set_selection_mode(gtk::SelectionMode::None);
-                    list.update_property(&[gtk::accessible::Property::Label(heading.title())]);
-                    self.results.append(&list);
-                    groups.push((heading, list.clone()));
-                    list
-                }
-            };
-            // Titles are markup: custom shortcut names may hold `&` or `<`.
-            let row = adw::ActionRow::builder()
-                .title(gtk::glib::markup_escape_text(&entry.title).as_str())
-                .build();
-            row.add_css_class("tuna-shortcut-row");
-            if entry.scroll_mode {
-                let tag = gtk::Label::new(Some("Scroll mode"));
-                tag.add_css_class("tuna-scroll-tag");
-                tag.set_valign(gtk::Align::Center);
-                row.add_suffix(&tag);
-            }
-            for gesture in &entry.gestures {
-                let chip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                chip.add_css_class("tuna-gesture-chip");
-                chip.set_valign(gtk::Align::Center);
-                chip.append(&gtk::Image::from_icon_name("input-touchpad-symbolic"));
-                chip.append(&gtk::Label::new(Some(gesture)));
-                row.add_suffix(&chip);
-            }
-            for (i, accel) in entry.accels.iter().enumerate() {
-                if i > 0 {
-                    let or = gtk::Label::new(Some("or"));
-                    or.add_css_class("dim-label");
-                    row.add_suffix(&or);
-                }
-                if let Some(chord) = chord_widget(accel) {
-                    row.add_suffix(&chord);
-                }
-            }
-            // AdwActionRow is described by its (empty) subtitle label, and
-            // GTK prefers that relation over the description property.
-            let widget = row.upcast_ref::<gtk::Widget>();
-            widget.reset_relation(gtk::AccessibleRelation::DescribedBy);
-            widget.update_property(&[
-                gtk::accessible::Property::Label(&entry.title),
-                gtk::accessible::Property::Description(&entry.spoken()),
-            ]);
-            list.append(&row);
-            rows.push((row, entry.clone()));
-        }
-        *self.rows.borrow_mut() = rows;
-        self.highlight();
-    }
-
-    /// Light the rows that use the held or selected modifiers, dim the rest.
-    fn highlight(&self) {
-        let mut mods = self.held.get();
-        for (bit, toggle) in &self.modifier_caps {
-            if toggle.is_active() {
-                mods |= bit;
-            }
-            if self.held.get() & bit != 0 {
-                toggle.add_css_class("held");
-            } else {
-                toggle.remove_css_class("held");
-            }
-        }
-        for (row, entry) in self.rows.borrow().iter() {
-            let uses = entry.uses(mods);
-            if uses {
-                row.add_css_class("uses-held");
-            } else {
-                row.remove_css_class("uses-held");
-            }
-            if mods != 0 && !uses {
-                row.add_css_class("held-dimmed");
-            } else {
-                row.remove_css_class("held-dimmed");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn searching_for_the_tour_finds_its_control() {
+        for query in [
+            "tour",
+            "Scrolling",
+            " scrolling TOUR ",
+            "take the",
+            "Mosaic",
+            " mosaic tour ",
+        ] {
+            assert!(!finds_tour(query).is_empty(), "{query}");
+        }
+        for query in ["", "  ", "terminal", "tour terminal"] {
+            assert!(finds_tour(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_search_that_finds_only_the_tour_points_to_its_control() {
+        for (query, heading, button) in [
+            ("scrolling", "Scrolling Tour", layout_mode::TOUR_TITLE),
+            ("mosaic", "Mosaic Tour", layout_mode::MOSAIC_TOUR_TITLE),
+        ] {
+            let (title, description) = empty_state(query, true);
+            assert_eq!(title, heading);
+            assert_eq!(description, format!("Choose {button} below"));
+        }
+        // A search that names both points to both.
+        let (title, description) = empty_state("tour", true);
+        assert_eq!(title, "Layout Tours");
+        assert!(description.contains(layout_mode::TOUR_TITLE));
+        assert!(description.contains(layout_mode::MOSAIC_TOUR_TITLE));
+        // Without the control, and for any other search, nothing was found.
+        for (query, tour) in [("tour", false), ("qqq", true)] {
+            assert_eq!(empty_state(query, tour).0, "No Results Found", "{query}");
+        }
+    }
 
     fn binding(action: Action, accelerator: &str) -> Binding {
         Binding {
@@ -1391,6 +1098,27 @@ mod tests {
             modes: MODE_NORMAL,
             flags: 0,
         }
+    }
+
+    /// The shipped schema's settings, in memory.
+    fn shipped_settings() -> gio::Settings {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("org.tuna.shell.gschema.xml"),
+            include_str!("../../../share/glib-2.0/schemas/org.tuna.shell.gschema.xml"),
+        )
+        .unwrap();
+        assert!(std::process::Command::new("glib-compile-schemas")
+            .arg(dir.path())
+            .status()
+            .expect("glib-compile-schemas")
+            .success());
+        let source = gio::SettingsSchemaSource::from_directory(dir.path(), None, false).unwrap();
+        gio::Settings::new_full(
+            &source.lookup(SCHEMA, false).unwrap(),
+            Some(&gio::memory_settings_backend_new()),
+            None,
+        )
     }
 
     #[test]
@@ -1428,6 +1156,129 @@ mod tests {
     }
 
     #[test]
+    fn the_open_agent_key_is_unbound_by_default_and_follows_the_schema() {
+        // GNOME parity: no new default chord (#1912).
+        assert!(own_bindings(None)
+            .iter()
+            .all(|b| b.action != Action::OpenAgent));
+        let xml = include_str!("../../../share/glib-2.0/schemas/org.tuna.shell.gschema.xml");
+        let key = xml
+            .split(r#"<key name="open-agent" type="as">"#)
+            .nth(1)
+            .expect("open-agent in org.tuna.shell.keybindings");
+        assert!(key.trim_start().starts_with("<default>[]</default>"));
+        // Listed for rebinding in Settings > Keyboard.
+        let keys =
+            include_str!("../../../share/gnome-control-center/keybindings/50-tuna-shell.xml");
+        assert!(keys.contains(r#"<KeyListEntry name="open-agent""#));
+        assert_eq!(
+            describe(Action::OpenAgent).1,
+            "Open the default coding agent"
+        );
+    }
+
+    #[test]
+    fn the_power_off_monitors_key_is_unbound_by_default_and_follows_a_rebinding() {
+        let off = |b: &Binding| b.action == Action::PowerOffMonitors;
+        // GNOME parity: no new default chord (#2031).
+        assert!(!own_bindings(None).iter().any(off));
+        let own = shipped_settings();
+        assert!(own.strv(POWER_OFF_MONITORS_KEY).is_empty());
+        assert!(!own_bindings(Some(&own)).iter().any(off));
+        own.set_strv(POWER_OFF_MONITORS_KEY, ["<Shift><Super>p"])
+            .unwrap();
+        let bound: Vec<Binding> = own_bindings(Some(&own)).into_iter().filter(off).collect();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].accelerator, "<Shift><Super>p");
+        // Holding the chord blanks once.
+        assert_eq!(bound[0].flags, tuna_shell_control::GRAB_IGNORE_AUTOREPEAT);
+        // Listed for rebinding in Settings > Keyboard.
+        let keys =
+            include_str!("../../../share/gnome-control-center/keybindings/50-tuna-shell.xml");
+        assert!(keys.contains(r#"<KeyListEntry name="power-off-monitors""#));
+        let (category, title, _) = describe(Action::PowerOffMonitors);
+        assert_eq!(category, Category::System);
+        assert_eq!(title, "Turn off the displays");
+    }
+
+    #[test]
+    fn quarter_tiling_keys_are_unbound_by_default() {
+        use tuna_shell_control::WindowAction as W;
+        // GNOME parity: no new default chord (#1644).
+        let quarters = [
+            (
+                "toggle-tiled-top-left",
+                W::ToggleTiledTopLeft,
+                "Tile window to top left",
+            ),
+            (
+                "toggle-tiled-top-right",
+                W::ToggleTiledTopRight,
+                "Tile window to top right",
+            ),
+            (
+                "toggle-tiled-bottom-left",
+                W::ToggleTiledBottomLeft,
+                "Tile window to bottom left",
+            ),
+            (
+                "toggle-tiled-bottom-right",
+                W::ToggleTiledBottomRight,
+                "Tile window to bottom right",
+            ),
+            (
+                "toggle-mosaic-float",
+                W::ToggleMosaicFloat,
+                "Float window above the mosaic",
+            ),
+        ];
+        let xml = include_str!("../../../share/glib-2.0/schemas/org.tuna.shell.gschema.xml");
+        let own_schema = xml
+            .split(r#"<schema id="org.tuna.shell.keybindings""#)
+            .nth(1)
+            .and_then(|rest| rest.split("</schema>").next())
+            .expect("org.tuna.shell.keybindings");
+        let panel =
+            include_str!("../../../share/gnome-control-center/keybindings/50-tuna-shell.xml");
+        for (key, action, title) in quarters {
+            let action = Action::Window(action);
+            assert!(own_bindings(None).iter().all(|b| b.action != action));
+            let declared = own_schema
+                .split(&format!(r#"<key name="{key}" type="as">"#))
+                .nth(1)
+                .unwrap_or_else(|| panic!("{key} in org.tuna.shell.keybindings"));
+            assert!(declared.trim_start().starts_with("<default>[]</default>"));
+            assert!(panel.contains(&format!(r#"<KeyListEntry name="{key}""#)));
+            assert_eq!(describe(action).1, title);
+        }
+    }
+
+    #[test]
+    fn bound_quarter_tiling_keys_tile_that_quarter() {
+        use tuna_shell_control::WindowAction as W;
+        let own = shipped_settings();
+        for (key, action) in [
+            ("toggle-tiled-top-left", W::ToggleTiledTopLeft),
+            ("toggle-tiled-top-right", W::ToggleTiledTopRight),
+            ("toggle-tiled-bottom-left", W::ToggleTiledBottomLeft),
+            ("toggle-tiled-bottom-right", W::ToggleTiledBottomRight),
+            ("toggle-mosaic-float", W::ToggleMosaicFloat),
+        ] {
+            let quarter = |b: &Binding| b.action == Action::Window(action);
+            assert!(!own_bindings(Some(&own)).iter().any(quarter));
+            own.set_strv(key, ["<Super>F5"]).unwrap();
+            let bound: Vec<Binding> = own_bindings(Some(&own))
+                .into_iter()
+                .filter(quarter)
+                .collect();
+            assert_eq!(bound.len(), 1, "{key}");
+            assert_eq!(bound[0].accelerator, "<Super>F5");
+            // A toggle: holding the chord acts once.
+            assert_eq!(bound[0].flags, tuna_shell_control::GRAB_IGNORE_AUTOREPEAT);
+        }
+    }
+
+    #[test]
     fn super_question_is_free_in_gnome_51_and_dakota() {
         // Every GNOME 51 default the shell grabs, the switcher's and the
         // compositor's own chords: none is Super+? (Super+Shift+/).
@@ -1437,6 +1288,7 @@ mod tests {
             .collect();
         all.extend(keybindings::switcher_keys(None).into_iter().map(|(a, _)| a));
         all.extend(SCROLL_CHORDS.iter().map(|(_, a, _)| (*a).to_owned()));
+        all.extend(shipped_strip_keys().into_iter().flat_map(|(_, _, a)| a));
         // Bluefin's and Dakota's custom shortcuts and wm overrides
         // (projectbluefin/common 02-bluefin-keybindings,
         // zz0-bluefin-modifications, ohio 06-dakota-keybindings).
@@ -1466,6 +1318,76 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_chords_are_free_in_gnome_51() {
+        let mut taken: Vec<String> = keybindings::bindings(None, None, None, None, false, &[])
+            .into_iter()
+            .map(|b| b.accelerator)
+            .collect();
+        taken.extend(keybindings::switcher_keys(None).into_iter().map(|(a, _)| a));
+        // Every default GNOME 51 ships, grabbed by the shell or not.
+        taken.extend(
+            include_str!("testdata/gnome51-keybinding-defaults.txt")
+                .lines()
+                .flat_map(|line| line.split('\'').skip(1).step_by(2))
+                .map(str::to_owned),
+        );
+        let taken: Vec<(u32, u32)> = taken
+            .iter()
+            .filter_map(|a| crate::shell_dbus::parse_accelerator(a))
+            .collect();
+        assert!(taken.len() > 100);
+        for (title, accel) in MOSAIC_CHORDS {
+            let chord = crate::shell_dbus::parse_accelerator(accel).unwrap();
+            assert!(!taken.contains(&chord), "{title}: {accel}");
+        }
+    }
+
+    /// [`STRIP_SCHEMA`]'s keys as shipped, for `change` to alter.
+    pub(crate) fn strip_keys(change: impl FnOnce(&gio::Settings)) -> Vec<MediaKey> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("org.tuna.shell.gschema.xml"),
+            include_str!("../../../share/glib-2.0/schemas/org.tuna.shell.gschema.xml"),
+        )
+        .unwrap();
+        assert!(std::process::Command::new("glib-compile-schemas")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let source = gio::SettingsSchemaSource::from_directory(dir.path(), None, false).unwrap();
+        let schema = source.lookup(STRIP_SCHEMA, false).unwrap();
+        let backend = gio::memory_settings_backend_new();
+        let settings = gio::Settings::new_full(&schema, Some(&backend), None);
+        change(&settings);
+        accelerator_keys(&settings, &schema)
+    }
+
+    fn shipped_strip_keys() -> Vec<MediaKey> {
+        strip_keys(|_| ())
+    }
+
+    #[test]
+    fn scroll_mode_rows_follow_the_strip_keybindings() {
+        let strip = strip_keys(|settings| {
+            settings
+                .set_strv("cycle-column-width", ["<Super>y"])
+                .unwrap();
+            settings.set_strv("center-column", [""; 0]).unwrap();
+        });
+        assert!(strip.iter().all(|(_, summary, _)| !summary.is_empty()));
+        let all = entries(&Sources {
+            strip,
+            ..Default::default()
+        });
+        let find = |title: &str| all.iter().find(|e| e.title == title);
+        let width = find("Cycle the column width").unwrap();
+        assert_eq!(width.accels, ["<Super>y"]);
+        assert!(width.scroll_mode);
+        assert_eq!(find("Center the column"), None, "no chord, no row");
+    }
+
+    #[test]
     fn rows_merge_per_action_and_follow_rebinding() {
         let sources = Sources {
             bindings: vec![
@@ -1477,6 +1399,7 @@ mod tests {
             switcher: vec![("<Alt>Tab".into(), SwitcherKeyKind::Applications)],
             overlay_key: Some("Super_L".into()),
             media: vec![],
+            strip: shipped_strip_keys(),
             custom: vec![
                 (
                     "Terminal".into(),
@@ -1499,7 +1422,34 @@ mod tests {
         assert_eq!(find("Terminal").category, Category::Custom);
         assert!(!all.iter().any(|e| e.title == "Unbound"));
         assert!(find("Cycle the column width").scroll_mode);
+        assert!(find("Hide or show the top bar").scroll_mode);
+        for (title, accel) in [
+            (
+                "Move the column to the next workspace",
+                "<Super><Control>Page_Down",
+            ),
+            (
+                "Move the column to the previous workspace",
+                "<Super><Control>Page_Up",
+            ),
+            ("Move the workspace down", "<Super><Shift>Page_Down"),
+            ("Move the workspace up", "<Super><Shift>Page_Up"),
+        ] {
+            assert_eq!(find(title).accels, [accel]);
+            assert!(find(title).scroll_mode);
+        }
+        let new_window = find("Open a new window of the app");
+        assert_eq!(new_window.accels, ["<Super>Return"]);
+        assert!(new_window.scroll_mode);
         assert!(!find("Switch between floating and scroll mode").scroll_mode);
+        // Mosaic's chords (#2034), marked as working only there.
+        let focus = find("Focus the window on the left");
+        assert_eq!(focus.accels, ["<Super><Control>Left"]);
+        assert!(focus.mosaic && !focus.scroll_mode);
+        assert_eq!(focus.spoken(), "Super+Ctrl+← (Mosaic)");
+        let swap = find("Swap the window with the one below");
+        assert_eq!(swap.accels, ["<Super><Control><Shift>Down"]);
+        assert_eq!(swap.category, Category::Tiling);
         assert_eq!(find("Switch applications").category, Category::Windows);
         // Category order: Popular's rows come from every category.
         let categories: Vec<Category> = all.iter().map(|e| e.category).collect();
@@ -1510,6 +1460,111 @@ mod tests {
         assert!(popular.iter().any(|e| e.title == "Show keyboard shortcuts"));
         assert!(popular.iter().any(|e| e.title == "Maximize window"));
         assert!(!popular.iter().any(|e| e.title == "Restore window"));
+    }
+
+    #[test]
+    fn up_and_down_workspace_keys_are_listed_for_scroll_mode_only() {
+        let all = entries(&Sources {
+            bindings: keybindings::bindings(None, None, None, None, false, &[]),
+            ..Default::default()
+        });
+        for (title, accel, spoken) in [
+            ("Move to workspace above", "<Control><Alt>Up", "Ctrl+Alt+↑"),
+            (
+                "Move to workspace below",
+                "<Control><Alt>Down",
+                "Ctrl+Alt+↓",
+            ),
+            (
+                "Move window one workspace up",
+                "<Control><Shift><Alt>Up",
+                "Ctrl+Alt+Shift+↑",
+            ),
+            (
+                "Move window one workspace down",
+                "<Control><Shift><Alt>Down",
+                "Ctrl+Alt+Shift+↓",
+            ),
+        ] {
+            let row = all.iter().find(|e| e.title == title).expect(title);
+            assert_eq!(row.category, Category::Workspaces);
+            assert_eq!(row.accels, [accel]);
+            assert!(row.scroll_mode && !row.mosaic);
+            assert_eq!(row.spoken(), format!("{spoken} (scroll mode)"));
+        }
+        // GNOME's own keys work in every layout.
+        let left = all
+            .iter()
+            .find(|e| e.title == "Move to workspace on the left");
+        assert!(!left.unwrap().scroll_mode);
+        // cycle-panels alone is left doing nothing.
+        let reserved = all
+            .iter()
+            .find(|e| e.title == "Reserved (does nothing)")
+            .unwrap();
+        assert_eq!(
+            reserved.accels,
+            ["<Control><Alt>Escape", "<Shift><Control><Alt>Escape"]
+        );
+    }
+
+    #[test]
+    fn scroll_mode_rows_say_what_the_compositor_does() {
+        let strip = shipped_strip_keys();
+        let all = entries(&Sources {
+            strip: strip.clone(),
+            ..Default::default()
+        });
+        let titles = |accel: &str| -> Vec<&str> {
+            all.iter()
+                .filter(|e| e.scroll_mode && e.accels.iter().any(|a| a == accel))
+                .map(|e| e.title.as_str())
+                .collect()
+        };
+        for (accel, title) in [
+            ("<Super><Shift>r", "Cycle the window height"),
+            ("<Super><Alt>r", "Cycle the column width backward"),
+            ("<Super>comma", "Focus the column on the left"),
+            ("<Super>period", "Focus the column on the right"),
+            (
+                "<Super>bracketleft",
+                "Slide the view left without moving focus",
+            ),
+            ("<Super>equal", "Grow the column"),
+            ("<Super>Home", "Focus the first column"),
+            ("<Super>BackSpace", "Close the focused window"),
+        ] {
+            assert_eq!(titles(accel), [title], "{accel}");
+        }
+        // Every chord and wheel bind the compositor dispatches has a row,
+        // which draws and speaks it; an action without a chord has none.
+        let (keys, unbound): (Vec<_>, Vec<_>) = strip
+            .iter()
+            .map(|(_, title, a)| (title.as_str(), a.len()))
+            .partition(|(_, chords)| *chords > 0);
+        assert!(unbound.iter().any(|(t, _)| *t == "Focus the second column"));
+        for (title, _) in unbound {
+            assert!(all.iter().all(|e| e.title != title), "{title}");
+        }
+        let keys = keys.into_iter();
+        let wheels = SCROLL_WHEEL_BINDS.iter().map(|b| (b.title, b.wheels.len()));
+        for (title, _) in keys.clone().chain(wheels.clone()) {
+            assert!(all.iter().any(|e| e.scroll_mode && e.title == title));
+        }
+        let listed: usize = all
+            .iter()
+            .filter(|e| e.scroll_mode)
+            .map(|e| e.accels.iter().filter(|a| key_caps(a).is_some()).count())
+            .sum();
+        // Super+Return is the shell's.
+        let bound: usize = keys.chain(wheels).map(|(_, n)| n).sum();
+        assert_eq!(listed, bound + 1);
+        let wheel = all
+            .iter()
+            .find(|e| e.title == "Move the column to the workspace above or below")
+            .unwrap();
+        assert_eq!(wheel.spoken(), "Super+Ctrl+Wheel ↑↓ (scroll mode)");
+        assert!(wheel.uses(MOD_LOGO | MOD_CTRL));
     }
 
     #[test]

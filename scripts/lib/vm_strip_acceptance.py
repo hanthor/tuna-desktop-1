@@ -248,6 +248,11 @@ def gap_after_move(gap, step):
 
 
 STRIP_GAP = 16
+INSERT_HINT = 300
+OUTPUT_WIDTH = 1280
+OUTPUT_HEIGHT = 800
+# How far a drag goes before its window leaves the strip.
+LIFT_DISTANCE = 8
 
 
 def column_stack(found, top, bottom, *, width, full, y):
@@ -315,6 +320,102 @@ def strip_insert(columns, x, y, *, gap=STRIP_GAP):
         if inside is not None and nearest[0] > inside[0]:
             return ('tile', over, inside[1])
     return ('column', nearest[1])
+
+
+def strip_closed_up(sample, columns):
+    """Whether `columns` are laid out as if they were the whole strip.
+
+    The first starts at the strip's start, within a pixel of the view's
+    rounding, and each next one a gap past the one before it: a lifted window
+    has left no slot, not even in front of them."""
+    offset = sample['inventory']['state'].get('strip_offset')
+    if type(offset) not in (int, float):
+        raise RuntimeError('genuine strip view offset missing')
+    return (bool(columns) and abs(columns[0][0][0] - (STRIP_GAP - offset)) <= 1
+            and all(right[0][0] == left[0][0] + left[0][2] + STRIP_GAP
+                    for left, right in zip(columns, columns[1:])))
+
+
+def lifted_drop_target(sample, found, mover, beside, side, press):
+    """Where to carry the lifted `mover` to drop it in the gap `side` ('before'
+    or 'after') `beside`'s column: that quarter of the column, at its middle
+    height, where the gap and not a window boundary is nearest.
+
+    `sample` is the settled strip the drop goes by, closed up behind the
+    mover. A layout that still has the mover's slot is refused."""
+    if side not in ('before', 'after'):
+        raise RuntimeError('invalid drop side')
+    columns = remaining_columns(sample, found, mover)
+    if not strip_closed_up(sample, columns):
+        raise RuntimeError('actual strip did not close up behind the lifted window')
+    slot = drop_slot(sample, found, mover, beside)
+    left, top, width, height = columns[slot][0]
+    if side == 'after':
+        slot += 1
+        x = min(OUTPUT_WIDTH - 20, left + 3 * width // 4)
+    else:
+        x = max(20, left + width // 4)
+    y = top + height // 2
+    if not (0 <= x < OUTPUT_WIDTH and 0 <= y < OUTPUT_HEIGHT):
+        raise RuntimeError('actual drop target is outside the output')
+    if (x - press[0]) ** 2 + (y - press[1]) ** 2 < LIFT_DISTANCE ** 2:
+        raise RuntimeError('actual drop target is within 8px of the press')
+    if strip_insert(columns, x, y) != ('column', slot):
+        raise RuntimeError(f'actual drop target is not the gap {side} {beside}')
+    return x, y
+
+
+def second_button_keeps_drag(ready, button, hinted, before, hint_shown):
+    """Right-click twice while the left button holds lifted Alpha.
+
+    niri's right click during a move (#1668) toggles whether the drop lands in
+    the strip or the floating layer: the first takes the insert hint away, the
+    second brings the same hint back. `hinted` is the settled drag before the
+    clicks and `before` its windows. Each toggle must leave the drag with its
+    initiating button: Alpha keeps the rectangle it was lifted with (a drop
+    would move it), the strip stays closed up without it, and its client sees
+    no button and starts no other move or resize."""
+    fields = ('move_requests', 'resize_requests', 'delivered_buttons')
+    counts = hinted['fixture']['windows']['alpha']
+    def held(sample, found):
+        actual = sample['fixture']['windows']['alpha']
+        return (all(actual[field] == counts[field] for field in fields)
+                and found['alpha']['rect'] == before['alpha']['rect']
+                and strip_closed_up(sample, remaining_columns(sample, found, 'alpha')))
+    def click():
+        button(True, 'right')
+        button(False, 'right')
+    click()
+    ready('scroll', extra=lambda sample, found: (
+        sample['inventory']['state']['tile_preview'] is None and held(sample, found)))
+    click()
+    return ready('scroll', extra=lambda sample, found: hint_shown(sample, found) and held(sample, found))
+
+
+def insert_hint_x(columns, slot, *, gap=STRIP_GAP):
+    """niri 26.04 `insert_hint_area` for a new column at `slot`: beside the
+    first or last column, else over the gap, at least half on the output."""
+    if slot == 0:
+        x = columns[0][0][0] - gap - INSERT_HINT
+    elif slot == len(columns):
+        x = columns[-1][0][0] + columns[-1][0][2] + gap
+    else:
+        x = columns[slot][0][0] - gap // 2 - INSERT_HINT // 2
+    return max(-INSERT_HINT // 2, min(x, OUTPUT_WIDTH - INSERT_HINT // 2))
+
+
+def clear_of_hint(rect, preview):
+    """The part of a window beside the insert hint. The translucent 300px hint
+    is drawn over the window it ends at, so the window's own color shows only beside it."""
+    x, y, w, h = rect
+    if not preview:
+        return rect
+    left, _, width, _ = preview['rect']
+    right = left + width
+    if right <= x or left >= x + w:
+        return rect
+    before, after = left - x, x + w - right
+    return [x, y, max(before, 0), h] if before >= after else [right, y, after, h]
 
 
 def colored_frame(image, rect, color):
@@ -854,7 +955,8 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
                     raise RuntimeError('actual framebuffer dimensions differ from admitted viewport')
                 try:
                     diagnostic['ppm_rgb_verified'] = False
-                    colored_frame(actual_image, found[role]['rect'], COLORS[role])
+                    body = clear_of_hint(found[role]['rect'], sample['inventory']['state'].get('tile_preview'))
+                    colored_frame(actual_image, body, COLORS[role])
                     diagnostic['ppm_rgb_verified'] = True
                     # QMP PNG and PPM are separate acquisitions. Validate both actual
                     # images; an earlier unvalidated PNG is not a qualified walkthrough.
@@ -866,7 +968,7 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
                         png_image = frame.convert('RGB')
                         diagnostic['png_rgb_verified'] = False
                         colored_frame((png_image.width, png_image.height, png_image.tobytes()),
-                                      found[role]['rect'], COLORS[role])
+                                      body, COLORS[role])
                         diagnostic['png_rgb_verified'] = True
                     if time.monotonic() >= capture_deadline:
                         raise TimeoutError('installed framebuffer capture exceeded deadline')
@@ -998,34 +1100,44 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         button(False)
         resized = ready('scroll', extra=lambda sample, found: found['alpha']['rect'][2] == rect[2] + delta)
         capture('05-pointer-width', resized)
+        # Alpha leaves the strip once dragged 8px and the other columns close
+        # up, possibly under a moved view, so every drop target comes from the
+        # settled strip after the first 12px. As with the resize grip above, a
+        # motion queued right behind the press can carry the press along, with
+        # no travel left to lift Alpha: see the press start the move first.
+        def held_alpha(sample, found):
+            return (sample['inventory']['state']['tile_preview'] or {}).get('window') == found['alpha']['id']
+        def lifted_alpha(sample, found):
+            return held_alpha(sample, found) and strip_closed_up(sample, remaining_columns(sample, found, 'alpha'))
+        def title_move_since(before):
+            return lambda sample, found: (
+                sample['fixture']['windows']['alpha']['move_requests']
+                > before['fixture']['windows']['alpha']['move_requests'] and held_alpha(sample, found))
         # Reorder via actual custom titlebar Gdk begin_move. The compositor
         # drops at the column boundary nearest the pointer (niri insert
         # position), so carry the press to the middle height of Beta's right
         # quarter: the gap after Beta, not Beta's top edge, is nearest.
         current = windows(resized, original, edge=edge)
-        alpha, beta = current['alpha']['rect'], current['beta']['rect']
+        alpha = current['alpha']['rect']
         origin_x, origin_y = alpha[0] + 24, alpha[1] + 20
-        target_x = min(1260, beta[0] + 3 * beta[2] // 4)
-        target_y = alpha[1] + alpha[3] // 2
-        after = drop_slot(resized, current, 'alpha', 'beta') + 1
-        if strip_insert(remaining_columns(resized, current, 'alpha'), target_x, target_y) != ('column', after):
-            raise RuntimeError('actual reorder target is not the gap after Beta')
         move(origin_x, origin_y)
         button(True)
+        ready('scroll', extra=title_move_since(resized))
         move(origin_x + 12, origin_y)
-        dragging = ready('scroll', extra=lambda sample, found: (sample['fixture']['windows']['alpha']['move_requests'] > resized['fixture']['windows']['alpha']['move_requests'] and (sample['inventory']['state']['tile_preview'] or {}).get('window') == found['alpha']['id']))
+        dragging = ready('scroll', extra=lifted_alpha)
+        target_x, target_y = lifted_drop_target(
+            dragging, windows(dragging, original, edge=edge), 'alpha', 'beta', 'after', (origin_x, origin_y))
         move(target_x, target_y)
         def after_beta(sample, found):
             preview = sample['inventory']['state']['tile_preview'] or {}
             bar = preview.get('rect', [])
-            beta_now = found['beta']['rect']
+            hint = insert_hint_x(remaining_columns(sample, found, 'alpha'),
+                                 drop_slot(sample, found, 'alpha', 'beta') + 1)
             return (preview.get('window') == found['alpha']['id'] and len(bar) == 4
-                    and bar[2] == 8 and bar[0] == beta_now[0] + beta_now[2] + STRIP_GAP - 4)
-        ready('scroll', extra=after_beta)
+                    and bar[2] == INSERT_HINT and bar[0] == hint)
+        hinted = ready('scroll', extra=after_beta)
         # A real second button must not replace the initiating owner.
-        button(True, 'right')
-        button(False, 'right')
-        still_owned = ready('scroll', extra=lambda sample, found: (sample['inventory']['state']['tile_preview'] or {}).get('window') == found['alpha']['id'])
+        still_owned = second_button_keeps_drag(ready, button, hinted, windows(hinted, original, edge=edge), after_beta)
         button(False)
         reordered = ready('scroll', still_owned, extra=lambda sample, found: (sample['inventory']['state']['tile_preview'] is None and found['alpha']['rect'][0] > found['beta']['rect'][0]))
         capture('06-pointer-reorder', reordered)
@@ -1033,27 +1145,27 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         # a held titlebar move when switching VT and returning.
         before_cancel = windows(reordered, original, edge=edge)
         rect = before_cancel['alpha']['rect']
-        beta_rect = before_cancel['beta']['rect']
         # Grab near the visible right side of the title; then carry the
         # pointer to the middle height of Beta's left quarter, where the gap
         # before Beta is the nearest boundary.
         grab_x = min(1250, rect[0] + rect[2] - 24)
         if not rect[0] < grab_x < rect[0] + rect[2]:
             raise RuntimeError('actual cancellation title target is not visible')
-        target_x = max(20, beta_rect[0] + beta_rect[2] // 4)
-        target_y = rect[1] + rect[3] // 2
-        if strip_insert(remaining_columns(reordered, before_cancel, 'alpha'), target_x, target_y) != ('column', drop_slot(reordered, before_cancel, 'alpha', 'beta')):
-            raise RuntimeError('actual cancellation target is not the gap before Beta')
         move(grab_x, rect[1] + 20)
         button(True)
+        ready('scroll', extra=title_move_since(reordered))
         move(grab_x - 12, rect[1] + 20)
-        ready('scroll', extra=lambda sample, found: (sample['inventory']['state']['tile_preview'] or {}).get('window') == found['alpha']['id'])
+        lifted = ready('scroll', extra=lifted_alpha)
+        target_x, target_y = lifted_drop_target(
+            lifted, windows(lifted, original, edge=edge), 'alpha', 'beta', 'before', (grab_x, rect[1] + 20))
         move(target_x, target_y)
         def before_beta(sample, found):
             preview = sample['inventory']['state']['tile_preview'] or {}
             bar = preview.get('rect', [])
+            hint = insert_hint_x(remaining_columns(sample, found, 'alpha'),
+                                 drop_slot(sample, found, 'alpha', 'beta'))
             return (preview.get('window') == found['alpha']['id'] and len(bar) == 4
-                    and bar[2] == 8 and bar[0] == found['beta']['rect'][0] - 4)
+                    and bar[2] == INSERT_HINT and bar[0] == hint)
         held = ready('scroll', extra=before_beta)
         # This observed insertion would change [Beta, A, ...] on release.
         # Cancellation must instead preserve every original canonical rectangle.
@@ -1080,13 +1192,10 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
             sample['inventory']['state']['focused'] == found['alpha']['id']
             and sample['fixture']['windows']['alpha']['delivered_buttons'] > returned['fixture']['windows']['alpha']['delivered_buttons']))
         current = windows(clicked, original, edge=edge)
-        rect, beta_rect = current['alpha']['rect'], current['beta']['rect']
+        rect = current['alpha']['rect']
         grab_x = min(1250, rect[0] + rect[2] - 24)
         if not max(rect[0], 0) < grab_x < rect[0] + rect[2] - 16:
             raise RuntimeError('actual Super drag body target left the viewport')
-        target_x = max(20, beta_rect[0] + beta_rect[2] // 4)
-        if strip_insert(remaining_columns(clicked, current, 'alpha'), target_x, grab_y) != ('column', drop_slot(clicked, current, 'alpha', 'beta')):
-            raise RuntimeError('actual Super drag target is not the gap before Beta')
         move(grab_x, grab_y)
         clicked_counts = clicked['fixture']['windows']['alpha']
         def unclaimed(sample):
@@ -1110,10 +1219,12 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
             # press could land as a plain client click.
             ready('scroll', extra=lambda sample, found: held_keys(sample) == 1 and unclaimed(sample))
             button(True)
+            ready('scroll', extra=lambda sample, found: held_alpha(sample, found) and unclaimed(sample))
             move(grab_x - 12, grab_y)
-            ready('scroll', extra=lambda sample, found: (
-                (sample['inventory']['state']['tile_preview'] or {}).get('window') == found['alpha']['id'] and unclaimed(sample)))
-            move(target_x, grab_y)
+            lifted = ready('scroll', extra=lambda sample, found: lifted_alpha(sample, found) and unclaimed(sample))
+            target_x, target_y = lifted_drop_target(
+                lifted, windows(lifted, original, edge=edge), 'alpha', 'beta', 'before', (grab_x, grab_y))
+            move(target_x, target_y)
             ready('scroll', extra=lambda sample, found: before_beta(sample, found) and unclaimed(sample))
             button(False)
             ready('scroll', extra=lambda sample, found: (
@@ -1133,7 +1244,7 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         if {role: item['rect'][2:] for role, item in windows(returned, original, edge=edge).items()} != {role: item['rect'][2:] for role, item in current.items()}:
             raise RuntimeError('Super drag reorder changed actual column sizes')
         capture('08-super-drag-reorder', returned)
-        # niri's column chords on actual keys. Super+] puts the lone, focused
+        # niri's column chords on actual keys. Super+Shift+] puts the lone, focused
         # Alpha at the bottom of Beta's column (Beta's width), the two
         # sharing its height evenly.
         lone = windows(returned, original, edge=edge)
@@ -1141,7 +1252,7 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         if (lone['alpha']['rect'][0] >= lone['beta']['rect'][0]
                 or returned['inventory']['state']['focused'] != lone['alpha']['id']):
             raise RuntimeError('consume control is not a focused Alpha left of Beta')
-        chord('meta_l', 'bracket_right')
+        chord('meta_l', 'shift', 'bracket_right')
         column = {'width': lone['beta']['rect'][2], 'full': full, 'y': lone['beta']['rect'][1]}
         def focused(sample, found, role):
             return sample['inventory']['state']['focused'] == found[role]['id']
@@ -1157,23 +1268,23 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
             column_stack(found, 'beta', 'alpha', **column) and focused(sample, found, 'beta')))
         chord('meta_l', 'down')
         walked = ready('scroll', extra=shared)
-        # Super+[ expels the shared, focused Alpha into a new column on the
+        # Super+Shift+[ expels the shared, focused Alpha into a new column on the
         # left with the column's width; both are full height again.
-        chord('meta_l', 'bracket_left')
+        chord('meta_l', 'shift', 'bracket_left')
         def alpha_left(sample, found):
             return columns_apart(found, 'alpha', 'beta', **column) and focused(sample, found, 'alpha')
         expelled = ready('scroll', walked, extra=alpha_left)
-        # Super+, takes the next column's top window, Beta, to the bottom of
+        # Super+I takes the next column's top window, Beta, to the bottom of
         # the focused column.
-        chord('meta_l', 'comma')
+        chord('meta_l', 'i')
         taken = ready('scroll', expelled, extra=lambda sample, found: (
             column_stack(found, 'alpha', 'beta', **column) and focused(sample, found, 'alpha')))
-        # Super+. sends the focused column's bottom window, Beta, out to a new
+        # Super+O sends the focused column's bottom window, Beta, out to a new
         # column on the right; focus stays on Alpha.
-        chord('meta_l', 'dot')
+        chord('meta_l', 'o')
         sent = ready('scroll', taken, extra=alpha_left)
-        # Super+] again: the lone Alpha joins Beta's column, as above.
-        chord('meta_l', 'bracket_right')
+        # Super+Shift+] again: the lone Alpha joins Beta's column, as above.
+        chord('meta_l', 'shift', 'bracket_right')
         consumed = ready('scroll', sent, extra=shared)
         column_chords = True
         # Real GTK bottom-right grip of the top window (Beta): its bottom
@@ -1196,11 +1307,11 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         button(False)
         heights = ready('scroll', extra=heights_moved)
         capture('10-column-height', heights, 'beta', notification_control=True)
-        # Super+] on the shared, focused Beta expels it into a new column on
+        # Super+Shift+] on the shared, focused Beta expels it into a new column on
         # the right with the column's width; both are full height again.
         if heights['inventory']['state']['focused'] != stacked['beta']['id']:
             raise RuntimeError('expel control is not the focused Beta')
-        chord('meta_l', 'bracket_right')
+        chord('meta_l', 'shift', 'bracket_right')
         def apart(sample, found):
             alpha, beta = found['alpha']['rect'], found['beta']['rect']
             return (alpha[1] == beta[1] == top[1] and alpha[3] == beta[3] == full
@@ -1253,8 +1364,9 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
             capture(label, terminal, 'delta')
             final = windows(terminal, original, edge=True)
             bar = terminal['inventory']['state']['tile_preview']['rect']
-            delta_rect = final['delta']['rect']
-            if bar[0] != delta_rect[0] + delta_rect[2] + 16 - 4:
+            columns = remaining_columns(terminal, final, 'alpha')
+            after = drop_slot(terminal, final, 'alpha', 'delta') + 1
+            if after != len(columns) or bar[0] != insert_hint_x(columns, after):
                 raise RuntimeError('actual stationary insertion is not after Delta')
             button(False)
             returned = ready('scroll', terminal, extra=lambda sample, found:
@@ -1306,8 +1418,8 @@ def prove_installed_strip(qmp, agent, reconnect, out, image, read_ppm, record, *
         (destination / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
     # Proven by its own endpoints even when a later strip step fails.
     record('V-STRIP-COLUMN-CHORDS', column_chords,
-           'Super+Up/Down walk focus inside a shared column; Super+[ expels left, Super+, takes the next '
-           "column's top window, Super+. sends the bottom one right, Super+] consumes back; widths and "
+           'Super+Up/Down walk focus inside a shared column; Super+Shift+[ expels left, Super+I takes the next '
+           "column's top window, Super+O sends the bottom one right, Super+Shift+] consumes back; widths and "
            'heights per niri' if column_chords else 'installed strip failed before the column chords completed')
     if primary is not None:
         record('V-STRIP-INSTALLED', False, 'actual installed strip input/identity/pixels/cleanup failed; receipt retained')

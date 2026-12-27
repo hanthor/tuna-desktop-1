@@ -33,7 +33,9 @@ use wayland_client::{
         wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
+        wl_pointer::{self, WlPointer},
         wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
@@ -58,9 +60,14 @@ use wayland_protocols::xdg::shell::client::{
 /// The BT.2020/PQ code value the window shows (8-bit, R G B).
 const CODE: [u8; 3] = [140, 120, 100];
 
+/// `--windowed`: the window geometry's size, and the margin around it.
+const WINDOWED_SIZE: [i32; 2] = [400, 300];
+const SHADOW: i32 = 20;
+
 #[derive(Default)]
 struct Client {
     globals: HashMap<String, (u32, u32)>,
+    enter_serial: u32,
     size: Option<(i32, i32)>,
     configured: bool,
     described: Option<Result<(), String>>,
@@ -231,6 +238,32 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for Client {
     }
 }
 
+/// `--hide-cursor-corner`: hide the pointer, as a video player does, once
+/// it is in the bottom left corner.
+impl Dispatch<WlPointer, ()> for Client {
+    fn event(
+        state: &mut Self,
+        pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => state.enter_serial = serial,
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } if surface_x < 200.0 && surface_y > 600.0 => {
+                pointer.set_cursor(state.enter_serial, None, 0, 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(Client: ignore WlSeat);
 wayland_client::delegate_noop!(Client: ignore WlCompositor);
 wayland_client::delegate_noop!(Client: ignore WlSurface);
 wayland_client::delegate_noop!(Client: ignore WlShm);
@@ -298,17 +331,40 @@ fn expected(source: Source, code: [u8; 3]) -> [u8; 3] {
     [out[0], out[1], out[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-fn expected_hdr(source: Source, code: [u8; 3]) -> [u32; 3] {
-    let input = match source {
+fn hdr_input(source: Source) -> std::sync::Arc<ColorState> {
+    match source {
         Source::Pq => ColorState::params(color_state::hdr_output_params()),
         Source::Icc => source_state(source).expect("an ICC source state"),
         Source::Sdr | Source::Unmanaged => ColorState::params(color_state::default_params()),
-    };
+    }
+}
+
+fn expected_hdr(source: Source, code: [u8; 3]) -> [u32; 3] {
+    let input = hdr_input(source);
     let target = ColorState::params(color_state::hdr_output_params());
     let [r, g, b] = code.map(|v| f32::from(v) / 255.0);
     let pixel = [r, g, b, 1.0];
     let encoded =
         color_state::transform(&input, &target).map_or(pixel, |transform| transform.apply(pixel));
+    [encoded[0], encoded[1], encoded[2]].map(|v| (v.clamp(0.0, 1.0) * 1023.0).round() as u32)
+}
+
+fn expected_hdr_night_light(source: Source, code: [u8; 3], kelvin: u32) -> [u32; 3] {
+    let input = hdr_input(source);
+    let output_params = color_state::hdr_output_params();
+    let blending = ColorState::params(color_state::blending_params(&output_params));
+    let output = ColorState::params(output_params);
+    let [r, g, b] = code.map(|v| f32::from(v) / 255.0);
+    let pixel = [r, g, b, 1.0];
+    let blended =
+        color_state::transform(&input, &blending).map_or(pixel, |transform| transform.apply(pixel));
+    let gains = tuna_compositor::night_light::gains_f32(
+        tuna_compositor::night_light::temperature_to_gains(kelvin),
+    );
+    let encoded = color_state::transform(&blending, &output)
+        .expect("HDR output transform")
+        .with_linear_gains(gains)
+        .apply(blended);
     [encoded[0], encoded[1], encoded[2]].map(|v| (v.clamp(0.0, 1.0) * 1023.0).round() as u32)
 }
 
@@ -364,9 +420,16 @@ fn main() {
     let mut source = Source::Pq;
     let mut code = CODE;
     let mut screenshot = None;
+    let mut hide_cursor_corner = false;
+    let mut windowed = false;
+    let mut night_light_kelvin: Option<u32> = None;
     while let Some(option) = args.next() {
         if option == "--check-screenshot" {
             screenshot = Some(args.next().expect("--check-screenshot PATH"));
+        } else if option == "--hide-cursor-corner" {
+            hide_cursor_corner = true;
+        } else if option == "--windowed" {
+            windowed = true;
         } else if option == "--sdr" {
             source = Source::Sdr;
         } else if option == "--unmanaged" {
@@ -377,9 +440,17 @@ fn main() {
             code = [192, 192, 192];
         } else if option == "--white" {
             code = [255, 255, 255];
+        } else if option == "--night-light" {
+            let value = args.next().expect("--night-light KELVIN");
+            night_light_kelvin = Some(
+                value
+                    .to_string_lossy()
+                    .parse::<u32>()
+                    .expect("valid Kelvin integer"),
+            );
         } else {
             panic!(
-                "expected --sdr, --unmanaged, --icc, --highlight, --white or --check-screenshot PATH"
+                "expected --hide-cursor-corner, --windowed, --sdr, --unmanaged, --icc, --highlight, --white, --night-light KELVIN or --check-screenshot PATH"
             );
         }
     }
@@ -399,6 +470,10 @@ fn main() {
     let wm: XdgWmBase = client.bind(&registry, &qh, 6);
     let shm: WlShm = client.bind(&registry, &qh, 1);
     let cm: WpColorManagerV1 = client.bind(&registry, &qh, 2);
+    if hide_cursor_corner {
+        let seat: WlSeat = client.bind(&registry, &qh, 1);
+        seat.get_pointer(&qh, ());
+    }
 
     // The ICC file stays open until the description is ready or failed.
     let mut icc_file = None;
@@ -440,7 +515,9 @@ fn main() {
     let toplevel = xdg.get_toplevel(&qh, ());
     toplevel.set_app_id("tuna-color-pixel".into());
     toplevel.set_title("Colour pixel proof".into());
-    toplevel.set_fullscreen(None);
+    if !windowed {
+        toplevel.set_fullscreen(None);
+    }
     surface.commit();
     while !client.configured || client.described.is_none() {
         queue.blocking_dispatch(&mut client).unwrap();
@@ -471,7 +548,14 @@ fn main() {
             tf.as_deref().unwrap_or("none")
         );
     }
-    let (width, height) = client.size.expect("a fullscreen size");
+    let (width, height) = if windowed {
+        // A floating window inside a client-side shadow margin.
+        let [w, h] = WINDOWED_SIZE;
+        xdg.set_window_geometry(SHADOW, SHADOW, w, h);
+        (w + 2 * SHADOW, h + 2 * SHADOW)
+    } else {
+        client.size.expect("a fullscreen size")
+    };
 
     let stride = width * 4;
     let len = (stride * height) as usize;
@@ -513,6 +597,10 @@ fn main() {
     println!("READY {} {} {} {er} {eg} {eb}", code[0], code[1], code[2]);
     let [hr, hg, hb] = expected_hdr(source, code);
     println!("HDR-EXPECTED10 {hr} {hg} {hb}");
+    if let Some(kelvin) = night_light_kelvin {
+        let [nlr, nlg, nlb] = expected_hdr_night_light(source, code, kelvin);
+        println!("HDR-NIGHT-LIGHT10 {nlr} {nlg} {nlb}");
+    }
     std::io::stdout().flush().unwrap();
     loop {
         queue.blocking_dispatch(&mut client).unwrap();
@@ -601,6 +689,34 @@ mod tests {
         assert_eq!(
             expected_hdr(Source::Sdr, CODE),
             expected_hdr(Source::Unmanaged, CODE)
+        );
+    }
+
+    #[test]
+    fn hdr_night_light_reference_scales_in_linear_light() {
+        let highlight = expected_hdr_night_light(Source::Pq, [192; 3], 2700);
+        let white = expected_hdr_night_light(Source::Sdr, [255; 3], 2700);
+        let untinted_white = expected_hdr(Source::Sdr, [255; 3]);
+        assert!(highlight
+            .iter()
+            .zip(white)
+            .all(|(highlight, white)| *highlight > white + 100));
+        // Computed by scripts/tuna-color-capture-proof's own arithmetic
+        // (`independent_hdr_night_light10`), which allows the same slack.
+        for (got, want) in [(highlight, [754, 730, 665]), (white, [579, 556, 495])] {
+            for (got, want) in got.into_iter().zip(want) {
+                assert!(got.abs_diff(want) <= 1, "{got} != {want}");
+            }
+        }
+        // 2700 K lowers blue sharply (> 90 ten-bit levels below neutral) while
+        // keeping red/green well above gamma-space over-dimming.
+        assert!(
+            untinted_white[2] > white[2] + 90,
+            "{untinted_white:?} vs {white:?}"
+        );
+        assert_eq!(
+            expected_hdr_night_light(Source::Sdr, CODE, 6500),
+            expected_hdr(Source::Sdr, CODE)
         );
     }
 }

@@ -23,9 +23,20 @@
 #                     cycle-windows moves the focus to the other window and
 #                     back; minimize minimizes both, and a click then raises
 #                     one
+#   G-DOCK-PREVIEWS   click-action previews with two windows opens the
+#                     window-preview menu above the dock: a live image in
+#                     each frame, named items and close buttons; Escape, a
+#                     click outside and a second click on the icon close it,
+#                     a click on an item focuses its window, dock-position
+#                     LEFT opens it to the right, and a close button closes
+#                     its window and leaves the other listed
 #   G-DOCK-SCROLL     scroll-action switch-workspace: scrolling over the
 #                     dock moves one workspace down and back up
 #   G-DOCK-INDICATOR  running-indicator-style DOTS draws one mark per window
+#   G-DOCK-GROUP      two windows of an app whose desktop file only names
+#                     them in StartupWMClass, in other letter case (Rio's
+#                     Flatpak), share its icon, as do two windows with one
+#                     app id that no desktop file claims
 #   G-DOCK-BADGE      an app's Unity LauncherEntry Update badges its dock
 #                     icon with its count and progress, named to screen
 #                     readers; the app leaving the bus clears them
@@ -57,6 +68,8 @@ dock_has() { tail -c +"$(($1 + 1))" "$LOG" | grep -q -- "$2"; }
 dock_setup() {
     printf '[Desktop Entry]\nName=Tuna Dock Delta\nExec=%s %s/scripts/lib/tuna-test-window.py Delta\nType=Application\n' \
         "$PY" "$ROOT" >"$XDG_DATA_HOME/applications/tuna-test-delta.desktop"
+    printf '[Desktop Entry]\nName=Tuna Dock Grouped\nExec=true\nType=Application\nStartupWMClass=Tuna-Test-Grouped\n' \
+        >"$XDG_DATA_HOME/applications/org.tuna.test.Grouped.desktop"
     mkdir -p "$ARTIFACTS/schemas"
     cp "$ROOT/share/glib-2.0/schemas/org.tuna.shell.gschema.xml" "$ARTIFACTS/schemas/"
     glib-compile-schemas --strict "$ARTIFACTS/schemas" ||
@@ -65,7 +78,7 @@ dock_setup() {
     export GSETTINGS_SCHEMA_DIR
     gsettings reset-recursively org.tuna.shell.dock
     # Each change lands at once: the frames show the settled dock.
-    gsettings set org.gnome.desktop.interface enable-animations false
+    tuna_gsettings_set org.gnome.desktop.interface enable-animations false
 }
 
 # dock_point NAME: the centre of the dock's button named NAME on screen,
@@ -89,6 +102,25 @@ dock_click() {
     xdotool mousemove --window "$WID" "$dock_x" "$dock_y"
     sleep 0.3
     xdotool click "${2:-1}"
+}
+
+# dock_menu_frame N: the Nth window-preview frame's [x, y, w, h].
+dock_menu_frame() { jq -c ".switcher_thumbnail_frames[$1]" "$CSTATE"; }
+
+# dock_menu_click N PLACE: click the Nth preview's item (its image) or its
+# close button: 24 px, beside the title under the frame, at the frame's end.
+dock_menu_click() {
+    dock_at="$(dock_menu_frame "$1" | jq -r --arg place "$2" '
+        if $place == "close" then "\(.[0] + .[2] - 12) \(.[1] + .[3] + 18)"
+        else "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)" end')"
+    xdotool mousemove --window "$WID" "${dock_at% *}" "${dock_at#* }"
+    sleep 0.3
+    xdotool click 1
+}
+
+# dock_menu_wait N WHAT: until the compositor draws N window previews.
+dock_menu_wait() {
+    cstate ".switcher_thumbnails == $1" "$2"
 }
 
 # dock_rect: the dock surface's [x, y, width, height] now.
@@ -131,7 +163,7 @@ dock_gates() {
     dock_window='.windows[] | select(.app_id == "tuna-test-delta")'
 
     dock_mark="$(dock_mark)"
-    gsettings set org.tuna.shell.dock enabled true
+    tuna_gsettings_set org.tuna.shell.dock enabled true
     cstate "[$DOCK_LAYER] | length == 1" "dock mapped" ||
         fail G-DOCK-VISIBLE "enabling the dock mapped no dash surface"
     cstate "($DOCK_LAYER | .rect[1] + .rect[3]) == $HEIGHT and ($DOCK_LAYER | (.rect[0] * 2 + .rect[2] - $WIDTH) | fabs <= 1)" "dock flush with the bottom, centred" ||
@@ -185,7 +217,7 @@ dock_gates() {
 
     # dock-fixed: a strut the maximized window keeps clear of.
     dock_mark="$(dock_mark)"
-    gsettings set org.tuna.shell.dock dock-fixed true
+    tuna_gsettings_set org.tuna.shell.dock dock-fixed true
     xdotool key --clearmodifiers super+Up
     dock_top="$(jq "$DOCK_LAYER | .rect[1]" "$CSTATE")"
     cstate "($dock_window | .rect[1] + .rect[3]) == ($DOCK_LAYER | .rect[1]) and ($dock_window | .rect[1]) == 32" "maximized above the fixed dock" ||
@@ -194,39 +226,39 @@ dock_gates() {
         fail G-DOCK-STRUT "the fixed dock hid"
     dock_frame fixed
     xdotool key --clearmodifiers super+Down
-    gsettings set org.tuna.shell.dock dock-fixed false
+    tuna_gsettings_set org.tuna.shell.dock dock-fixed false
     pass G-DOCK-STRUT "with dock-fixed the dock stays shown and the maximized window spans y 32 to the dock's top at y $dock_top"
 
     # Positions and panel mode.
-    gsettings set org.tuna.shell.dock dock-position LEFT
+    tuna_gsettings_set org.tuna.shell.dock dock-position LEFT
     cstate "($DOCK_LAYER | .rect[0]) == 0 and ($DOCK_LAYER | .rect[3] > .rect[2]) and ($DOCK_LAYER | .rect[1]) >= 32" "dock on the left" ||
         fail G-DOCK-POSITION "dock-position LEFT did not put a vertical dock on the left edge: $(dock_rect)"
     dock_frame left
-    gsettings set org.tuna.shell.dock dock-position RIGHT
+    tuna_gsettings_set org.tuna.shell.dock dock-position RIGHT
     cstate "($DOCK_LAYER | .rect[0] + .rect[2]) == $WIDTH and ($DOCK_LAYER | .rect[3] > .rect[2])" "dock on the right" ||
         fail G-DOCK-POSITION "dock-position RIGHT did not put a vertical dock on the right edge: $(dock_rect)"
     dock_frame right
-    gsettings set org.tuna.shell.dock dock-position LEFT
-    gsettings set org.tuna.shell.dock extend-height true
+    tuna_gsettings_set org.tuna.shell.dock dock-position LEFT
+    tuna_gsettings_set org.tuna.shell.dock extend-height true
     cstate "($DOCK_LAYER | .rect[0]) == 0 and ($DOCK_LAYER | .rect[1]) == 32 and ($DOCK_LAYER | .rect[3]) == $HEIGHT - 32" "panel mode spans the edge" ||
         fail G-DOCK-POSITION "extend-height did not span the left edge below the bar: $(dock_rect)"
     dock_frame panel-mode
-    gsettings set org.tuna.shell.dock extend-height false
-    gsettings set org.tuna.shell.dock dock-position BOTTOM
+    tuna_gsettings_set org.tuna.shell.dock extend-height false
+    tuna_gsettings_set org.tuna.shell.dock dock-position BOTTOM
     cstate "($DOCK_LAYER | .rect[1] + .rect[3]) == $HEIGHT" "back at the bottom" ||
         fail G-DOCK-POSITION "dock-position BOTTOM did not bring the dock back: $(dock_rect)"
     pass G-DOCK-POSITION "LEFT and RIGHT dock vertically on their edges below the bar, and extend-height spans the left edge from y 32 to the bottom"
 
-    gsettings set org.tuna.shell.dock dash-max-icon-size 32
+    tuna_gsettings_set org.tuna.shell.dock dash-max-icon-size 32
     cstate "($DOCK_LAYER | .rect[1] + .rect[3]) == $HEIGHT" "32 px dock placed" || fail G-DOCK-ICON-SIZE "the dock left the bottom edge"
     sleep 1
     dock_small="$(jq "$DOCK_LAYER | .rect[3]" "$CSTATE")"
     dock_frame icons-32
-    gsettings set org.tuna.shell.dock dash-max-icon-size 64
+    tuna_gsettings_set org.tuna.shell.dock dash-max-icon-size 64
     cstate "($DOCK_LAYER | .rect[3]) == $((dock_small + 32))" "64 px dock 32 px thicker" ||
         fail G-DOCK-ICON-SIZE "64 px icons did not make the dock 32 px thicker than 32 px ones ($dock_small): $(dock_rect)"
     dock_frame icons-64
-    gsettings reset org.tuna.shell.dock dash-max-icon-size
+    tuna_gsettings_reset org.tuna.shell.dock dash-max-icon-size
     pass G-DOCK-ICON-SIZE "dash-max-icon-size 32 and 64 make the dock $dock_small and $((dock_small + 32)) px thick"
 
     # A second window of the app.
@@ -245,7 +277,7 @@ dock_gates() {
     dock_click "Tuna Dock Delta" || fail G-DOCK-CLICK "the app's dock item has no bounds"
     cstate ".focused == $dock_first" "cycled back" ||
         fail G-DOCK-CLICK "a second click did not cycle back to the first window"
-    gsettings set org.tuna.shell.dock click-action minimize
+    tuna_gsettings_set org.tuna.shell.dock click-action minimize
     dock_click "Tuna Dock Delta" || fail G-DOCK-CLICK "the app's dock item has no bounds"
     cstate "(.minimized | sort) == $dock_ids" "both windows minimized" ||
         fail G-DOCK-CLICK "click-action minimize did not minimize both windows: $(jq -c .minimized "$CSTATE")"
@@ -253,10 +285,98 @@ dock_gates() {
     dock_click "Tuna Dock Delta" || fail G-DOCK-CLICK "the app's dock item has no bounds"
     cstate "(.minimized | length) < 2 and (.focused as \$f | $dock_ids | index(\$f) != null)" "a window raised" ||
         fail G-DOCK-CLICK "a click on the minimized app did not raise a window"
-    gsettings reset org.tuna.shell.dock click-action
+    tuna_gsettings_reset org.tuna.shell.dock click-action
     pass G-DOCK-CLICK "cycle-windows moves the focus from window $dock_first to $dock_other and back; minimize minimizes both and the next click raises one"
 
-    gsettings set org.tuna.shell.dock scroll-action switch-workspace
+    # previews: the menu of the app's two windows.
+    tuna_gsettings_set org.tuna.shell.dock click-action previews
+    dock_click "Tuna Dock Delta" || fail G-DOCK-PREVIEWS "the app's dock item has no bounds"
+    dock_menu_wait 2 "two window previews" ||
+        fail G-DOCK-PREVIEWS "click-action previews drew no two window images"
+    cstate "($DOCK_LAYER | .rect[1]) as \$top | all(.switcher_thumbnail_frames[]; .[2] == 250 and .[3] == 150 and .[1] + .[3] < \$top) and all(.switcher_thumbnail_alphas[]; . == 1)" "previews above the dock" ||
+        fail G-DOCK-PREVIEWS "the previews are not opaque 250x150 frames above the dock: $(jq -c .switcher_thumbnail_frames "$CSTATE")"
+    dock_frame previews
+    # The windows' own colours, drawn live in the frames.
+    "$PY" - "$ARTIFACTS/dock-previews.png" "$ARTIFACTS/dock-previews.json" <<'PY' ||
+import json, sys
+from PIL import Image
+image = Image.open(sys.argv[1]).convert("RGB")
+frames = json.load(open(sys.argv[2]))["switcher_thumbnail_windows"]
+wanted = [(0xC0, 0x61, 0xCB), (0x35, 0x84, 0xE4)]
+def shows(frame, color):
+    x, y, w, h = frame
+    near = sum(all(abs(a - b) <= 24 for a, b in zip(image.getpixel((px, py)), color))
+               for px in range(x, x + w, 2) for py in range(y, y + h, 2))
+    return near >= 40
+sys.exit(0 if all(shows(f, c) for f, c in zip(frames, wanted)) and len(frames) == 2 else 1)
+PY
+        fail G-DOCK-PREVIEWS "the frames do not show the two windows' colours"
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-dock-previews.json" 20 ||
+        fail G-DOCK-PREVIEWS "accessibility dump failed"
+    jq -e '([.[] | select(.showing and .role == "menu item" and .name == "Delta")] | length == 2)
+        and ([.[] | select(.showing and .name == "Close Delta")] | length == 2)' "$ARTIFACTS/a11y-dock-previews.json" >/dev/null ||
+        fail G-DOCK-PREVIEWS "the menu does not name two windows and their close buttons to screen readers"
+    xdotool key Escape
+    dock_menu_wait 0 "Escape closed the previews" || fail G-DOCK-PREVIEWS "Escape did not close the menu"
+    { dock_click "Tuna Dock Delta" && dock_menu_wait 2 "previews again"; } ||
+        fail G-DOCK-PREVIEWS "the menu did not open again after Escape"
+    xdotool mousemove --window "$WID" 20 $((HEIGHT / 3))
+    xdotool click 1
+    dock_menu_wait 0 "a click outside closed the previews" ||
+        fail G-DOCK-PREVIEWS "a click outside did not close the menu"
+    { dock_click "Tuna Dock Delta" && dock_menu_wait 2 "previews to toggle"; } ||
+        fail G-DOCK-PREVIEWS "the menu did not open to toggle"
+    xdotool click 1
+    dock_menu_wait 0 "a second click on the icon closed the previews" ||
+        fail G-DOCK-PREVIEWS "a second click on the icon did not close the menu"
+    sleep 1
+    # Items run in creation order: pick the window without the focus.
+    dock_first="$(jq '.focused' "$CSTATE")"
+    dock_index="$(jq -n --argjson f "$dock_first" "$dock_ids | map(. != \$f) | index(true)")"
+    dock_other="$(jq -n --argjson i "$dock_index" "${dock_ids}[\$i]")"
+    { dock_click "Tuna Dock Delta" && dock_menu_wait 2 "previews to pick from"; } ||
+        fail G-DOCK-PREVIEWS "the menu did not open to pick a window"
+    dock_menu_click "$dock_index" item
+    cstate ".focused == $dock_other and .switcher_thumbnails == 0" "picked the other window" ||
+        fail G-DOCK-PREVIEWS "clicking window $dock_other's preview did not focus it and close the menu"
+    # On the left the menu opens to the right, one item under the other.
+    tuna_gsettings_set org.tuna.shell.dock dock-position LEFT
+    cstate "($DOCK_LAYER | .rect[0]) == 0 and ($DOCK_LAYER | .rect[3] > .rect[2])" "dock on the left" ||
+        fail G-DOCK-PREVIEWS "the dock did not move left"
+    sleep 1
+    { dock_click "Tuna Dock Delta" && dock_menu_wait 2 "previews beside a left dock"; } ||
+        fail G-DOCK-PREVIEWS "the menu did not open on a left dock"
+    cstate "($DOCK_LAYER | .rect[2]) as \$right | all(.switcher_thumbnail_frames[]; .[0] > \$right) and .switcher_thumbnail_frames[0][1] < .switcher_thumbnail_frames[1][1]" "previews right of the dock" ||
+        fail G-DOCK-PREVIEWS "the previews are not in a column right of the left dock: $(jq -c .switcher_thumbnail_frames "$CSTATE")"
+    dock_frame previews-left
+    xdotool key Escape
+    dock_menu_wait 0 "closed on the left" || fail G-DOCK-PREVIEWS "Escape did not close the left dock's menu"
+    tuna_gsettings_reset org.tuna.shell.dock dock-position
+    cstate "($DOCK_LAYER | .rect[1] + .rect[3]) == $HEIGHT" "back at the bottom" ||
+        fail G-DOCK-PREVIEWS "the dock did not come back to the bottom"
+    sleep 1
+    # The close button closes its window; the menu keeps the other. A third
+    # window, so the gates after this one still have two; dock-fixed, as it
+    # may map over the dock.
+    tuna_gsettings_set org.tuna.shell.dock dock-fixed true
+    WAYLAND_DISPLAY="$SOCKET_NAME" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" Delta '#e5a50a' \
+        >"$ARTIFACTS/window-dock-delta-3.log" 2>&1 &
+    dock_pid3=$!
+    cstate '[.windows[] | select(.app_id == "tuna-test-delta")] | length == 3' "three windows of the app" ||
+        fail G-DOCK-PREVIEWS "the third window never mapped"
+    { dock_click "Tuna Dock Delta" && dock_menu_wait 3 "three previews"; } ||
+        fail G-DOCK-PREVIEWS "the menu did not list the third window"
+    dock_menu_click 2 close
+    cstate "([.windows[] | select(.app_id == \"tuna-test-delta\") | .id] | sort) == $dock_ids and .switcher_thumbnails == 2" "closed the third window" ||
+        fail G-DOCK-PREVIEWS "the third preview's close button did not close its window and leave the other two listed"
+    xdotool key Escape
+    dock_menu_wait 0 "previews closed" || fail G-DOCK-PREVIEWS "Escape did not close the menu at last"
+    kill "$dock_pid3" 2>/dev/null || true
+    tuna_gsettings_reset org.tuna.shell.dock dock-fixed
+    tuna_gsettings_reset org.tuna.shell.dock click-action
+    pass G-DOCK-PREVIEWS "click-action previews opens a menu above the dock with a live image, title and close button for each window; Escape, a click outside and a second click close it, a click on a preview focuses window $dock_other, a left dock opens it to the right, and a close button closes its window"
+
+    tuna_gsettings_set org.tuna.shell.dock scroll-action switch-workspace
     dock_workspace="$(jq .active_workspace "$CSTATE")"
     dock_at="$(dock_point "Show Apps")" || fail G-DOCK-SCROLL "Show Apps has no bounds"
     dock_x=${dock_at% *}
@@ -270,16 +390,49 @@ dock_gates() {
     xdotool click 4
     cstate ".active_workspace == $dock_workspace" "scrolled back up" ||
         fail G-DOCK-SCROLL "scrolling up over the dock did not switch back"
-    gsettings reset org.tuna.shell.dock scroll-action
+    tuna_gsettings_reset org.tuna.shell.dock scroll-action
     pass G-DOCK-SCROLL "scroll-action switch-workspace: scrolling over the dock goes from workspace $dock_workspace to $((dock_workspace + 1)) and back"
 
     dock_mark="$(dock_mark)"
-    gsettings set org.tuna.shell.dock running-indicator-style DOTS
+    tuna_gsettings_set org.tuna.shell.dock running-indicator-style DOTS
     dock_wait "$dock_mark" "dock indicator app:tuna-test-delta style=Dots marks=2" ||
         fail G-DOCK-INDICATOR "DOTS did not draw two marks for the app's two windows"
     dock_frame dots
-    gsettings reset org.tuna.shell.dock running-indicator-style
+    tuna_gsettings_reset org.tuna.shell.dock running-indicator-style
     pass G-DOCK-INDICATOR "running-indicator-style DOTS draws two marks under the app with two windows"
+
+    # Windows the desktop file's name does not claim, two of each app.
+    dock_mark="$(dock_mark)"
+    tuna_gsettings_set org.tuna.shell.dock running-indicator-style DOTS
+    dock_group_pids=""
+    for dock_name in Grouped Grouped Orphan Orphan; do
+        WAYLAND_DISPLAY="$SOCKET_NAME" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" "$dock_name" '#26a269' \
+            >>"$ARTIFACTS/window-dock-group.log" 2>&1 &
+        dock_group_pids="$dock_group_pids $!"
+    done
+    dock_group_fail() {
+        echo "$dock_group_pids" | xargs kill 2>/dev/null || true
+        fail G-DOCK-GROUP "$1"
+    }
+    cstate '[.windows[] | select(.app_id == "tuna-test-grouped" or .app_id == "tuna-test-orphan")] | length == 4' "two windows of each app" ||
+        dock_group_fail "the four test windows never mapped"
+    dock_wait "$dock_mark" "dock indicator app:org.tuna.test.Grouped style=Dots marks=2" ||
+        dock_group_fail "two windows named by StartupWMClass did not share their app's icon"
+    dock_wait "$dock_mark" "dock indicator windows:tuna-test-orphan style=Dots marks=2" ||
+        dock_group_fail "two windows of an app without a desktop file did not share an icon"
+    "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-dock-group.json" 20 ||
+        dock_group_fail "accessibility dump failed"
+    for dock_name in "Tuna Dock Grouped" tuna-test-orphan; do
+        [ "$(jq --arg name "$dock_name" '[.[] | select(.showing and .role == "push button" and .name == $name)] | length' \
+            "$ARTIFACTS/a11y-dock-group.json")" = 1 ] ||
+            dock_group_fail "the dock does not have exactly one $dock_name item"
+    done
+    dock_frame group
+    echo "$dock_group_pids" | xargs kill 2>/dev/null || true
+    cstate '[.windows[] | select(.app_id == "tuna-test-grouped" or .app_id == "tuna-test-orphan")] | length == 0' "group windows gone" ||
+        fail G-DOCK-GROUP "the group test windows did not close"
+    tuna_gsettings_reset org.tuna.shell.dock running-indicator-style
+    pass G-DOCK-GROUP "two windows named only by StartupWMClass, in other letter case, share their app's icon with two marks, as do two windows of an app without a desktop file"
 
     # Unity LauncherEntry (launcher_entry.rs): an app on the bus sends a
     # count and a progress; the dock badges its icon and names the count
@@ -308,27 +461,27 @@ dock_gates() {
         fail G-DOCK-PLACES "accessibility dump failed"
     showing "$ARTIFACTS/a11y-dock-places.json" Trash ||
         fail G-DOCK-PLACES "show-trash (on by default) put no Trash on the dock"
-    gsettings set org.tuna.shell.dock show-trash false
+    tuna_gsettings_set org.tuna.shell.dock show-trash false
     sleep 1
     "$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-dock-no-trash.json" 20 ||
         fail G-DOCK-PLACES "accessibility dump failed"
     showing "$ARTIFACTS/a11y-dock-no-trash.json" Trash &&
         fail G-DOCK-PLACES "show-trash false left Trash on the dock"
-    gsettings set org.tuna.shell.dock show-apps-at-top true
+    tuna_gsettings_set org.tuna.shell.dock show-apps-at-top true
     sleep 1
     dock_apps_x="$(dock_point "Show Apps" | cut -d' ' -f1)"
     dock_app_x="$(dock_point "Tuna Dock Delta" | cut -d' ' -f1)"
     [ -n "$dock_apps_x" ] && [ -n "$dock_app_x" ] && [ "$dock_apps_x" -lt "$dock_app_x" ] ||
         fail G-DOCK-PLACES "show-apps-at-top did not put Show Apps ($dock_apps_x) before the app ($dock_app_x)"
     dock_frame apps-at-top
-    gsettings reset org.tuna.shell.dock show-apps-at-top
-    gsettings reset org.tuna.shell.dock show-trash
+    tuna_gsettings_reset org.tuna.shell.dock show-apps-at-top
+    tuna_gsettings_reset org.tuna.shell.dock show-trash
     kill "$dock_pid2" 2>/dev/null || true
     pass G-DOCK-PLACES "Trash shows by default and leaves with show-trash false; show-apps-at-top puts Show Apps (x $dock_apps_x) before the app (x $dock_app_x)"
 
     # animation-time: the fade over 400 ms, then none with animations off.
-    gsettings set org.gnome.desktop.interface enable-animations true
-    gsettings set org.tuna.shell.dock animation-time 0.4
+    tuna_gsettings_set org.gnome.desktop.interface enable-animations true
+    tuna_gsettings_set org.tuna.shell.dock animation-time 0.4
     sleep 1
     xdotool mousemove --window "$WID" $((WIDTH / 2)) $((HEIGHT / 2))
     dock_mark="$(dock_mark)"
@@ -347,17 +500,17 @@ dock_gates() {
         fail G-DOCK-ANIMATION "restoring the window did not fade the dock in over 400 ms"
     dock_wait "$dock_mark" "dock fade show settle" ||
         fail G-DOCK-ANIMATION "the fade in never settled"
-    gsettings set org.gnome.desktop.interface enable-animations false
+    tuna_gsettings_set org.gnome.desktop.interface enable-animations false
     sleep 1
     dock_mark="$(dock_mark)"
     xdotool key --clearmodifiers super+Up
     dock_wait "$dock_mark" "dock fade hide start from=1.00 ms=0" ||
         fail G-DOCK-ANIMATION "with animations off the dock did not hide at once"
     xdotool key --clearmodifiers super+Down
-    gsettings reset org.tuna.shell.dock animation-time
+    tuna_gsettings_reset org.tuna.shell.dock animation-time
     pass G-DOCK-ANIMATION "with animations on the dock fades out and in over animation-time's 400 ms, drawing intermediate frames; with them off it hides at once"
 
-    gsettings set org.tuna.shell.dock enabled false
+    tuna_gsettings_set org.tuna.shell.dock enabled false
     cstate "([$DOCK_LAYER] | length == 0) and ([$DOCK_EDGE] | length == 0)" "dock gone" ||
         fail G-DOCK-OFF "disabling the dock left the dash outside the overview"
     kill "$dock_pid" 2>/dev/null || true

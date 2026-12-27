@@ -1,0 +1,58 @@
+[package]
+name = "tuna-clouddrive"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "org.tuna.CloudDrive: the cloud drive contract and sync core, with the engine behind a trait (ADR 0020, #1977)"
+
+[features]
+# Builds tests/mount.rs, which makes real FUSE mounts.
+mount-tests = []
+# Builds tests/nextcloud.rs, which needs a disposable Nextcloud.
+nextcloud-tests = []
+
+[[test]]
+name = "mount"
+required-features = ["mount-tests"]
+
+[[test]]
+name = "nextcloud"
+required-features = ["nextcloud-tests"]
+
+# Its unit test holds the shape of the answers that the proof reads.
+[[example]]
+name = "flatpak-proof-server"
+test = true
+
+# Its unit tests hold the lines that its `serve` mode answers.
+[[example]]
+name = "flatpak-proof-app"
+test = true
+
+[dependencies]
+# The 130 seconds that a confirmation may take.
+async-io = "2"
+base64 = "0.23"
+blocking = "1"
+futures-lite = "2"
+# The mount of a drive. No default features: it speaks the protocol in Rust,
+# links no libfuse and mounts through fusermount3 (ADR 0020).
+fuser = { version = "0.23.0", default-features = false }
+percent-encoding = "2"
+roxmltree = "0.21"
+rustix.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+# SIGTERM, which ends the service.
+signal-hook.workspace = true
+sha2 = "0.11"
+# The WebDAV engine's transfers, run on a blocking thread. TLS as in
+# tuna-identityd: rustls with aws-lc-rs and the system trust store.
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+url = "2.5"
+zbus.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"

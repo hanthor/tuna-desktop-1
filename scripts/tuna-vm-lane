@@ -17,6 +17,13 @@ then asserts from outside the guest:
              width at y=5, over a non-uniform desktop (not a blank or
              splash screen)
   V-NOPANIC  no "panicked" anywhere in the serial log
+  V-WAYLAND-0  the login session's compositor listens on wayland-0 and hands
+             its shell WAYLAND_DISPLAY=wayland-0, as GNOME's does (source-built
+             image only: published packages before it used tuna-nested-<pid>)
+  V-WAYLAND-INFO  wayland-info in that session lists every global GNOME 51's
+             native Marlin session does, at its version or newer, DRM lease
+             included (tests/protocols/marlin-gnome51-globals.tsv; source-built
+             image, lifecycle profile only)
   V-NO-UPDATER  the test layer's masked updaters never started, only vetted
              timers armed or fired, and the serial journal shows no updater
              or update notification (no gate depends on the time of day)
@@ -41,9 +48,17 @@ socket, polls it over the guest agent, retrieves its files into soak/
 (digest-checked) and asserts V-SOAK from scripts/lib/soak_report.py, which
 writes soak/summary.md and soak/summary.json (docs/soak.md).
 
+With --app-integration (either image, its own single boot), the guest gets a
+second, hotpluggable head and the file-picker, Introspect, sandbox, output,
+IME and protocol-client gates of scripts/lib/vm_app_integration.py run instead of the tour.
+
+With --profile autotz --published (the nightly, #359) that consumer runs on
+the published image from a published image receipt (scripts/tuna-vm-strip-image
+--published), and the lane makes tuna-test an administrator at the greeter.
+
 Usage:
   scripts/tuna-vm-lane --disk DISK.raw [--out DIR] [--timeout S] [--tour]
-                        [--published] [--meta KEY=VALUE ...]
+                        [--published] [--app-integration] [--meta KEY=VALUE ...]
                         [--soak S --soak-revision COMMIT [--soak-warmup S] [--soak-interval S]]
 
 Needs qemu-system-x86_64 and OVMF; KVM strongly recommended. Reuses the
@@ -58,6 +73,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -84,6 +100,7 @@ _app_spec = importlib.util.spec_from_loader("vm_app_integration", _app_loader)
 app_integration = importlib.util.module_from_spec(_app_spec)
 _app_loader.exec_module(app_integration)
 import fresh_accounts  # noqa: E402  (scripts/lib, on sys.path above)
+import core_apps_legs  # noqa: E402  (scripts/lib, on sys.path above)
 from tour_media import (TOUR_PUBLIC_CONTROLS, desktop_shown, grey_share,
                         overview_windows_shown, switcher_shown, tour_public_view)
 
@@ -458,6 +475,18 @@ def password_refused(records, request):
     return refused and request in shell_denied_requests('\n'.join(records))
 
 
+def answered_password_refused(records):
+    """Some password the shell answered within `records` was refused by
+    PAM and the shell told (`password_refused`): the core-apps lock probe's
+    wrong password. None for a malformed record."""
+    events = lock_conversation_events(records)
+    if events is None:
+        return None
+    answered = {event['request'] for event in events if event.get('service') == 'password'
+                and event.get('event') == 'answer' and auth_uint(event.get('request'))}
+    return any(password_refused(records, request) for request in answered)
+
+
 # A password check that failed: pam_unix's own record, or its unix_chkpwd
 # helper's for an unprivileged caller (Linux-PAM modules/pam_unix).
 PASSWORD_CHECK_FAILED_RE = re.compile(
@@ -569,28 +598,30 @@ def await_shell_controls(agent, predicate, timeout, what):
         time.sleep(0.25)
 
 
-def press_shell_control(qmp, agent, label, limit=32):
+def press_shell_control(qmp, agent, label, limit=32, press=True):
     """Physical Tab until the shell's own tree has `label` focused, then
-    physical Return: no guessed focus order."""
+    physical Return unless `press` is false: no guessed focus order."""
     for _ in range(limit):
         node = shell_control(agent.run("shell-controls")["public_controls"], label)
         if node is not None and node["focused"]:
-            qmp.keys("ret")
+            if press:
+                qmp.keys("ret")
             return
         qmp.keys("tab")
     raise RuntimeError(f"bounded physical Tab did not focus {label}")
 
 
-def open_power_menu_row(qmp, agent, row):
+def open_power_menu_row(qmp, agent, row, press=True):
     """Super+S opens quick settings, Return on its Power Off Menu button
-    opens the power menu and Return on `row` chooses it."""
+    opens the power menu and Return on `row` chooses it; with `press` false
+    the row is left focused."""
     qmp.keys("meta_l", "s")
     await_shell_controls(agent, lambda controls: shell_control(controls, "Power Off Menu") is not None,
                          10, "quick settings")
     press_shell_control(qmp, agent, "Power Off Menu")
     await_shell_controls(agent, lambda controls: all(shell_control(controls, label) for label in END_SESSION_ROWS),
                          10, "the power menu's rows")
-    press_shell_control(qmp, agent, row)
+    press_shell_control(qmp, agent, row, press=press)
 
 
 def countdown_showing(controls, case, seconds):
@@ -621,6 +652,29 @@ def end_session_opened(observed, mark, case, compositor_pid):
     if not opened or END_SESSION_LAYER not in (observed["layers"] or []):
         return None
     return {"request": requests[0], "open": opened[0]}
+
+
+def suspend_menu_requested(observed, mark, compositor_pid):
+    """The one suspend since `mark`: the shell's `Suspend` call on the
+    session manager the compositor `compositor_pid` owns, that compositor's
+    `SuspendWithFlags(SD_LOGIND_SKIP_INHIBITORS)` to logind and logind's
+    PrepareForSleep(true) after it, with no dialog and no other power
+    request; else None."""
+    shell, manager = observed["owners"]["shell"], observed["owners"]["session_manager"]
+    if shell is None or manager is None or manager[1] != compositor_pid or shell[1] == compositor_pid:
+        return None
+    requests = [request for request in observed["end_session"] if request["index"] >= mark["session_count"]]
+    calls = [call for call in observed["system"] if call["index"] >= mark["system_count"]]
+    if (len(requests) != 1 or requests[0]["member"] != "Suspend" or requests[0]["sender"] != shell[0]
+            or len(calls) != 1 or calls[0]["member"] != "SuspendWithFlags" or calls[0]["args"] != ["uint64 16"]
+            or calls[0]["sender_pid"] != compositor_pid):
+        return None
+    if any(item["index"] >= mark["session_count"] and item["type"] == "method call" and item["member"] == "Open"
+           for item in observed["dialog"]):
+        return None
+    prepare = next((item for item in observed["prepare"] if item["index"] > calls[0]["index"]
+                    and item["member"] == "PrepareForSleep" and item["args"] == ["boolean true"]), None)
+    return None if prepare is None else {"request": requests[0], "logind": calls[0], "prepare": prepare}
 
 
 def end_session_reply(observed, opened):
@@ -732,6 +786,233 @@ def end_session_menu_case(qmp, agent, name, identity, frame):
     return result
 
 
+def await_end_session_dialog(agent, mark, name, compositor_pid):
+    """(observation, opened) once `name`'s menu row, chosen since `mark`, has
+    the session manager's 60 s dialog up with Cancel focused; bounded."""
+    case = END_SESSION_CASES[name]
+    deadline = time.monotonic() + 15
+    while True:
+        observed = agent.run("power-button-observe")
+        opened = end_session_opened(observed, mark, case, compositor_pid)
+        if opened is not None:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{case['row']} did not open the session manager's 60 s end-session dialog")
+        time.sleep(0.2)
+    await_shell_controls(agent, lambda controls: countdown_showing(controls, case, 60)
+                         and (shell_control(controls, "Cancel") or {}).get("focused"),
+                         5, f"{case['row']}'s 60 s countdown with Cancel focused")
+    return observed, opened
+
+
+def end_session_cancelled(observed, opened, name):
+    """The shell cancelled the opened dialog and took it down, and the
+    request failed as cancelled (Logout(0) was already answered when its
+    dialog opened)."""
+    shell = observed["owners"]["shell"]
+    if shell is None or END_SESSION_LAYER in (observed["layers"] or []):
+        return False
+    if not any(item["type"] == "signal" and item["member"] == "Canceled" and item["sender"] == shell[0]
+               and item["index"] > opened["open"]["index"] for item in observed["dialog"]):
+        return False
+    reply = end_session_reply(observed, opened)
+    if name == "log-out":
+        return reply is not None and reply["type"] == "method return"
+    return reply is not None and reply["type"] == "error" and reply["error_name"] == END_SESSION_CANCELLED
+
+
+def await_end_session_cancelled(agent, opened, name):
+    deadline = time.monotonic() + 10
+    while True:
+        observed = agent.run("power-button-observe")
+        if end_session_cancelled(observed, opened, name):
+            return observed
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Cancel did not cancel the {END_SESSION_CASES[name]['row']} dialog")
+        time.sleep(0.2)
+
+
+def original_compositor(identity):
+    if len(identity["compositor"]) != 1:
+        raise RuntimeError("one original compositor is required")
+    return identity["compositor"][0][0]
+
+
+# The fixture client's registration and refusal (tuna-vm-lifecycle
+# end-session-client-start).
+PROOF_CLIENT = {"app_id": "org.tuna.EndSessionProof", "reason": "Proof unsaved document"}
+
+
+def query_end_session_problems(observed, mark, opened, client, during, after):
+    """V-QUERY-END-SESSION's verdict (gnome-session 51 gsm-manager.c): between
+    the shell's request and EndSessionDialog.Open the manager sent
+    QueryEndSession to the fixture client and to every client the session
+    already had; the fixture's refusal is the one inhibitor given to that Open
+    whose GetClientId names it; and Cancel sent it CancelEndSession. `during`
+    is the fixture's record and those inhibitors' answers with the dialog up,
+    `after` its record once the dialog was cancelled."""
+    problems = []
+    manager = observed["owners"]["session_manager"]
+    asked = {item["path"] for item in observed["client_signals"]
+             if manager is not None and item["type"] == "signal" and item["sender"] == manager[0]
+             and item["member"] == "QueryEndSession" and item["index"] >= mark["session_count"]
+             and opened["request"]["index"] < item["index"] < opened["open"]["index"]}
+    if not client["existing_clients"]:
+        problems.append("the session had no registered client of its own")
+    silent = sorted(set(client["existing_clients"]) - asked)
+    if silent:
+        problems.append(f"session clients not asked before the dialog: {silent}")
+    if client["client_path"] not in asked:
+        problems.append("the fixture client was not asked before the dialog")
+    if "query" not in [event["event"] for event in during["events"]]:
+        problems.append("the fixture client never received QueryEndSession")
+    objections = [row for row in during["inhibitors"] if row["client_id"] == client["client_path"]
+                  and row["path"] in opened["open"]["inhibitors"]]
+    if len(objections) != 1 or any(objections[0][key] != value for key, value in PROOF_CLIENT.items()):
+        problems.append("the refusal is not one inhibitor given to the dialog and naming the fixture client: "
+                        f"{during['inhibitors']}")
+    if "cancel" not in [event["event"] for event in after["events"]]:
+        problems.append("Cancel did not send the fixture client CancelEndSession")
+    return problems
+
+
+def query_end_session_case(qmp, agent, identity, result):
+    """V-QUERY-END-SESSION (#1210): register a client that refuses
+    QueryEndSession, choose Restart… by physical keys, cancel by Return.
+    Fills `result` as it goes and raises on any failure, after Escape so no
+    countdown is left running. Needs the power button fixture's monitors."""
+    before = identity()
+    compositor_pid = original_compositor(before)
+    client = result["client"] = agent.run("end-session-client-start")
+    settled = False
+    try:
+        mark = agent.run("power-button-observe")
+        open_power_menu_row(qmp, agent, END_SESSION_CASES["restart"]["row"])
+        observed, opened = await_end_session_dialog(agent, mark, "restart", compositor_pid)
+        during = agent.run("end-session-client-observe", *opened["open"]["inhibitors"])
+        result.update(opened=opened, signals=observed["client_signals"], during=during)
+        qmp.keys("ret")
+        cancelled = await_end_session_cancelled(agent, opened, "restart")
+        settled = True
+        # The client hears CancelEndSession on its own connection.
+        deadline = time.monotonic() + 5
+        while True:
+            after = result["after"] = agent.run("end-session-client-observe")
+            if any(event["event"] == "cancel" for event in after["events"]) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+    finally:
+        if not settled:
+            qmp.keys("esc")
+        result["stopped"] = agent.run("end-session-client-stop")
+    result["problems"] = query_end_session_problems(observed, mark, opened, client, during, after)
+    if not logind_untouched(cancelled, mark) or identity() != before:
+        result["problems"].append("the cancelled Restart… disturbed the session")
+    if result["problems"]:
+        raise RuntimeError("; ".join(result["problems"]))
+
+
+def end_session_accounts_case(qmp, agent, identity, result):
+    """V-END-SESSION-ACCOUNTS (#1210): Log Out… names the user by the real
+    AccountsService RealName and follows a change while it is open. The
+    shell-controls observer canonicalizes a title or countdown only when it
+    carries the name AccountsService reports at that moment, and
+    accounts-realname returns only once the service reports the new name, so a
+    dialog still showing the old one has no countdown here. Raises on any
+    failure, after Escape; the original name is always restored."""
+    case = END_SESSION_CASES["log-out"]
+    before = identity()
+    compositor_pid = original_compositor(before)
+    settled = opening = False
+    try:
+        result["first"] = agent.run("accounts-realname", "proof")
+        mark = agent.run("power-button-observe")
+        opening = True
+        open_power_menu_row(qmp, agent, case["row"])
+        _, opened = await_end_session_dialog(agent, mark, "log-out", compositor_pid)
+        result["opened"] = opened
+        result["live"] = agent.run("accounts-realname", "live")
+        await_shell_controls(agent, lambda controls: any(countdown_showing(controls, case, seconds)
+                                                         for seconds in (60, 50, 40)),
+                             10, "the open Log Out… dialog's new AccountsService name")
+        qmp.keys("ret")
+        cancelled = await_end_session_cancelled(agent, opened, "log-out")
+        settled = True
+        if not logind_untouched(cancelled, mark) or identity() != before:
+            raise RuntimeError("the cancelled Log Out… disturbed the session")
+    finally:
+        if opening and not settled:
+            qmp.keys("esc")
+        result["restored"] = agent.run("accounts-realname", "restore")
+
+
+# Restart…'s row for the second account (tuna-vm-lifecycle
+# end-session-other-user), before and after its account changes.
+OTHER_USER_FIRST = "Tuna Other Proof (console)"
+OTHER_USER_LIVE = "Tuna Other Live (console)"
+
+
+def magenta_pixels(image):
+    """Pixels of the fixture avatar's pure magenta in a read_ppm frame."""
+    pixels = image[2]
+    return sum(1 for rgb in zip(pixels[0::3], pixels[1::3], pixels[2::3]) if rgb == (255, 0, 255))
+
+
+def end_session_users_case(qmp, agent, identity, frame, result):
+    """V-END-SESSION-USERS (#1210): Restart… lists a second account's real
+    logind session by its real AccountsService name, and follows a new name
+    and avatar while it is open (G-END-SESSION-ACCOUNT-LIVE against the real
+    services). Cancelled by Return well inside the 60 s countdown. Raises on
+    any failure, after Escape; the account is always removed."""
+    before = identity()
+    compositor_pid = original_compositor(before)
+    settled = opening = False
+
+    def lists(label, gone=None):
+        return lambda controls: (shell_control(controls, label, "label") is not None
+                                 and (gone is None or shell_control(controls, gone, "label") is None)
+                                 and bool((shell_control(controls, "Cancel") or {}).get("focused")))
+
+    try:
+        result["started"] = agent.run("end-session-other-user", "start", timeout=60)
+        mark = agent.run("power-button-observe")
+        opening = True
+        open_power_menu_row(qmp, agent, END_SESSION_CASES["restart"]["row"])
+        _, result["opened"] = await_end_session_dialog(agent, mark, "restart", compositor_pid)
+        opened = result["opened"]
+        # The countdown still showed 60, so at least 50 s of it are left.
+        cancel_by = time.monotonic() + 30
+        await_shell_controls(agent, lists(OTHER_USER_FIRST), 5, "the other user's session in Restart…")
+        result["magenta_before"] = magenta_pixels(frame("end-session-users-before"))
+        if result["magenta_before"] >= 100:
+            raise RuntimeError("the proof avatar's colour is on screen before it is set")
+        result["live"] = agent.run("end-session-other-user", "live", timeout=15)
+        followed_by = time.monotonic() + 10
+        if followed_by > cancel_by:
+            raise RuntimeError("the account changed too late in the countdown to be judged")
+        await_shell_controls(agent, lists(OTHER_USER_LIVE, gone=OTHER_USER_FIRST), 10,
+                             "the other user's new real name in the open Restart…")
+        while True:
+            # A 64 px avatar has 4096 pixels.
+            result["magenta_after"] = magenta_pixels(frame("end-session-users-after"))
+            if result["magenta_after"] > 2000:
+                break
+            if time.monotonic() >= followed_by:
+                raise RuntimeError("the other user's new avatar did not reach the open Restart… dialog")
+            time.sleep(0.3)
+        qmp.keys("ret")
+        cancelled = await_end_session_cancelled(agent, opened, "restart")
+        settled = True
+        if not logind_untouched(cancelled, mark) or identity() != before:
+            raise RuntimeError("the cancelled Restart… disturbed the session")
+    finally:
+        try:
+            if opening and not settled:
+                qmp.keys("esc")
+        finally:
+            result["stopped"] = agent.run("end-session-other-user", "stop", timeout=60)
+
+
 def safe_navigation_diagnostic(value):
     """Finite failure summary only; full original FD/catalog receipts stay separate."""
     if type(value) is not dict or set(value) not in ({"known_query_matches","Disks_result","focused_role_classes"},
@@ -787,6 +1068,99 @@ def excerpt(serial, n=60):
         r"tuna|gdm|panicked|session-|Failed|error", ln, re.I)]
     return ("--- last relevant serial lines ---\n" + "\n".join(interesting[-n:]) +
             "\n--- last raw serial lines ---\n" + "\n".join(lines[-40:]))
+
+
+class NotReached(str):
+    """The detail of a gate failed by default because its stage never ran."""
+
+
+# The same, by its wording: a boot's manifest keeps no mark, and the gate modules
+# set none. A gate that ran can say "Tab never reached ..." of its own target:
+# that one is a cause.
+UNREACHED_RE = re.compile(r"the (?:lifecycle|tour) never reached |not reached(?::|$)")
+
+
+def failed_reasons(results):
+    """(assertion id, bounded one-line reason) of each failed assertion, in two
+    lists: those that ran and failed, V-LIFECYCLE first, and those never reached."""
+    causes, unreached = [], []
+    for test_id, (ok, detail) in sorted(results.items(), key=lambda item: (item[0] != "V-LIFECYCLE", item[0])):
+        if not ok:
+            reason = core_apps_legs.one_line(detail, 2000)
+            never_ran = isinstance(detail, NotReached) or UNREACHED_RE.match(reason)
+            (unreached if never_ran else causes).append((test_id, reason))
+    return causes, unreached
+
+
+def failure_report(results):
+    """One bounded line per failed assertion, the root causes last, where the
+    log's tail is read; assertions.txt keeps the full text."""
+    causes, unreached = failed_reasons(results)
+    return [f"tuna-vm-lane: {test_id} FAIL: {reason}" for test_id, reason in unreached + causes]
+
+
+def annotation(level, title, message):
+    """One GitHub Actions workflow command, whatever its text holds."""
+    def escape(text):
+        return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    return f"::{level} title={escape(title).replace(':', '%3A').replace(',', '%2C')}::{escape(message)}"
+
+
+def failure_annotations(results):
+    """GitHub error annotations, readable without the job log: one per root
+    cause, then one for every gate never reached (GitHub shows only the first few)."""
+    causes, unreached = failed_reasons(results)
+    lines = [annotation("error", test_id, reason) for test_id, reason in causes]
+    if unreached:
+        # A "not reached: <error>" reason can be the only word of a failed setup.
+        reasons = sorted({core_apps_legs.one_line(reason, 400) for _, reason in unreached},
+                         key=lambda reason: (not reason.startswith("not reached:"), reason))
+        ids = core_apps_legs.one_line(", ".join(test_id for test_id, _ in unreached), 2000)
+        lines.append(annotation("error", "Assertions not reached", core_apps_legs.one_line(
+            f"{len(unreached)} not reached: {ids}. Reasons: {'; '.join(reasons)}", 4000)))
+    return lines
+
+
+def report_failures(results):
+    """Print the failed assertions, and annotate them in a GitHub Actions job."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        for line in failure_annotations(results):
+            print(line, flush=True)
+    print("\n".join(failure_report(results)), file=sys.stderr)
+
+
+def report_only_lines(verdicts, limit):
+    """One bounded line per report-only gate."""
+    return [f"{gate} (report-only): {'PASS' if passed else 'FAIL'} {core_apps_legs.one_line(detail, limit)}"
+            for gate, passed, detail in verdicts]
+
+
+def report_verdicts():
+    """Print the report-only gates' verdicts, and annotate them in a GitHub
+    Actions job. They are never assertions: the lane's status ignores them."""
+    from vm_shell_gates import report_only_verdicts
+    verdicts = report_only_verdicts()
+    print("\n".join(report_only_lines(verdicts, 900)), flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        level = "notice" if all(passed for _, passed, _ in verdicts) else "error"
+        print(annotation(level, "Report-only gates", "\n".join(report_only_lines(verdicts, 400))), flush=True)
+
+
+def finish(results, *, tour, video, serial, reached, ok, timeout):
+    """The lane's last lines and its exit status."""
+    failed = [k for k, (passed, _) in results.items() if not passed]
+    if failed:
+        print(excerpt(serial), file=sys.stderr)
+        # The reasons go last, where the job log is read (#2140).
+        report_failures(results)
+    if tour:
+        report_verdicts()
+    if failed:
+        sys.exit(f"tuna-vm-lane: FAILED {', '.join(sorted(failed))} ({reached}; boot limit {timeout}s)")
+    if tour and not video:
+        sys.exit("tuna-vm-lane: assertions passed but the tour video was not produced")
+    log(f"OK: {ok}")
 
 
 def read_ppm(path):
@@ -930,6 +1304,49 @@ def strict_published_repeat(repeat, final_boot, expected_boots=5):
                 or type(outcome.get("returncode")) is not int or outcome["returncode"] != 0):
             return False
     return boots[-1] == final_boot
+
+
+def record_wayland_0(owner, record):
+    """V-WAYLAND-0: the login session is wayland-0, where libwayland clients
+    with no WAYLAND_DISPLAY (scripts, SSH-launched tools, test harnesses)
+    connect, as under GNOME. The compositor binds the first free wayland-N."""
+    displays = owner.get("wayland_display") or {}
+    ok = displays.get("compositor") == ["wayland-0"] and displays.get("shell") == ["wayland-0"]
+    record("V-WAYLAND-0", ok,
+           f"compositor listens on {displays.get('compositor')}, shell WAYLAND_DISPLAY "
+           f"{displays.get('shell')}; GNOME's login session is wayland-0")
+
+
+def record_wayland_info(agent, out, record):
+    """V-WAYLAND-INFO: the installed login session offers what GNOME 51's
+    native Marlin session does. DRM lease is required: the native backend
+    advertises it even with nothing to lease. syncobj is not: this VM's GPU
+    has no timeline syncobj. A probe error fails this gate alone."""
+    root = os.path.dirname(HERE)
+    capture = os.path.join(out, "wayland-info.txt")
+    try:
+        probe = agent.run("wayland-info")
+        with open(capture, "w", encoding="utf-8") as stream:
+            stream.write(probe["text"])
+        if probe["exit"] != 0 or probe["truncated"] is not False:
+            raise RuntimeError(f"incomplete capture: wayland-info exit {probe['exit']}, "
+                               f"{len(probe['text'])} characters, truncated={probe['truncated']}")
+        compared = subprocess.run(
+            [sys.executable, os.path.join(HERE, "tuna-wayland-info-compare"), capture,
+             "--reference", os.path.join(root, "tests", "protocols", "marlin-gnome51-globals.tsv"),
+             "--require", "wp_drm_lease_device_v1",
+             "--report", os.path.join(out, "wayland-info-marlin-compare.txt")],
+            capture_output=True, text=True, timeout=30, check=False)
+        socket_name = probe["socket"]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        record("V-WAYLAND-INFO", False, f"wayland-info probe failed: {type(error).__name__}: {error}")
+        return
+    if compared.returncode == 0:
+        detail = "every GNOME 51 native Marlin global at its version or newer, DRM lease included"
+    else:
+        failures = [line[len("FAIL "):] for line in compared.stdout.splitlines() if line.startswith("FAIL ")]
+        detail = "; ".join(failures or compared.stderr.splitlines()[-1:]) or f"comparer exit {compared.returncode}"
+    record("V-WAYLAND-INFO", compared.returncode == 0, f"installed session on {socket_name}: {detail}")
 
 
 def record_datetime_gates(result, published, record):
@@ -1130,7 +1547,8 @@ def require_public_speech_window(start, end, before, after, samples):
 
 def public_speech_tokens(entries):
     # Preserve only fixed public fixture labels, never arbitrary presenter text.
-    labels = {"search", "disks", "take screenshot", "volume"}
+    labels = {"search", "disks", "take screenshot", "volume", "tuna orca notify",
+              "run a command", "log out", "cancel", "password", "lock screen"}
     import re
     found = set()
     for entry in entries:
@@ -1140,6 +1558,21 @@ def public_speech_tokens(entries):
             text = entry["text"].casefold()
             found.update(label for label in labels if re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", text))
     return sorted(found)
+
+
+def password_typing_speech(entries, secret):
+    """What typing a password spoke, as a bullet count and a plaintext flag."""
+    bullets, plaintext = 0, False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RuntimeError("actual presenter entry is malformed")
+        if not isinstance(entry.get("text"), str):
+            continue
+        if entry.get("kind") == "speech":
+            bullets += entry["text"].count("\u25cf")
+        spoken = entry["text"].casefold().strip(" \t\r\n.,")
+        plaintext = plaintext or secret.casefold() in spoken or spoken in set(secret.casefold())
+    return {"bullet_characters": bullets, "plaintext_spoken": plaintext}
 
 
 def await_orca_keyboard(reader, read, observations, timeout=20):
@@ -1221,6 +1654,8 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     """Actual DRM/logind lifecycle on the final boot, with unchanged app identities."""
     evidence = os.path.join(out, "lifecycle")
     os.makedirs(evidence, exist_ok=True)
+
+    tuna_greeter = expects_tuna_greeter(out, published)
 
     def inventory(label, deadline=None):
         # Other lifecycle callers retain their original default behavior.
@@ -1710,6 +2145,36 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         qmp.keys("ret")
     prove_unlock_wake(qmp, agent, evidence, record, password_unlock)
 
+    # Lock-screen notification privacy, and the arrival that lights the
+    # output gsd-power blanked (#348, P-NT-03).
+    from vm_notify_lock import run as prove_notify_lock
+    prove_notify_lock(qmp, agent, evidence, record, password_unlock, frame)
+
+    # The unlocked per-app banner, list and disable policy (#348, P-NT-03),
+    # this early so that a later step's failure cannot leave it unreached.
+    from vm_notify_app import run as prove_notify_app
+    prove_notify_app(qmp, agent, evidence, record, password_unlock)
+
+    # Per-app notification sounds on the lane's HDA sink (#348, P-NT-03),
+    # before any sound gate plugs in a card or moves the default sink.
+    from vm_notify_sound import run as prove_notify_sound
+    prove_notify_sound(qmp, agent, evidence, record, password_unlock)
+
+    # GNOME Settings' own Notifications switches against the installed shell's
+    # per-app policy (#348, P-NT-03).
+    from vm_notify_settings import run as prove_notify_settings
+    prove_notify_settings(qmp, agent, evidence, record, password_unlock)
+
+    # USB protection at lock time with USBGuard sideloaded (#356). Only the
+    # source-built layer installs it; the published image must stay as shipped.
+    if not published:
+        from vm_usb_protection import run as prove_usb_protection
+        prove_usb_protection(qmp, agent, evidence, record, password_unlock, usb_bus_from_qtree)
+    # Purge ages and Empty Trash (#356) on both images, with the timer shim
+    # both test layers install.
+    from vm_retention import run as prove_retention
+    prove_retention(agent, evidence, record)
+
     # The lock screen verifies through GDM's reauthentication channel in this
     # GDM session, as GNOME 51's does, so the login service's pam_faillock
     # counts and enforces lock-screen failures exactly as at GDM's login.
@@ -1816,6 +2281,46 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     record("V-LOCK-FAILLOCK", ok, detail + " (lifecycle/lock-faillock.json)")
     if not ok:
         raise RuntimeError(f"lock-screen faillock not enforced: {detail}")
+
+    # Fingerprint unlock through GDM's worker, its gdm-fingerprint stack and
+    # the real pam_fprintd, with fprintd and the reader emulated (#366). Only
+    # the source-built layer installs fprintd and its mock.
+    if not published:
+        from vm_lock_fprint import run as prove_lock_fprint
+        prove_lock_fprint(qmp, agent, evidence, record, lambda: len(complete_serial(serial_path)),
+                          lambda mark: lock_password("tuna", mark=mark)[0], password_unlock)
+
+    # tunaOS's gdm-smartcard service runs pam_sss and no sssd is configured,
+    # so the smart card must be denied and the password still unlock (#366).
+    if not published:
+        from vm_lock_smartcard import run as prove_lock_smartcard
+        prove_lock_smartcard(qmp, agent, evidence, record, lambda: len(complete_serial(serial_path)),
+                             lambda mark: session_records(complete_serial(serial_path)[mark:]),
+                             lambda mark: lock_password("tuna", mark=mark)[0], password_unlock)
+
+    # What the login password does to the login keyring at login and at the
+    # lock screen, with the real GDM, PAM module and gnome-keyring (#366), on
+    # both images.
+    from vm_lock_keyring import run as prove_lock_keyring
+    prove_lock_keyring(qmp, agent, evidence, record, lambda: len(complete_serial(serial_path)),
+                       lock_password, password_unlock)
+
+    # Switch User… and back through GDM's login window, to the same session
+    # (#366). The second account exists for this gate alone. The gate judges
+    # Tuna's login screen, so it needs an image that ships it (tunaos#6203).
+    if tuna_greeter:
+        from vm_lock_user_switch import run as prove_lock_user_switch
+        prove_lock_user_switch(qmp, agent, evidence, record,
+                               lambda: open_power_menu_row(qmp, agent, "Switch User…"), password_unlock)
+
+    # A second account logs in while the first user is switched away, and
+    # switches back (#366). Source-built only.
+    if not published:
+        from vm_lock_second_user import SecondShell, run as prove_lock_second_user
+        prove_lock_second_user(qmp, agent, evidence, record,
+                               lambda: open_power_menu_row(qmp, agent, "Switch User…"),
+                               lambda: open_power_menu_row(qmp, SecondShell(agent), "Switch User…"),
+                               password_unlock)
 
     # Real distribution Orca owns a credential-verified bus name under the ordinary
     # session user. Settings writes trigger Tuna Desktop's consumer, not test start/stop.
@@ -1982,25 +2487,29 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                 disks_base = agent.run("orca-disks-focus", disks_principal["pid"], disks_principal["start_ticks"])
                 navigation = []
 
-                def public_focus(label=None, controlled=False, timeout=8):
+                def public_focus(label=None, controlled=False, timeout=8, locked=False):
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
                         actual = (agent.run("orca-shell-focus", "controlled-overview", shell_identity["pid"], shell_identity["start_ticks"])
-                                  if controlled else agent.run("orca-shell-focus"))
+                                  if controlled else agent.run("orca-unlock-focus" if locked else "orca-shell-focus"))
                         focus = actual["focus"]
                         navigation.append(actual)
                         if (not same_reader(actual["orca"]) or focus["principal"] != shell_identity
                                 or focus["atspi_owner"] != shell_owner):
                             raise RuntimeError("public navigation changed the original reader/shell authority")
                         roles = {"Search": {"entry", "text"}, "Disks": {"push button"},
-                                 "Take Screenshot": {"push button"}, "Volume": {"slider"}}
+                                 "Take Screenshot": {"push button"}, "Volume": {"slider"},
+                                 "Run a Command": {"entry", "text"}, "Cancel": {"push button"},
+                                 "Log Out": {"push button"}, "Password": {"password text"}}
                         if label is None or any(node["label"] == label and node["role"] in roles[label] and node["focused"]
                                                 for node in focus["public_controls"]):
                             return actual
                         time.sleep(0.1)
                     raise RuntimeError("original public shell control did not receive physical keyboard focus")
 
-                def public_capture(label, expected, action):
+                def public_capture(label, expected, action, *also, derive=None):
+                    # With derive, only its values are kept from the speech and
+                    # no audio is written: the capture is of a password.
                     start = agent.run("orca-speech-start", "public-navigation")
                     before_trigger = None
                     after_trigger = None
@@ -2034,22 +2543,25 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                         raise primary or cleanup_error
                     import base64, array, wave
                     pcm = base64.b64decode(end.pop("pcm"), validate=True)
-                    tokens = public_speech_tokens(end.pop("speech"))
-                    with wave.open(os.path.join(evidence, label + ".wav"), "wb") as stream:
-                        stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(24000); stream.writeframes(pcm)
+                    speech = end.pop("speech")
+                    tokens = public_speech_tokens(speech)
+                    derived = None if derive is None else derive(speech)
+                    if derive is None:
+                        with wave.open(os.path.join(evidence, label + ".wav"), "wb") as stream:
+                            stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(24000); stream.writeframes(pcm)
                     with open(os.path.join(evidence, label + ".json"), "w") as stream:
                         json.dump({"start": start, "trigger_before": before_trigger, "action": action_receipt,
                                    "trigger_after": after_trigger, "end": end, "public_speech_tokens": tokens,
-                                   "mixed_sink": True, "exclusive_pcm": False}, stream, indent=2)
+                                   "derived": derived, "mixed_sink": True, "exclusive_pcm": False}, stream, indent=2)
                     samples = array.array("h"); samples.frombytes(pcm)
                     require_public_speech_window(start, end, before_trigger, after_trigger, len(samples))
-                    if (expected not in tokens or len(samples) < 24000
+                    if (any(word not in tokens for word in (expected, *also) if word is not None) or len(samples) < 24000
                             or max((abs(value) for value in samples), default=0) <= 32):
                         raise RuntimeError("public focus lacked actual presenter label and fresh mixed-sink PCM")
                     for actual in (start["orca"], end["orca"], before_trigger["selection"]["orca"], after_trigger["selection"]["orca"]):
                         if not same_reader(actual):
                             raise RuntimeError("public speech capture changed the original genuine reader")
-                    return action_receipt
+                    return action_receipt if derive is None else derived
 
                 def restore_input():
                     for _ in range(8):
@@ -2073,6 +2585,30 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                         time.sleep(0.1)
                     raise RuntimeError("original client did not receive fresh public input after shell navigation")
 
+                privacy = []
+
+                def await_keyboard(stage, predicate):
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        actual = agent.run("orca-read")
+                        if not same_reader(actual):
+                            raise RuntimeError("lock/unlock replaced or lost the original genuine reader")
+                        if predicate(actual["keyboard"]):
+                            privacy.append({"stage": stage, "identity": original,
+                                            "keyboard": actual["keyboard"], "frames": actual["frames"]})
+                            return actual
+                        time.sleep(0.1)
+                    raise RuntimeError("native keyboard lock/reset readiness deadline exceeded")
+
+                def pam_unlock(wake=True):
+                    if wake:
+                        qmp.keys("ret")
+                    time.sleep(0.3)
+                    qmp.keys("ctrl", "a")
+                    qmp.type_text("tuna")
+                    qmp.keys("ret")
+                    await_state(lambda state: not state["state"]["locked"], timeout=15)
+
                 try:
                     def open_search():
                         qmp.keys("meta_l")
@@ -2081,6 +2617,10 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                     public_capture("orca-overview-search", "search", open_search)
                     qmp.type_text("disks")
                     public_focus("Search", controlled=True)
+                    # The shell announces the default result half a second
+                    # after the typing (#352). Let that pass before the
+                    # capture, which is for the speech the focus causes.
+                    time.sleep(2)
                     def focus_result():
                         # GNOME 51's search (search.js navigateFocus, #1516):
                         # Tab moves on from the default result, which Enter
@@ -2121,8 +2661,11 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                     # Do not assume which public item GTK initially focused.
                     # Discover the exact public target by physical Tab,
                     # then record only the final single-Tab speech trigger.
+                    # The menu can open with the target focused, so the bound
+                    # is a whole trip round it: every tile and tile menu is a
+                    # stop, more than 16 on the shipped image.
                     def prepare_public_tab_capture(label, role):
-                        for _ in range(16):
+                        for _ in range(48):
                             qmp.keys("tab")
                             actual = public_focus()
                             if any(node["label"] == label and node["role"] == role and node["focused"]
@@ -2143,7 +2686,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                     # Discover the actual tab route before starting the fixed
                     # bounded public capture; the final single Tab is the recorded
                     # trigger. No guessed service-dependent button ordering.
-                    for _ in range(16):
+                    for _ in range(48):
                         qmp.keys("tab")
                         actual = public_focus()
                         if any(node["label"] == "Volume" and node["role"] == "slider" and node["focused"]
@@ -2170,34 +2713,172 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                                    "broader_spoken_navigation_qualified": False}, stream, indent=2)
                     record("V-ORCA-SHELL-QUICK-SETTINGS", True,
                            "physical Super+s/Tab/Escape reaches original public GTK buttons/Volume slider, paired original Orca presenter and fresh mixed-sink PCM, then restores actual client input")
+
+                    # A critical banner does not expire, so it is still there
+                    # for the Super+N capture; it is closed whatever happens.
+                    try:
+                        public_capture("orca-notification-arrival", "tuna orca notify",
+                                       lambda: agent.run("orca-notify"))
+                        public_capture("orca-notification-focus", "tuna orca notify",
+                                       lambda: qmp.keys("meta_l", "n"))
+                    finally:
+                        agent.run("orca-notify-close")
+                    restore_input()
+                    record("V-ORCA-SHELL-NOTIFY", True,
+                           "real Notify arrival and physical Super+N banner focus: fixed public summary in original Orca presenter with fresh mixed-sink PCM, banner closed and client input restored")
+
+                    # The dialog's entry takes the keyboard and is named by
+                    # its title. No command is typed and Enter is never sent.
+                    def open_run_dialog():
+                        qmp.keys("alt", "f2")
+                        return public_focus("Run a Command")
+
+                    def close_run_dialog():
+                        qmp.keys("esc")
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            controls = public_focus()["focus"]["public_controls"]
+                            if not any(node["label"] == "Run a Command" for node in controls):
+                                return
+                            time.sleep(0.1)
+                        raise RuntimeError("physical Escape did not close the Run a Command dialog")
+
+                    try:
+                        public_capture("orca-run-dialog", "run a command", open_run_dialog)
+                    finally:
+                        close_run_dialog()
+                    restore_input()
+                    record("V-ORCA-SHELL-DIALOG", True,
+                           "physical Alt+F2 focuses the Run a Command entry, its fixed title in the original Orca presenter with fresh mixed-sink PCM; no command typed; Escape closes it and client input restored")
+
+                    # The Log Out dialog (#352). The menu row is focused and
+                    # left to finish speaking before the capture, or its name
+                    # would pass for the dialog's title. Nothing is pressed in
+                    # the dialog: the second capture leaves the confirm button
+                    # focused, and the 60 s countdown would end the session.
+                    def running_session():
+                        value = agent.run("inventory")
+                        return (value["session"]["Id"],
+                                [(p["executable"], p["pid"], p["start_ticks"]) for p in value["processes"]
+                                 if p["executable"] in ("tuna-compositor", "tuna-shell-gtk")])
+
+                    def open_logout_dialog():
+                        qmp.keys("ret")
+                        return public_focus("Cancel")
+
+                    def focus_logout_confirm():
+                        qmp.keys("tab")
+                        return public_focus("Log Out")
+
+                    def close_logout_dialog():
+                        qmp.keys("esc")
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            controls = public_focus()["focus"]["public_controls"]
+                            if (shell_control(controls, "Cancel") is None
+                                    and shell_control(controls, "Log Out") is None
+                                    and not agent.run("end-session-layer")["showing"]):
+                                return
+                            time.sleep(0.1)
+                        raise RuntimeError("physical Escape did not close the Log Out dialog")
+
+                    logout_session = running_session()
+                    open_power_menu_row(qmp, agent, END_SESSION_CASES["log-out"]["row"], press=False)
+                    time.sleep(2)
+                    try:
+                        public_capture("orca-logout-dialog", "log out", open_logout_dialog, "cancel")
+                        public_capture("orca-logout-confirm", "log out", focus_logout_confirm)
+                    finally:
+                        close_logout_dialog()
+                    if running_session() != logout_session or not same_reader(agent.run("orca-read")):
+                        raise RuntimeError("cancelling the Log Out dialog disturbed the session or reader")
+                    restore_input()
+                    record("V-ORCA-SHELL-LOGOUT", True,
+                           "physical Super+s/Tab/Return opens the Log Out dialog: its fixed title and Cancel, then the Log Out button after Tab, in the original Orca presenter with fresh mixed-sink PCM; Escape cancels, same session, shell and reader")
+
+                    # The real keyring unlock prompt (#352), from the session's
+                    # own gnome-keyring. Nothing is typed into it: Escape
+                    # cancels, and the lock screen's password unlocks the
+                    # keyring again (V-LOCK-KEYRING).
+                    def keyring_guest(action):
+                        result = agent.run(action)
+                        if "fixture_error" in result:
+                            raise RuntimeError(f"{action}: {result['fixture_error']}")
+                        return result
+
+                    def keyring_locked(expected, timeout=15):
+                        deadline = time.monotonic() + timeout
+                        while time.monotonic() < deadline:
+                            if keyring_guest("keyring-state")["locked"] is expected:
+                                return True
+                            time.sleep(0.2)
+                        return False
+
+                    def open_keyring_prompt():
+                        keyring_guest("keyring-prompt-request")
+                        return public_focus("Password")
+
+                    def focus_keyring_cancel():
+                        # A choice check box may come between the entry and Cancel.
+                        for _ in range(3):
+                            qmp.keys("tab")
+                            actual = public_focus()
+                            cancel = shell_control(actual["focus"]["public_controls"], "Cancel")
+                            if cancel is not None and cancel["focused"]:
+                                return actual
+                        raise RuntimeError("physical Tab did not reach the keyring prompt's Cancel")
+
+                    def close_keyring_prompt():
+                        qmp.keys("esc")
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            controls = public_focus()["focus"]["public_controls"]
+                            if (not keyring_guest("keyring-state")["prompt"]
+                                    and shell_control(controls, "Password", "password text") is None):
+                                return
+                            time.sleep(0.1)
+                        raise RuntimeError("physical Escape did not close the keyring prompt")
+
+                    def restore_login_keyring():
+                        # The client first: its prompt must not outlive this gate.
+                        keyring_guest("keyring-prompt-close")
+                        qmp.keys("meta_l", "l")
+                        await_state(lambda state: state["state"]["locked"])
+                        pam_unlock()
+                        if not keyring_locked(False):
+                            keyring_guest("keyring-unlock-fixture")
+                            raise RuntimeError("the lock screen password did not unlock the login keyring")
+                        await_keyboard("keyring-restored", lambda keyboard:
+                            not keyboard["locked"] and keyboard["resume_state"] == "ready")
+
+                    keyring_session = running_session()
+                    try:
+                        keyring_guest("keyring-lock")
+                        if not keyring_locked(True):
+                            raise RuntimeError("the login keyring did not lock")
+                        try:
+                            public_capture("orca-keyring-prompt", "password", open_keyring_prompt)
+                            public_capture("orca-keyring-cancel", "cancel", focus_keyring_cancel)
+                        finally:
+                            close_keyring_prompt()
+                        deadline = time.monotonic() + 8
+                        while keyring_guest("keyring-prompt-result")["completed"] != {"dismissed": True}:
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError("the keyring client was not told its prompt was dismissed")
+                            time.sleep(0.1)
+                        if keyring_guest("keyring-state")["locked"] is not True:
+                            raise RuntimeError("cancelling the prompt unlocked the login keyring")
+                        if running_session() != keyring_session or not same_reader(agent.run("orca-read")):
+                            raise RuntimeError("cancelling the keyring prompt disturbed the session or reader")
+                    finally:
+                        restore_login_keyring()
+                    restore_input()
+                    record("V-ORCA-SHELL-KEYRING", True,
+                           "a real Secret Service Unlock of the locked login keyring opens gnome-keyring's prompt: the focused Password entry, then Cancel after Tab, in the original Orca presenter with fresh mixed-sink PCM; Escape cancels and the keyring stays locked; same session, shell and reader; the lock screen then unlocks it")
                 finally:
                     with open(os.path.join(evidence, "orca-shell-navigation-observations.json"), "w") as stream:
                         json.dump({"shell": shell_identity, "shell_owner": shell_owner, "observations": navigation}, stream, indent=2)
                     qmp.keys("esc")
-
-                privacy = []
-
-                def await_keyboard(stage, predicate):
-                    deadline = time.monotonic() + 15
-                    while time.monotonic() < deadline:
-                        actual = agent.run("orca-read")
-                        if not same_reader(actual):
-                            raise RuntimeError("lock/unlock replaced or lost the original genuine reader")
-                        if predicate(actual["keyboard"]):
-                            privacy.append({"stage": stage, "identity": original,
-                                            "keyboard": actual["keyboard"], "frames": actual["frames"]})
-                            return actual
-                        time.sleep(0.1)
-                    raise RuntimeError("native keyboard lock/reset readiness deadline exceeded")
-
-                def pam_unlock(wake=True):
-                    if wake:
-                        qmp.keys("ret")
-                    time.sleep(0.3)
-                    qmp.keys("ctrl", "a")
-                    qmp.type_text("tuna")
-                    qmp.keys("ret")
-                    await_state(lambda state: not state["state"]["locked"], timeout=15)
 
                 shortcut_before = agent.run("orca-read")
                 qmp.keys("meta_l", "l")
@@ -2210,6 +2891,62 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                     raise RuntimeError("active-reader physical lock/PAM cycle stopped native frames")
                 record("V-ORCA-LOCK-SHORTCUT", True,
                        "physical Super+L with the same genuine active reader and no custom hold locks; real PAM unlocks without replacing the reader")
+
+                # Unlock prompt speech (#352), in its own lock cycle. The
+                # fixture's password is "tuna".
+                def prove_unlock_speech():
+                    def raise_prompt():
+                        # The lock window's title is spoken when it takes
+                        # focus, so lock inside the capture.
+                        qmp.keys("meta_l", "l")
+                        await_state(lambda state: state["state"]["locked"])
+                        await_keyboard("unlock-speech-locked", lambda keyboard: keyboard["locked"])
+                        # Let the lock screen settle before raising the prompt.
+                        time.sleep(1)
+                        qmp.keys("ret")
+                        return public_focus("Password", locked=True)
+
+                    def type_password():
+                        for character in "tuna":
+                            qmp.type_text(character)
+                            time.sleep(0.7)
+
+                    session = running_session()
+                    before = agent.run("orca-read")
+                    try:
+                        public_capture("orca-unlock-prompt", "password", raise_prompt, "lock screen")
+                        # Let the prompt's own speech finish before typing.
+                        time.sleep(2)
+                        typed = public_capture("orca-unlock-typing", None, type_password,
+                                               derive=lambda entries: password_typing_speech(entries, "tuna"))
+                        if typed["bullet_characters"] != len("tuna"):
+                            raise RuntimeError(f"{typed['bullet_characters']} bullet characters spoken "
+                                               "for a 4-character password")
+                        if typed["plaintext_spoken"]:
+                            raise RuntimeError("Orca spoke plaintext while the password was typed")
+                        qmp.keys("ret")
+                        await_state(lambda state: not state["state"]["locked"], timeout=15)
+                        unlocked = await_keyboard("unlock-speech-authenticated", lambda keyboard:
+                            not keyboard["locked"] and keyboard["resume_state"] == "ready")
+                        if unlocked["frames"] <= before["frames"]:
+                            raise RuntimeError("unlock prompt speech cycle stopped native frames")
+                        if running_session() != session or not same_reader(agent.run("orca-read")):
+                            raise RuntimeError("unlock prompt speech cycle disturbed the session or reader")
+                    finally:
+                        if agent.run("inventory")["state"]["locked"]:
+                            # Escape drops a half-typed prompt, so the cleanup
+                            # does not submit it as a wrong password.
+                            qmp.keys("esc")
+                            time.sleep(1)
+                            pam_unlock()
+                    restore_input()
+                    record("V-ORCA-SHELL-UNLOCK", True,
+                           "physical Super+L speaks the lock screen's title 'Lock Screen', then Return focuses the "
+                           "Password entry, spoken by the original reader; "
+                           "typing 4 characters speaks 4 bullets and no plaintext; Enter unlocks through PAM; "
+                           "same session, shell and reader")
+
+                prove_unlock_speech()
 
                 held = set()
 
@@ -2720,8 +3457,12 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     # Installed desktop gates (P-IN-03, P-WM-06, P-WM-05, P-AN-03, P-TR-01):
     # real GTK clients and a StatusNotifierItem as the session user. Each
     # gate records its own result; only unconfirmed fixture cleanup raises.
-    from vm_desktop_gates import run as run_desktop_gates
-    on_tablet("desktop-gates", lambda: run_desktop_gates(qmp, agent, out, record, read_ppm))
+    from vm_desktop_gates import baseline_after_restarts, run as run_desktop_gates
+    restarts = []
+    on_tablet("desktop-gates", lambda: restarts.extend(run_desktop_gates(qmp, agent, out, record, read_ppm)))
+    # V-A11Y-RESTART restarts the shell on purpose; any other restart still
+    # fails the comparison with this baseline before the VT switch.
+    before = baseline_after_restarts(before, restarts)
 
     # Installed window-manager gates (P-WM-05's window menu, P-SY-04's X11
     # focus, iconic state and server restart): a GTK client and a plain Xlib
@@ -2734,6 +3475,19 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     # AT-SPI tree on the real session, by the same QMP keyboard and tablet.
     from vm_shell_gates import run as run_shell_gates
     on_tablet("shell-gates", lambda: run_shell_gates(qmp, agent, out, record, read_ppm))
+    # Installed overview-search gates (P-OV-04): the composition rules of
+    # docs/design/search-result-composition.md against fixture search providers.
+    from vm_search_gates import run as run_search_gates
+    on_tablet("search-gates", lambda: run_search_gates(qmp, agent, out, record, read_ppm))
+    # Live installed lockdown gates (P-ST-05): lock-screen peek icon and
+    # user-switching visibility under live GSettings flips, before VT/sleep/logout.
+    from vm_lockdown_gates import run_live as run_lockdown_live
+    on_tablet("lockdown-gates", lambda: run_lockdown_live(qmp, agent, out, record, read_ppm))
+    # Installed keyboard input aids (P-A11Y-04): Sticky, Slow, Bounce, Toggle and
+    # Mouse Keys by QMP keys. Each gate records its own result; only an
+    # unconfirmed return to the user's settings raises.
+    from vm_input_aids import run as run_input_aids
+    on_tablet("input-aids", lambda: run_input_aids(qmp, agent, out, record))
 
     # Capture the stable desktop after the final key OSD has disappeared.
     time.sleep(2)
@@ -2842,7 +3596,17 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
            f"plain F{away} stays, exact app/process identities, body difference {keys_delta:.2%}, "
            f"fresh count/client repaint {keys_pixels} pixels")
 
-    def suspend_and_check(label="", test_id="V-SUSPEND"):
+    def suspend_and_check(label="", test_id="V-SUSPEND", request=lambda: agent.run("suspend"),
+                          asleep=None, record_to=None, reference=None, base=None):
+        # `request` asks for the suspend and returns its JSON receipt. No
+        # guest-agent call may follow it: the guest is going to sleep.
+        # `asleep` holds the guest there before its wake. A later gate's own
+        # cycle takes the verdicts (`record_to`) and compares with its own
+        # inventory and desktop frame (`reference`, `base`).
+        note = record_to or record
+        expected = before if reference is None else reference
+        desktop = base_frame if base is None else base
+
         def gpu_snapshot(phase):
             # Retain device/console selection alongside guest DRM ownership.
             # QEMU monitor output contains hardware configuration, not app input.
@@ -2857,8 +3621,8 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
             caps = json.load(stream)["guest"]["gpu_pci_caps"]
         pm_ready = (len(caps) == 1 and all(item["pcie_capability"] and item["pm_capability"]
                                          and item["no_soft_reset"] for item in caps.values()))
-        record(f"{test_id}-GPU-PM", pm_ready,
-               "actual guest PCIe GPU advertises PM no-soft-reset; shared preserved-resource profile")
+        note(f"{test_id}-GPU-PM", pm_ready,
+             "actual guest PCIe GPU advertises PM no-soft-reset; shared preserved-resource profile")
         if not pm_ready:
             raise RuntimeError("guest GPU lacks the required actual PM preservation capability")
         gpu_events = ("virtio_gpu_cmd_set_scanout", "virtio_gpu_cmd_res_create_2d",
@@ -2870,9 +3634,9 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         with open(os.path.join(evidence, f"{label}gpu-trace-start.json"), "w") as stream:
             json.dump({"log": os.path.basename(gpu_log), "offset": os.path.getsize(gpu_log)
                        if os.path.exists(gpu_log) else 0, "events": gpu_events}, stream, indent=2)
-        request = agent.run("suspend")
+        requested = request()
         with open(os.path.join(evidence, f"{label}suspend-request.json"), "w") as stream:
-            json.dump(request, stream, indent=2)
+            json.dump(requested, stream, indent=2)
         deadline = time.monotonic() + 30
         suspended = False
         while time.monotonic() < deadline:
@@ -2881,13 +3645,15 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                 break
             time.sleep(0.2)
         if not suspended:
-            record(test_id, False, "logind suspend never reached QEMU SUSPENDED; no pause substitute")
+            note(test_id, False, "logind suspend never reached QEMU SUSPENDED; no pause substitute")
             raise RuntimeError("real suspend did not occur")
         suspended_frame = frame(f"{label}suspended")
         # What QEMU's display holds while the guest sleeps (non-gating:
         # virtio-gpu may show a placeholder rather than the last scanout).
         log(f"{test_id}-SUSPENDED-FRAME observation (non-gating): varied lock mask="
             f"{varied_mask(suspended_frame)}, desktop difference {difference(base_frame, suspended_frame):.2%}")
+        if asleep is not None:
+            asleep()
         wake_trace_offset = os.path.getsize(gpu_log) if os.path.exists(gpu_log) else 0
         with open(os.path.join(evidence, f"{label}gpu-trace-wake.json"), "w") as stream:
             json.dump({"log": os.path.basename(gpu_log), "offset": wake_trace_offset}, stream, indent=2)
@@ -2908,7 +3674,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         resumed = inventory(f"{label}first-resume")
         resumed_frame = frame(f"{label}first-resume")
         if not resumed["state"]["locked"]:
-            record(test_id, False, "first resume snapshot exposed an unlocked session")
+            note(test_id, False, "first resume snapshot exposed an unlocked session")
             raise RuntimeError("first resume snapshot exposed an unlocked session")
         # QEMU's inactive-output placeholder differs from the desktop too. While
         # every state remains locked, observe whether the actual varied lock
@@ -2923,7 +3689,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                 break
             time.sleep(0.1)
             state = inventory(f"{label}resume-repaint")
-            if not state["state"]["locked"] or not same_apps(before, state):
+            if not state["state"]["locked"] or not same_apps(expected, state):
                 raise RuntimeError("resume repaint exposed or replaced the session")
             resumed_frame = frame(f"{label}resumed-locked")
         gpu_snapshot("post-resume")
@@ -2936,12 +3702,12 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         queues_alive = ("virtio_gpu_cmd_res_create_2d" in uploaded
                         and "virtio_gpu_cmd_res_back_attach" in uploaded
                         and bool(re.search(r"virtio_gpu_cmd_set_scanout id 0, res 0x[1-9a-f]", uploaded)))
-        record(f"{test_id}-GPU-UPLOAD", queues_alive,
-               "host trace receives fresh resource creation, backing attachment and nonzero scanout after actual wake")
-        fail_closed = (same_apps(before, resumed)
-                       and difference(base_frame, resumed_frame) > 0.25)
-        record(test_id, fail_closed,
-               f"actual SUSPENDED → system_wakeup, first state locked, fail-closed (differs from desktop), unchanged app IDs/rectangles and process start times")
+        note(f"{test_id}-GPU-UPLOAD", queues_alive,
+             "host trace receives fresh resource creation, backing attachment and nonzero scanout after actual wake")
+        fail_closed = (same_apps(expected, resumed)
+                       and difference(desktop, resumed_frame) > 0.25)
+        note(test_id, fail_closed,
+             f"actual SUSPENDED → system_wakeup, first state locked, fail-closed (differs from desktop), unchanged app IDs/rectangles and process start times")
         log(f"{test_id}-MASK observation (non-gating): real lock mask repainted={repainted}")
         if not fail_closed or not queues_alive:
             raise RuntimeError("resume exposed/replaced the session or fresh host GPU uploads are missing")
@@ -2965,7 +3731,36 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
            "listed by systemd-inhibit for the session user's compositor PID")
     if not delay_held:
         raise RuntimeError("no compositor sleep delay inhibitor on the unlocked desktop")
-    suspend_and_check("unlocked-", "V-SUSPEND-UNLOCKED")
+    # The request is the shell's own Suspend row by physical keys (#1210),
+    # judged from both buses once the first observations after wake are made.
+    suspend_menu = {}
+
+    def press_suspend():
+        suspend_menu["mark"] = agent.run("power-button-observe")
+        open_power_menu_row(qmp, agent, "Suspend")
+        return {"pressed": "Suspend in the shell's power menu"}
+
+    agent.run("power-button-start")
+    try:
+        compositor_pid = next(p["pid"] for p in before["processes"] if p["executable"] == "tuna-compositor")
+        suspend_and_check("unlocked-", "V-SUSPEND-UNLOCKED", press_suspend)
+        suspend_menu["observed"] = agent.run("power-button-observe")
+        suspend_menu["chain"] = suspend_menu_requested(suspend_menu["observed"], suspend_menu["mark"], compositor_pid)
+        if suspend_menu["chain"] is None:
+            raise RuntimeError("the shell's Suspend row did not reach logind through the session manager alone")
+        record("V-SUSPEND-MENU", True,
+               "physical Super+S/Tab/Return on Suspend: the shell asks org.gnome.SessionManager.Suspend once, the "
+               "original compositor's manager alone calls logind SuspendWithFlags(16), PrepareForSleep(true) follows, "
+               "no end-session dialog and no other power request")
+    except RuntimeError as error:
+        record("V-SUSPEND-MENU", False, f"shell menu Suspend: {error}")
+        raise
+    finally:
+        try:
+            suspend_menu["stop"] = agent.run("power-button-stop")
+        finally:
+            with open(os.path.join(evidence, "suspend-menu.json"), "w") as stream:
+                json.dump(suspend_menu, stream, indent=2)
     delay_after = None
     try:
         retaken = await_state(lambda value: (sleep_delay_record(value["state"].get("sleep_delay")) or {}).get("held") is True,
@@ -3431,6 +4226,29 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                 "compositor": [(p["pid"], p["start_ticks"]) for p in value["processes"]
                                if p["executable"] == "tuna-compositor"]}
 
+    def end_session_gate(gate, case, passed, evidence_name):
+        # One gate under the bus monitors, its evidence written either way.
+        result = {}
+        agent.run("power-button-start")
+        try:
+            case(qmp, agent, menu_identity, result)
+        except RuntimeError as error:
+            record(gate, False, str(error))
+            raise
+        finally:
+            try:
+                result["stop"] = agent.run("power-button-stop")
+            finally:
+                with open(os.path.join(evidence, evidence_name), "w") as stream:
+                    json.dump(result, stream, indent=2)
+        record(gate, True, passed)
+
+    end_session_gate("V-QUERY-END-SESSION", query_end_session_case,
+                     "Restart… by physical keys: every registered session client and a fixture client get "
+                     "QueryEndSession before EndSessionDialog.Open, the fixture's refusal is the one inhibitor "
+                     "Open is given whose GetClientId names it, and Cancel sends it CancelEndSession",
+                     "query-end-session.json")
+
     menu = {}
     agent.run("power-button-start")
     try:
@@ -3451,6 +4269,34 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
         menu["stop"] = agent.run("power-button-stop")
         with open(os.path.join(evidence, "end-session-menu.json"), "w") as stream:
             json.dump(menu, stream, indent=2)
+    end_session_gate("V-END-SESSION-ACCOUNTS", end_session_accounts_case,
+                     "Log Out… by physical keys names the user by the real AccountsService RealName and follows a "
+                     "change while it is open; Cancel leaves the session, and the original name is restored",
+                     "end-session-accounts.json")
+    end_session_gate("V-END-SESSION-USERS",
+                     lambda qmp, agent, identity, result: end_session_users_case(qmp, agent, identity, frame, result),
+                     "Restart… by physical keys lists a second account's real logind session by its real "
+                     "AccountsService name; a new name and avatar reach the open dialog, and Cancel leaves the session",
+                     "end-session-users.json")
+    # V-BACKGROUND-SUSPEND (#360): one more S3 of its own, after every gate
+    # that compares with `before`, and before Log Out ends the session.
+    from vm_background_suspend import run as run_background_suspend
+
+    def background_unlock():
+        if agent.run("inventory")["state"]["locked"]:
+            qmp.keys("esc")
+            qmp.keys("ret")
+            time.sleep(1)
+            qmp.keys("ctrl", "a")
+            qmp.type_text("tuna")
+            qmp.keys("ret")
+            await_state(lambda state: not state["state"]["locked"])
+
+    def background_suspend(**hooks):
+        suspend_and_check("background-", "V-BACKGROUND-SUSPEND", reference=inventory("background-suspend-before"),
+                          base=frame("background-suspend-before"), **hooks)
+
+    run_background_suspend(qmp, agent, evidence, record, read_ppm, background_suspend, background_unlock)
     if orca_failure:
         departing_orca = None
         with open(os.path.join(evidence, "orca-before-logout.json"), "w") as stream:
@@ -3490,7 +4336,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
     # scanout or a uniform fill cannot. The current build's login screen is
     # Tuna's (#1164), so the greeter it returns to must be too.
     reference = read_ppm(os.path.join(out, "greeter-before-login.ppm"))
-    ready = greeter_ready if published else tuna_greeter_ready
+    ready = tuna_greeter_ready if tuna_greeter else greeter_ready
     while time.monotonic() < deadline:
         greeter = agent.run("greeter")
         if ready(greeter):
@@ -3517,7 +4363,7 @@ def run_lifecycle(qmp, agent, out, serial_path, record, strip_image=None, reconn
                   f"dialog opened")
     record("V-LOGOUT", greeter_visible and product_logout,
            f"product Log Out ({logout_how}) ends the session and returns to a painted GDM greeter surface "
-           f"{'' if published else '(Tuna login screen, V-GREETER-TUNA) '}under active GDM, with no original compositor")
+           f"{'(Tuna login screen, V-GREETER-TUNA) ' if tuna_greeter else ''}under active GDM, with no original compositor")
     if orca_failure:
         record("V-ORCA-LOGOUT", False, f"not exercised: Screen Reader activation failed ({orca_failure})")
     else:
@@ -3611,6 +4457,23 @@ def tuna_greeter_ready(greeter):
     return greeter_ready(greeter) and greeter_tuna_ok(greeter)[0]
 
 
+def ships_tuna_greeter(payload):
+    """Whether the shipped login screen is Tuna's: Containerfile.published
+    hashes /usr/bin/tuna-greeter only when the image enables it (tunaos#6203);
+    an older published image keeps GNOME Shell's."""
+    return any(line.endswith("  /usr/bin/tuna-greeter") for line in payload["payload_sha256"])
+
+
+def expects_tuna_greeter(out, published):
+    """Which login screen this boot's greeter gates expect: the source-built
+    image's is always Tuna's; a published image's is the one it ships, as
+    gdm_login saved it in shipped-payload.json."""
+    if not published:
+        return True
+    with open(os.path.join(out, "shipped-payload.json")) as stream:
+        return ships_tuna_greeter(json.load(stream))
+
+
 GREETER_SESSION = ["tuna", "Tuna Desktop"]
 
 
@@ -3686,6 +4549,40 @@ def await_login(agent, deadline):
     return False, login
 
 
+# V-SESSION-SLICE: tuna-session stays in logind's session-N.scope as the
+# session leader and runs the compositor, and with it the shell, in
+# tuna-session-N-<pid>.scope in the user manager's session.slice, where
+# GNOME Shell runs and which uresourced and systemd-oomd protect; a
+# compositor left in logind's scope got none of that protection and the
+# lock screen stalled under memory pressure (himachal, 2026-12-15).
+LEADER_SCOPE_RE = re.compile(r"/user\.slice/user-\d+\.slice/session-([A-Za-z0-9]+)\.scope")
+SESSION_SLICE_RE = re.compile(r"/user\.slice/user-\d+\.slice/user@\d+\.service/session\.slice/"
+                              r"tuna-session-([A-Za-z0-9]+)-\d+\.scope")
+
+
+def session_slice_ok(login):
+    """(ok, detail): one leader in logind's scope, one compositor in its
+    session.slice scope for that same logind session, and every shell seen
+    so far in the compositor's scope."""
+    cgroups = (login or {}).get("cgroups") or {}
+    leaders = cgroups.get("tuna-session") or []
+    compositors = cgroups.get("tuna-compositor") or []
+    shells = cgroups.get("tuna-shell-gtk") or []
+    observed = f"leader {leaders}, compositor {compositors}, shell {shells}"
+    if len(leaders) != 1 or len(compositors) != 1:
+        return False, f"expected one tuna-session leader and one compositor: {observed}"
+    leader = LEADER_SCOPE_RE.fullmatch(leaders[0])
+    scope = SESSION_SLICE_RE.fullmatch(compositors[0])
+    if leader is None:
+        return False, f"the session leader is not in logind's session scope: {observed}"
+    if scope is None or scope.group(1) != leader.group(1):
+        return False, f"the compositor is not in its session's session.slice scope: {observed}"
+    if any(shell != compositors[0] for shell in shells):
+        return False, f"the shell is not in the compositor's scope: {observed}"
+    return True, (f"leader in session-{leader.group(1)}.scope; compositor and "
+                  f"{len(shells)} shell process(es) in session.slice/{compositors[0].rsplit('/', 1)[-1]}")
+
+
 def await_reference_login(agent, deadline, *, profile):
     """Only the independent observer admits paired native session principals."""
     from vm_gnome_reference import session_status
@@ -3700,13 +4597,17 @@ def await_reference_login(agent, deadline, *, profile):
     return False, observed if observed and observed["session"]["started"] else None
 
 
-def gdm_login(qmp, agent_path, out, record, *, reference_profile=None, tuna_greeter=False):
+def gdm_login(qmp, agent_path, out, record, *, reference_profile=None, tuna_greeter=False,
+              session_slice=False, at_greeter=None):
     """Drive the original GDM user list and password prompt.
 
     Paired DEV fixtures alone save a session choice; normal Tuna fixtures
     still prove the shipped fallback without preselection. With tuna_greeter
-    the login screen must be Tuna's (V-GREETER-TUNA, #1164); the reference
-    fixtures keep GNOME Shell's.
+    the login screen must be Tuna's (V-GREETER-TUNA, #1164); None, on a
+    published image, asks its payload receipt whether it ships Tuna's. The
+    reference fixtures keep GNOME Shell's. With session_slice (the current build) the
+    session must run in session.slice (V-SESSION-SLICE). at_greeter runs once
+    with the guest agent, after the greeter settled and before any login key.
     """
     if reference_profile not in (None, "tuna", "gnome"):
         raise ValueError("unknown native login profile")
@@ -3776,9 +4677,13 @@ def gdm_login(qmp, agent_path, out, record, *, reference_profile=None, tuna_gree
             record("V-GREETER-LIST", ok, detail)
             ok, detail = fallback_session_ok(greeter)
             record("V-GDM-FALLBACK", ok, detail)
+            if tuna_greeter is None:
+                tuna_greeter = ships_tuna_greeter(provenance)
             if tuna_greeter:
                 ok, detail = greeter_tuna_ok(greeter)
                 record("V-GREETER-TUNA", ok, detail)
+        if at_greeter is not None:
+            at_greeter(agent)
         # Both login screens give the user list key focus on its first item,
         # and activating that item begins password verification: gnome-shell
         # 51.0 js/gdm/loginDialog.js _showUserList(), and tuna-greeter's
@@ -3811,6 +4716,9 @@ def gdm_login(qmp, agent_path, out, record, *, reference_profile=None, tuna_gree
                        f"shipped non-root GDM greeter → user list (selection attempt {attempt}) → password PAM "
                        f"login → real non-root gdm-password {'stock GNOME 51.1' if reference_profile == 'gnome' else 'Tuna Desktop'} "
                        "session; original payload identities verified")
+                if session_slice and reference_profile is None:
+                    ok, detail = session_slice_ok(login)
+                    record("V-SESSION-SLICE", ok, detail)
                 return True
             if login is not None:
                 # A real session started but failed admission; never type into it.
@@ -3822,6 +4730,342 @@ def gdm_login(qmp, agent_path, out, record, *, reference_profile=None, tuna_gree
     finally:
         agent.close()
 
+
+
+def write_published_administrator(out, administrator):
+    with open(os.path.join(out, "published-administrator.json"), "w") as stream:
+        json.dump({"changed_by": "scripts/tuna-vm-lane, on this published autotz boot's throwaway snapshot; "
+                                 "not the image or its fixture", **administrator}, stream, indent=2)
+
+
+def grant_published_administrator(agent, out, administrator):
+    """At the greeter, put tuna-test in wheel for the published autotz boot
+    (#359). GNOME's timezone rule needs an administrator, and the published
+    fixture keeps the account outside wheel for G-DATETIME-POLKIT. boot() runs
+    QEMU with -snapshot, so the change ends with the boot. A failure is
+    recorded here and fails V-AUTOTZ; the login itself goes on."""
+    administrator.update(grant=None, session=None, error=None)
+    try:
+        administrator["grant"] = agent.run("autotz-administrator-grant")
+        if administrator["grant"].get("granted") is not True:
+            administrator["error"] = f"not granted: {administrator['grant'].get('problem')}"
+    except (OSError, RuntimeError, ValueError) as error:
+        administrator["error"] = f"{type(error).__name__}: {error}"
+    write_published_administrator(out, administrator)
+
+
+def verify_published_administrator(agent_path, out, administrator):
+    """The logged-in session holds the role the lane gave the account."""
+    if administrator.get("error") or not administrator.get("grant"):
+        raise RuntimeError("the lane could not make tuna-test an administrator: "
+                           + (administrator.get("error") or "the greeter step never ran"))
+    agent = guest_agent.GuestAgent(agent_path)
+    try:
+        administrator["session"] = agent.run("autotz-administrator-session")
+    finally:
+        agent.close()
+    write_published_administrator(out, administrator)
+    if administrator["session"].get("member") is not True:
+        raise RuntimeError("the logged-in session does not hold wheel")
+
+
+def run_autotz(qmp, agent_path, out, strip_image, manager_ready, record, administrator=None):
+    """V-AUTOTZ and V-NIGHT-LIGHT-GEOCLUE; administrator is the published
+    boot's record of its greeter step, None for a source-built image."""
+    night_light = {}
+    try:
+        if not manager_ready:
+            raise RuntimeError("original installed native session owner admission failed")
+        if administrator is not None:
+            verify_published_administrator(agent_path, out, administrator)
+        from core_apps_autotz import run_native
+        factory = lambda *, deadline: guest_agent.GuestAgent(agent_path, deadline=deadline)
+        consumer = run_native(qmp, factory, out, strip_image, night_light=night_light)
+        record("V-AUTOTZ", isinstance(consumer, dict) and consumer.get("qualified") is True,
+               "required independent native automatic-timezone consumer completed"
+               + ("" if administrator is None else " on the published image; the lane added tuna-test to wheel "
+                  "at the greeter (published-administrator.json)"))
+    except Exception as error:
+        record("V-AUTOTZ", False,
+               f"native automatic-timezone consumer failed: {type(error).__name__}: {error}")
+    record("V-NIGHT-LIGHT-GEOCLUE", night_light.get("qualified") is True,
+           night_light.get("detail") or "the Night Light GeoClue stage never ran")
+
+
+def await_new_greeter(qmp, agent_path, scratch_ppm, old_boot_id, *, tuna_greeter=True, timeout=180):
+    """(agent, boot ID) once a boot other than `old_boot_id` shows a painted,
+    settled GDM greeter: Tuna's login screen where the image ships it."""
+    ready = tuna_greeter_ready if tuna_greeter else greeter_ready
+    deadline = time.monotonic() + timeout
+    agent, previous, last = None, None, "no guest answer"
+    try:
+        while time.monotonic() < deadline:
+            try:
+                if agent is None:
+                    agent = guest_agent.GuestAgent(agent_path)
+                greeter = agent.run("greeter")
+            except (OSError, RuntimeError, ValueError) as error:
+                # The old boot going down, or the new one not up yet.
+                last, previous = f"{type(error).__name__}: {error}", None
+                if agent is not None:
+                    agent.close()
+                    agent = None
+                time.sleep(1)
+                continue
+            if greeter.get("boot_id") in (None, "", old_boot_id):
+                last, previous = "still the old boot", None
+            elif not ready(greeter):
+                last, previous = "the greeter is not ready", None
+            else:
+                qmp.cmd("screendump", filename=scratch_ppm, format="ppm")
+                image = read_ppm(scratch_ppm)
+                painted = greeter_colors(image) >= 8
+                if painted and previous is not None and difference(previous, image) < GREETER_REPAINT_TOLERANCE:
+                    found, agent = agent, None
+                    return found, greeter["boot_id"]
+                last, previous = "the greeter has not painted a settled frame", image if painted else None
+            time.sleep(1)
+    finally:
+        if agent is not None:
+            agent.close()
+    raise RuntimeError(f"no new boot reached the GDM greeter within {timeout} s: {last}")
+
+
+def log_in_again(qmp, agent, out, serial_path, label):
+    """Log the fixture user in from the greeter, as gdm_login does, and
+    leave the plain desktop."""
+    offset = len(read_text(serial_path))
+    for attempt, selection in enumerate((("ret",), ("tab", "ret"), ("user", "ret")), 1):
+        qmp.keys("esc")
+        time.sleep(2)
+        for key in selection:
+            if key == "user":
+                qmp.type_text("tuna")
+                qmp.keys("minus")
+                qmp.type_text("test")
+            else:
+                qmp.keys(key)
+            time.sleep(1)
+        time.sleep(2)
+        qmp.frame(os.path.join(out, f"gdm-{label}-attempt-{attempt}.png"))
+        qmp.type_text("tuna")
+        qmp.keys("ret")
+        started, login = await_login(agent, time.monotonic() + 60)
+        if started:
+            break
+        if login is not None:
+            raise RuntimeError(f"the {label} login started a session that is not Tuna Desktop")
+    else:
+        raise RuntimeError(f"the {label} login did not start Tuna Desktop")
+    deadline = time.monotonic() + 60
+    while SHELL_RE.search(read_text(serial_path)[offset:]) is None:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"the shell never came up after the {label} login")
+        time.sleep(0.5)
+    # The session opens on the overview; Escape leaves the desktop.
+    time.sleep(6)
+    qmp.keys("esc")
+    time.sleep(2)
+
+
+def log_out_and_in(qmp, agent, out, serial_path, label):
+    """End the session through its own manager and log in to a new one. The
+    user manager and its bus end in between, so the new session reads its
+    environment and D-Bus service directories afresh."""
+    agent.run("logout")
+    deadline = time.monotonic() + 90
+    while not tuna_greeter_ready(agent.run("greeter")):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"the {label} logout never returned to the login screen")
+        time.sleep(1)
+    deadline = time.monotonic() + 60
+    while (manager := agent.run("suite-logged-out")["manager"]) not in ("inactive", "failed"):
+        if time.monotonic() >= deadline:
+            log(f"{label}: the user manager is still {manager}; the new session shares it")
+            break
+        time.sleep(1)
+    time.sleep(3)
+    log_in_again(qmp, agent, out, serial_path, label)
+
+
+def run_suite_search(qmp, agent_path, out, serial_path, record):
+    """V-SUITE-SEARCH-* (#1756). A failure outside the journey's own gates is
+    left to the defaults, which fail every assertion that was not recorded."""
+    from vm_suite_search import run
+    agent = None
+    try:
+        agent = guest_agent.GuestAgent(agent_path)
+        run_with_tablet(qmp, os.path.join(out, "suite-search-input-mouse.json"),
+                        lambda: run(qmp, agent, out, record, read_ppm,
+                                    lambda: log_out_and_in(qmp, agent, out, serial_path, "suite-search")))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        log(f"suite search: {type(error).__name__}: {error}")
+    finally:
+        if agent is not None:
+            agent.close()
+
+
+def logind_request_logged(trace, method):
+    """Whether the compositor's session manager logged that logind took
+    `method`. Sheared records are reassembled first; journald drops the
+    trailing space of a record split just before the method's name (as the
+    bare keybindings prefix of run 38102898073 lost its own)."""
+    receipt = re.compile(rf"tuna-compositor: session manager: logind ?{re.escape(method)} sent")
+    return any(receipt.match(record) for record in session_records(trace))
+
+
+def confirm_end_session(qmp, agent, serial_path, name, button, method):
+    """Choose `name` from the power menu and confirm it on `button`, all by
+    physical keys; returns once the compositor's session manager logs that
+    logind took `method`. Nothing asks the guest after the confirming Return."""
+    compositor_pid = original_compositor(
+        {"compositor": [(p["pid"],) for p in agent.run("inventory")["processes"]
+                        if p["executable"] == "tuna-compositor"]})
+    confirmed = False
+    agent.run("power-button-start")
+    try:
+        try:
+            mark = agent.run("power-button-observe")
+            open_power_menu_row(qmp, agent, END_SESSION_CASES[name]["row"])
+            await_end_session_dialog(agent, mark, name, compositor_pid)
+        finally:
+            agent.run("power-button-stop")
+        offset = len(read_text(serial_path))
+        press_shell_control(qmp, agent, button)
+        confirmed = True
+    finally:
+        if not confirmed:
+            qmp.keys("esc")
+    deadline = time.monotonic() + 20
+    while not logind_request_logged(read_text(serial_path)[offset:], method):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"confirming {button} never reached logind's {method}")
+        time.sleep(0.2)
+
+
+CONFIRMED_POWER_GATES = ("V-RESTART", "V-POWER-OFF")
+
+
+def run_confirmed_power_gates(qmp, agent_path, out, serial_path, vm, record, *, published=False):
+    """V-RESTART and V-POWER-OFF (#1210): confirm Restart… and Power Off… on
+    the installed image and let real logind carry them out. Last on the boot,
+    since the power off ends the VM.
+
+    V-LOCKDOWN leaves its session logged in, started under a locked
+    disable-log-out that hides these very rows. The guest is first rebooted
+    through its agent, so both gates start from a fresh greeter whatever ran
+    before; V-RESTART counts only the boot after that one.
+
+    V-PRIVACY-PERSIST (#356) sets privacy keys in the session that Restart…
+    ends and reads them back in the next one; V-DATETIME-PERSIST (#359) does
+    the same with a time zone, V-WORKSPACES-PERSIST (#337) with GNOME
+    Settings' Multitasking keys, and V-FOCUS-PERSIST (#347) with the focus
+    policy, set last. V-CUSTOM-SHORTCUTS and V-NUMLOCK-PERSIST (#346) add a
+    shortcut in Settings and turn Num Lock on there, and need both after the
+    next login. V-NOTIFY-PERSIST (#348) sets per-app notification keys before
+    the focus policy, and sends real notifications in the next session once
+    that policy is the user's own again. V-BACKGROUND-PERSIST (#360) keeps a slideshow and an SVG
+    background over the same reboot, set after all of these. The next session
+    is checked in reverse order: the background while the time zone
+    V-DATETIME-PERSIST set, which its XML's local start time needs, is still in
+    place, and the focus policy is the user's own again before Settings takes
+    keys."""
+    from vm_background_persist import BackgroundPersist
+    from vm_custom_shortcuts import CustomShortcuts, NumlockPersist
+    from vm_datetime_persist import DatetimePersist
+    from vm_focus_persist import FocusPersist
+    from vm_multitasking import MultitaskingPersist
+    from vm_notify_persist import NotifyPersist
+    from vm_retention import PrivacyPersist
+    evidence = os.path.join(out, "lifecycle")
+    persists = [PrivacyPersist(evidence, record), DatetimePersist(evidence, record),
+                MultitaskingPersist(evidence, record), CustomShortcuts(evidence, record, qmp),
+                NumlockPersist(evidence, record, qmp)]
+    notify = NotifyPersist(evidence, record, qmp)
+    persists += [notify, FocusPersist(evidence, record)]
+    background = BackgroundPersist(qmp, evidence, record, read_ppm)
+    scratch_ppm = os.path.join(out, "confirmed-power-greeter.ppm")
+    result, agent = {}, None
+    gate = "V-RESTART"
+
+    def reconnect():
+        """Whether the agent's connection was unusable, and so replaced."""
+        nonlocal agent
+        if not getattr(agent, "poisoned", False):
+            return False
+        agent.close()
+        agent = guest_agent.GuestAgent(agent_path)
+        return True
+
+    def persistence(step):
+        order = [*persists, background]
+        for persist in order if step == "before" else reversed(order):
+            getattr(persist, step)(agent)
+            # A probe that timed out leaves its connection unusable; the next
+            # probe and the power gates go on with a fresh one, on which the
+            # gate that lost it first closes what it opened and puts the
+            # user's values back.
+            if reconnect() and (persist is background
+                                or isinstance(persist, (CustomShortcuts, NumlockPersist, FocusPersist,
+                                                        NotifyPersist))):
+                persist.recover(agent)
+                # Settings must not stay open to take the power menu's keys.
+                if reconnect() and isinstance(persist, CustomShortcuts):
+                    persist.dismiss(agent)
+                    reconnect()
+    try:
+        tuna_greeter = expects_tuna_greeter(out, published)
+        agent = guest_agent.GuestAgent(agent_path)
+        result["lane_boot"] = agent.run("greeter")["boot_id"]
+        agent.request_reboot()
+        agent.close()
+        agent, result["before_restart"] = await_new_greeter(qmp, agent_path, scratch_ppm, result["lane_boot"],
+                                                            tuna_greeter=tuna_greeter)
+        log_in_again(qmp, agent, out, serial_path, "restart")
+        # Records V-SOUND-PROFILE-RESTART and never raises: the first new session
+        # since V-SOUND-PROFILE's reboot.
+        from vm_shell_gates import run_sound_profile_restart
+        run_sound_profile_restart(qmp, agent, out, record)
+        reconnect()  # a probe that timed out must not fail the gates below
+        persistence("before")
+        confirm_end_session(qmp, agent, serial_path, "restart", "Restart", "Reboot")
+        agent.close()
+        agent, result["after_restart"] = await_new_greeter(qmp, agent_path, scratch_ppm, result["before_restart"],
+                                                           tuna_greeter=tuna_greeter)
+        record(gate, True, "Restart… confirmed by physical keys: the session manager's logind Reboot restarts the "
+                           f"guest ({result['before_restart']} -> {result['after_restart']}) to a painted GDM greeter")
+        gate = "V-POWER-OFF"
+        log_in_again(qmp, agent, out, serial_path, "power-off")
+        persistence("after")
+        confirm_end_session(qmp, agent, serial_path, "power-off", "Power Off", "PowerOff")
+        agent.close()
+        result["qemu_exit"] = vm.wait(timeout=90)
+        record(gate, result["qemu_exit"] == 0,
+               "Power Off… confirmed by physical keys: the session manager's logind PowerOff ends the VM, "
+               f"QEMU exit status {result['qemu_exit']}")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        record(gate, False, f"{type(error).__name__}: {error}")
+        if gate == "V-RESTART":
+            record("V-POWER-OFF", False, "not run: V-RESTART failed")
+        # A failure here can leave `after` unrun: try the restore with what is
+        # left of the guest; it does nothing once the values are back. Best
+        # effort: the probes need the user's session for gsettings.
+        if agent is not None:
+            for persist in (background, notify):
+                # Waiting for the reboot closed the connection, or the last
+                # restore lost it.
+                try:
+                    reconnect()
+                except (OSError, RuntimeError, ValueError):
+                    pass  # no guest left to answer
+                persist.recover(agent)
+    finally:
+        for persist in (*persists, background):
+            persist.finish()
+        if agent is not None:
+            agent.close()
+        with open(os.path.join(out, "lifecycle", "confirmed-power.json"), "w") as stream:
+            json.dump(result, stream, indent=2)
 
 
 def ppm_pixels(path):
@@ -4096,10 +5340,17 @@ class Recorder:
                 break
         with self.lock:
             self.still(card)
+            # The view had to be on screen and its frame retained by the
+            # deadline; decoding the already-retained PNG is a separate,
+            # fixed budget (`_exact_pixels`). A view that appears in the last
+            # second of the window left ffmpeg only milliseconds and was
+            # refused with TimeoutExpired though the frame was good (runs
+            # 42337013327, 42384050579: alt-tab unconfirmed, tour sealing
+            # refused).
             within = time.monotonic() <= deadline
             exact = None
             decode_error = None
-            if ready:
+            if ready and within:
                 try:
                     exact = self._exact_pixels(card)
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
@@ -4187,7 +5438,10 @@ def run_tour(qmp, out, serial_path, public_ui_observer=None):
             keys(media_key)
             wait(3)
         rec.mark("quick-settings")
-        qmp.click(WIDTH - 40, 12)
+        # Super+S, the keyboard path V-ORCA-SHELL-QUICK-SETTINGS proves: the
+        # click at the status area's right edge left it closed (an empty
+        # public view and an unconfirmed still on main since Dec 15).
+        keys("meta_l", "s")
         wait(4)
         rec.public_still("quick-settings", public_ui_observer)
         keys("esc")
@@ -4574,6 +5828,37 @@ def run_soak(qmp, vm, agent_path, out, record, seconds, warmup, interval, revisi
 
 
 
+def record_explicit_sync(record, manager_ready, prove):
+    """Record V-SYNCOBJ from one call of `prove` (explicit_sync_vm.run) so
+    assertions.txt and manifest.json are still written before exiting nonzero."""
+    try:
+        if not manager_ready:
+            raise RuntimeError("native installed session owner admission failed")
+        prove()
+        record("V-SYNCOBJ", True,
+               "second shipped tuna-compositor bound to virtio via TUNA_DRM_DEVICE: "
+               "ioctl timelines, feedback-selected dmabuf, GPU fences, presentation and invalid/teardown cases")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        record("V-SYNCOBJ", False, str(error))
+
+
+def explicit_sync_host_qemu():
+    """Host QEMU facts for the explicit-sync receipt; raises a named reason
+    when the host lacks virtio-gpu-gl-pci (virgl), so the lane fails before boot."""
+    try:
+        version = subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True,
+                                 text=True, timeout=10).stdout.splitlines()[:1]
+        probe = subprocess.run(["qemu-system-x86_64", "-device", "virtio-gpu-gl-pci,help"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("explicit-sync host QEMU unusable: " + type(error).__name__) from None
+    listed = probe.returncode == 0 and "virtio-gpu-gl-pci" in (probe.stdout + probe.stderr)
+    if not listed:
+        raise RuntimeError("host QEMU lacks virtio-gpu-gl-pci (virgl): "
+                           + (probe.stderr or probe.stdout).strip()[:160])
+    return {"qemu_version": version[0] if version else "", "virtio_gpu_gl_pci": True}
+
+
 def native_gpu_devices(profile="lifecycle", outputs=1):
     if profile == "colour":
         # The colour consumer is its own boot, never the app-integration one.
@@ -4582,8 +5867,17 @@ def native_gpu_devices(profile="lifecycle", outputs=1):
         return ["-device", "pcie-root-port,id=tuna-gpu-port,chassis=1,slot=1",
                 "-device", "virtio-vga-gl,bus=tuna-gpu-port,x-pcie-pm-no-soft-reset=on,"
                            f"xres={WIDTH},yres={HEIGHT}"]
-    # The native automatic-timezone consumer keeps the ordinary GPU topology.
-    if profile not in ("lifecycle", "autotz"):
+    if profile == "explicit-sync":
+        # Dual GPU (profile v4): std VGA owns boot, QMP surface and display
+        # session; virtio-gpu-gl-pci is the render device for the second
+        # compositor proof instance.
+        if outputs != 1:
+            raise ValueError("explicit-sync profile has one virtio render device beside std VGA")
+        return ["-device", "pcie-root-port,id=tuna-gpu-port,chassis=1,slot=1",
+                "-device", f"virtio-gpu-gl-pci,bus=tuna-gpu-port,xres={WIDTH},yres={HEIGHT}"]
+    # The native automatic-timezone, suite-search and Core consumers keep the
+    # ordinary GPU topology.
+    if profile not in ("lifecycle", "autotz", "suite-search", "core-apps"):
         raise ValueError("unknown native VM profile")
     return baseline.gpu_devices(outputs=outputs)
 
@@ -4668,13 +5962,15 @@ class X11ScanoutQmp(baseline.Qmp):
 
 
 def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, native_relative_mouse=False,
-         observer_records=None, display_bus=None, credentials=(), profile="lifecycle"):
+         observer_records=None, display_bus=None, credentials=(), core_nonce=None, profile="lifecycle"):
     ovmf = next((p for p in OVMF if os.path.exists(p)), None)
     if not ovmf:
         sys.exit("tuna-vm-lane: OVMF firmware not found (install ovmf)")
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     if require_kvm and not kvm:
         sys.exit("tuna-vm-lane: KVM required but /dev/kvm is not accessible; refusing emulation")
+    if core_nonce is not None and re.fullmatch("[0-9a-f]{32}", core_nonce) is None:
+        raise ValueError("disposable Core disk requires the exact Core consumer nonce")
     display = "none"
     if profile == "colour":
         if (not os.environ.get("DISPLAY") or os.environ.get("LIBGL_ALWAYS_SOFTWARE") != "1"
@@ -4683,6 +5979,13 @@ def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, n
         # full-screen hides the menu bar and sizes the window to the X screen
         # (grab_x11_scanout reads the presented scanout from it).
         display = "gtk,gl=on,full-screen=on"
+    elif profile == "explicit-sync":
+        if (os.environ.get("LIBGL_ALWAYS_SOFTWARE") != "1"
+                or os.environ.get("GALLIUM_DRIVER") != "llvmpipe"):
+            raise RuntimeError("explicit-sync profile requires software GL (LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe)")
+        if not os.access("/dev/dri/renderD128", os.R_OK | os.W_OK):
+            raise RuntimeError("explicit-sync profile requires readable/writable /dev/dri/renderD128 for egl-headless")
+        display = "egl-headless"
     qmp_path = os.path.join(scratch, "qmp.sock")
     agent_path = os.path.join(scratch, "qga.sock")
     serial = os.path.join(out, "serial.log")
@@ -4706,6 +6009,13 @@ def boot(disk, out, scratch, timeout, require_kvm=False, *, guest_agent=False, n
             "-nic", "user,model=virtio-net-pci"]
     if native_relative_mouse:
         qemu.extend(["-device", "virtio-mouse-pci,id=tuna-relative-mouse"])
+    if core_nonce is not None:
+        fixture_disk = os.path.join(scratch, "core-apps-disposable.raw")
+        with open(fixture_disk, "xb") as stream:
+            stream.truncate(512 * 1024 * 1024)
+        qemu.extend(["-drive", f"file={fixture_disk},format=raw,if=none,id=core-apps-disposable",
+                     "-device", "usb-storage,drive=core-apps-disposable,removable=on,"
+                                "serial=TC397-" + core_nonce[:14]])
     for credential in credentials:
         # systemd imports SMBIOS type 11 io.systemd.credential: strings as
         # system credentials (ConditionCredential=).
@@ -4819,6 +6129,28 @@ def native_reference_lane(args):
         agent = guest_agent.GuestAgent(agent_path)
         run_wm_reference(qmp, agent, out, record, profile=profile, provenance=provenance,
                          base_evidence_dir=args.reference_base_evidence)
+        # P-A11Y-04's paired member, on the emptied desktop. native-reference-context
+        # judges the pair; an incomplete member fails there, not this boot.
+        from vm_input_aids import collect_reference
+        aids = collect_reference(qmp, agent, out, profile=profile, provenance=provenance)
+        log(f"input aids member {'complete' if aids['complete'] else 'INCOMPLETE'}: {aids['error'] or 'input-aids/member.json'}")
+        # P-A11Y-05's, on the same terms.
+        from vm_a11y_prefs import collect_reference as collect_a11y_prefs
+        prefs = collect_a11y_prefs(qmp, agent, out, read_ppm=read_ppm, profile=profile, provenance=provenance)
+        log(f"accessibility preferences member {'complete' if prefs['complete'] else 'INCOMPLETE'}: "
+            f"{prefs['error'] or 'a11y-prefs/member.json'}")
+        if profile == "tuna":
+            import drm_hw_cursor
+            sample = agent.run("gnome-reference", "hw-cursor",
+                               json.dumps({"profile": profile, "budget_s": 20}), timeout=25)
+            receipt = drm_hw_cursor.guest_receipt(sample, "native-tuna-reference")
+            if receipt is not None:
+                with open(os.path.join(out, "hw-cursor.json"), "w") as stream:
+                    json.dump(receipt, stream, indent=2)
+                    stream.write("\n")
+            if receipt is None or receipt["problems"]:
+                detail = "; ".join(receipt["problems"]) if receipt is not None else repr(sample)
+                raise RuntimeError(f"TUNA_HW_CURSOR=1 did not reach the compositor: {detail}")
         qmp.cmd("quit")
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         record("V-NATIVE-REFERENCE", False, str(error))
@@ -4900,6 +6232,73 @@ def fresh_accounts_lane(args):
     log(f"OK: record-free fresh-account journey passed; artifacts in {out}")
 
 
+def settings_probe_lane(args):
+    """#1206: one boot that records GNOME Settings' service-backed panels
+    (scripts/lib/vm_settings_probe.py). It states no gate result; a panel or a
+    boot it could not record makes it exit nonzero, which its CI step reports
+    without failing the job."""
+    import vm_settings_probe
+    out = os.path.abspath(args.out)
+    scratch = os.path.join(out, ".scratch")
+    os.makedirs(scratch, exist_ok=True)
+    manifest = {"lane": "marlin-vm-settings-probe", "gating": False, "disk": os.path.basename(args.disk),
+                "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "error": None, "panels": {}}
+    for kv in args.meta:
+        key, _, value = kv.partition("=")
+        manifest[key] = value
+    probing = False
+    vm, qmp_path, serial_path, manifest["kvm"], agent_path = boot(
+        os.path.abspath(args.disk), out, scratch, args.timeout, args.require_kvm, guest_agent=True)
+    try:
+        qmp = baseline.Qmp(qmp_path)
+        gdm_login(qmp, agent_path, out, lambda step, ok, desc: log(f"settings probe: {step}: {desc}"),
+                  tuna_greeter=True)
+        deadline = time.monotonic() + 180
+        while not SHELL_RE.search(read_text(serial_path)):
+            if time.monotonic() >= deadline or vm.poll() is not None:
+                raise RuntimeError("the shell never came up after the login")
+            time.sleep(2)
+        time.sleep(30)  # as the ordinary lane lets the shell settle
+        qmp.keys("esc")  # the login overview
+        time.sleep(3)
+        probing = True  # from here the probe reports each panel itself
+        manifest["panels"] = vm_settings_probe.run(qmp, lambda: guest_agent.GuestAgent(agent_path), out)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        manifest["error"] = f"{type(error).__name__}: {error}"
+        for panel in () if probing else vm_settings_probe.PANELS:
+            vm_settings_probe.report_unrecorded(panel, manifest["error"])
+    finally:
+        vm.terminate()
+        try:
+            vm.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            vm.kill()
+        with open(os.path.join(out, "manifest.json"), "w") as stream:
+            json.dump(manifest, stream, indent=2)
+        shutil.rmtree(scratch, ignore_errors=True)
+    missing = [f"{panel} ({row['error']})" for panel, row in manifest["panels"].items() if not row["recorded"]]
+    if manifest["error"] or missing:
+        sys.exit(vm_settings_probe.log_line(
+            f"tuna-vm-lane: settings probe incomplete: {manifest['error'] or '; '.join(missing)}"))
+    log(f"settings probe: every panel recorded in {out}")
+
+
+def repeat_failure_line(manifests, boot_results, coverage):
+    """One bounded line: the boots that returned nonzero, and each failing boot's root causes."""
+    nonzero = [f"{row['boot']} (exit {row['returncode']})" for row in boot_results if row["returncode"]]
+    parts = [f"boots that returned nonzero: {', '.join(nonzero) or 'none'}"]
+    for row, manifest in zip(boot_results, manifests, strict=True):
+        causes, unreached = failed_reasons({name: (assertion["pass"], assertion.get("detail", ""))
+                                            for name, assertion in manifest["assertions"].items()})
+        reasons = [f"{name}: {core_apps_legs.one_line(reason, 300)}" for name, reason in causes or unreached]
+        reasons += [f"{name}: missing from its manifest" for name, case in coverage.items()
+                    if row["boot"] in case["missing_boots"]]
+        if reasons or row["returncode"]:
+            text = core_apps_legs.one_line("; ".join(reasons) or "no failed assertion", 700)
+            parts.append(f"boot {row['boot']}: {text}")
+    return "tuna-vm-lane: " + core_apps_legs.one_line("; ".join(parts), 4000)
+
+
 def repeat_boots(args):
     """Keep per-boot evidence and aggregate gates for the parity ledger."""
     out = os.path.abspath(args.out)
@@ -4970,15 +6369,39 @@ def repeat_boots(args):
                           f"missing baseline indices {case['missing_boots']}")
             stream.write(f"{name} {'pass' if passed else 'fail'} {detail}\n")
     if not all(combined.values()):
+        print(repeat_failure_line(manifests, boot_results, coverage), file=sys.stderr)
         sys.exit("tuna-vm-lane: repeated boot gate failed")
+
+
+def admit_published_receipt(ap, receipt, metadata):
+    """The published receipt is well formed and names the image, package and
+    commits the nightly recorded for this disk."""
+    from vm_strip_image import canonical_image_id, validate_published
+    try:
+        validate_published(receipt)
+        image_id = canonical_image_id(metadata.get("fixture_image_id"))
+    except ValueError as error:
+        ap.error(f"published image receipt refused: {error}")
+    package = f"{receipt['package']['name']} {receipt['package']['version']}"
+    if (image_id != receipt["image_id"] or metadata.get("published_image") != receipt["base_image"]
+            or metadata.get("shipped_tuna_package") != package
+            or metadata.get("shipped_source_commit") != receipt["commit"]
+            or metadata.get("release_harness_commit") != receipt["harness_commit"]):
+        ap.error("published image receipt differs from the image, package or commits under test")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--profile", choices=("lifecycle", "autotz", "colour", "gnome-reference", "tuna-reference"),
+    ap.add_argument("--profile", choices=("lifecycle", "autotz", "suite-search", "core-apps", "colour", "explicit-sync",
+                                          "gnome-reference", "tuna-reference"),
                     default="lifecycle",
                     help="ordinary lifecycle (default), required independent native automatic-timezone consumer, "
-                         "additional required DEV colour consumer, or explicit paired DEV member")
+                         "report-only FlatPark suite search journey, "
+                         "one leg of the required native Core consumer, additional required DEV colour consumer, "
+                         "explicit-sync dual-GPU virgl consumer, or explicit paired DEV member")
+    ap.add_argument("--core-leg", choices=tuple(core_apps_legs.LEGS),
+                    help="the native Core leg this boot runs; the complete matrix is the join of every leg "
+                         "(scripts/lib/core_apps_legs.py)")
     ap.add_argument("--reference-base-evidence",
                     help="actual normal-CI raw index and successful platform cosign verification directory")
     ap.add_argument("--disk", required=True)
@@ -5004,10 +6427,15 @@ def main():
     ap.add_argument("--soak-revision", metavar="COMMIT",
                     help="the shipped payload's exact 40-digit source commit (deployment record)")
     ap.add_argument("--app-integration", action="store_true",
-                    help="two-head boot running V-PICKER, V-INTROSPECT and V-SWITCH-MONITOR instead of the tour")
+                    help="two-head boot running V-PICKER, V-INTROSPECT and V-SWITCH-MONITOR instead of the tour, on the "
+                         "source-built or (--published) the published image; its own single boot, without --tour, "
+                         "--strip-image or --soak")
     ap.add_argument("--fresh-accounts", action="store_true",
                     help="tunaOS#4092: run only the record-free standard/admin account GDM journey "
                          "(first login, logout, login, reboot, login), not the tuna-test lane")
+    ap.add_argument("--settings-probe", action="store_true",
+                    help="#1206: only record GNOME Settings' service-backed panels (AT-SPI tree, GSettings, "
+                         "bus name owners); no gate")
     ap.add_argument("--fresh-gdm-trace", action="store_true",
                     help="observe only the first tunastd login: bounded AccountsService call/reply headers "
                          "and pre-existing allowlisted worker markers; never enable GDM debug")
@@ -5016,14 +6444,32 @@ def main():
                      "skipped_assertions", "assertions", "tour", "lane"}
     if any(kv.partition("=")[0] in reserved_meta for kv in a.meta):
         ap.error("--meta cannot override qualification policy, assertions, tour or lane")
+    if a.profile == "core-apps":
+        if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1 or a.soak
+                or a.fresh_accounts or a.published or a.strip_edge or not a.core_leg):
+            ap.error("native Core requires KVM, exact installed image admission, one pristine boot and its leg")
+    elif a.core_leg:
+        ap.error("--core-leg belongs to the native Core profile")
     if a.profile == "autotz":
         if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1
-                or a.soak or a.fresh_accounts or a.published or a.strip_edge):
+                or a.soak or a.fresh_accounts or a.strip_edge or a.app_integration):
             ap.error("native autotz requires KVM, exact installed image admission and one pristine boot")
+    if a.profile == "suite-search":
+        if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1 or a.soak
+                or a.fresh_accounts or a.published or a.strip_edge or a.app_integration):
+            ap.error("suite search requires KVM, exact installed image admission and one pristine boot")
     if a.profile == "colour":
         if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1
                 or a.soak or a.fresh_accounts or a.published or a.strip_edge):
             ap.error("native colour requires KVM, exact installed image admission and one pristine boot")
+    if a.profile == "explicit-sync":
+        if (not a.require_kvm or not a.strip_image or a.tour or a.boots != 1
+                or a.soak or a.fresh_accounts or a.published or a.strip_edge or a.app_integration):
+            ap.error("native explicit-sync requires KVM, exact installed image admission and one pristine boot")
+        try:
+            explicit_sync_host = explicit_sync_host_qemu()
+        except RuntimeError as error:
+            ap.error(str(error))
     if a.fresh_gdm_trace and not a.fresh_accounts:
         ap.error("--fresh-gdm-trace requires --fresh-accounts")
     if a.profile in ("gnome-reference", "tuna-reference"):
@@ -5039,6 +6485,12 @@ def main():
             ap.error("--fresh-accounts is its own single current-build boot")
         fresh_accounts_lane(a)
         return
+    if a.settings_probe:
+        if (a.tour or a.boots != 1 or a.soak or a.strip_image or a.published or a.app_integration
+                or a.profile != "lifecycle"):
+            ap.error("--settings-probe is its own single current-build boot")
+        settings_probe_lane(a)
+        return
     if a.soak:
         if a.tour or a.boots != 1:
             ap.error("--soak is its own single pristine boot, without --tour")
@@ -5046,25 +6498,31 @@ def main():
             ap.error("--soak must exceed a nonnegative warmup, at most 86400, with a positive interval")
         if not re.fullmatch("[0-9a-f]{40}", a.soak_revision or ""):
             ap.error("--soak needs --soak-revision, the exact 40-digit source commit")
-    if a.app_integration and (a.tour or a.boots > 1 or a.strip_image or a.soak or a.published):
-        ap.error("--app-integration is its own single current-build boot")
+    if a.app_integration and (a.tour or a.boots > 1 or a.strip_image or a.soak):
+        ap.error("--app-integration is its own single pristine boot, without --tour, --strip-image or --soak")
     strip_image = None
     if a.strip_edge and not a.strip_image:
         ap.error("--strip-edge requires exact installed image admission")
     if a.strip_image:
-        if not a.tour and a.profile not in ("autotz", "colour"):
-            ap.error("--strip-image requires --tour lifecycle or explicit native autotz or colour consumer")
+        if not a.tour and a.profile not in ("autotz", "suite-search", "core-apps", "colour", "explicit-sync"):
+            ap.error("--strip-image requires --tour lifecycle or explicit native autotz, suite search, Core, colour "
+                     "or explicit-sync consumer")
         with open(a.strip_image, "rb") as stream:
             raw = stream.read(1048577)
         if len(raw) > 1048576:
             ap.error("strip image receipt bound exceeded")
         strip_image = json.loads(raw)
         metadata = dict(value.split("=", 1) for value in a.meta)
-        if any(strip_image.get(field) != metadata.get(meta) for field, meta in
+        published_autotz = a.published and a.profile == "autotz"
+        if not isinstance(strip_image, dict) or (strip_image.get("acquisition") == "published") != published_autotz:
+            ap.error("image receipt and lane differ on whether this is the published automatic-timezone boot")
+        if published_autotz:
+            admit_published_receipt(ap, strip_image, metadata)
+        elif any(strip_image.get(field) != metadata.get(meta) for field, meta in
                (("commit", "commit"), ("image_id", "test_image_id"), ("base_image", "base_image"))):
             ap.error("strip receipt differs from actual VM image/source metadata")
-        if (strip_image.get("product_origin") is not None or
-                strip_image.get("commit") != strip_image.get("capture_commit")):
+        if not published_autotz and (strip_image.get("product_origin") is not None or
+                                     strip_image.get("commit") != strip_image.get("capture_commit")):
             if strip_image.get("capture_commit") != metadata.get("capture_commit"):
                 ap.error("strip receipt differs from actual current capture metadata")
             from vm_strip_image import validate_product_origin
@@ -5097,10 +6555,17 @@ def main():
             time.sleep(0.1)
         else:
             sys.exit(f"tuna-vm-lane: the QEMU display bus never appeared at {display_socket}")
-    vm, qmp_path, serial_path, kvm, agent_path = boot(os.path.abspath(a.disk), out, scratch, a.timeout, a.require_kvm,
-                                                      guest_agent=True, native_relative_mouse=True,
-                                                      display_bus=display_bus, profile=a.profile)
+    core_nonce = secrets.token_hex(16) if a.profile == "core-apps" else None
+    core_desktop = None
+    vm, qmp_path, serial_path, kvm, agent_path = boot(
+        os.path.abspath(a.disk), out, scratch, a.timeout, a.require_kvm,
+        guest_agent=True, native_relative_mouse=True, display_bus=display_bus, core_nonce=core_nonce,
+        profile=a.profile)
     start = time.time()
+    # Only the published autotz boot changes the account; see the function.
+    administrator = {} if a.profile == "autotz" and a.published else None
+    at_greeter = ({} if administrator is None else
+                  {"at_greeter": lambda agent: grant_published_administrator(agent, out, administrator)})
     drm = shell = None
     elapsed = 0.0
     tour_info = None
@@ -5111,7 +6576,8 @@ def main():
     try:
         qmp = (X11ScanoutQmp if a.profile == "colour" else baseline.Qmp)(qmp_path)
         try:
-            login_ok = gdm_login(qmp, agent_path, out, record, tuna_greeter=not a.published)
+            login_ok = gdm_login(qmp, agent_path, out, record, tuna_greeter=None if a.published else True,
+                                 session_slice=not a.published, **at_greeter)
         except (OSError, RuntimeError, ValueError) as error:
             record("V-GDM-LOGIN", False, str(error))
             login_ok = False
@@ -5145,10 +6611,13 @@ def main():
             time.sleep(30)
             # tuna-session opens on the overview, where the panel is
             # transparent as in GNOME; keep that frame, then Escape to the
-            # desktop, where the panel is the solid black strip.
+            # desktop, where the panel is the solid black strip. On a fresh
+            # profile the first Escape closes only the welcome dialog over
+            # the overview (#2595), so a second one closes the overview.
             qmp.frame(os.path.join(out, "V-OVERVIEW.png"))
-            qmp.keys("esc")
-            time.sleep(3)
+            for _ in range(2):
+                qmp.keys("esc")
+                time.sleep(2)
             for attempt in range(8):
                 ppm = os.path.join(scratch, f"session-{attempt}.ppm")
                 qmp.cmd("screendump", filename=ppm, format="ppm")
@@ -5191,11 +6660,31 @@ def main():
                                          for p in owner["processes"]))
                 with open(os.path.join(out, "session-owner.json"), "w") as stream:
                     json.dump(owner, stream, indent=2)
+                if not a.published:
+                    record_wayland_0(owner, record)
+                if not a.published and a.profile == "lifecycle":
+                    record_wayland_info(agent, out, record)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 log(f"guest session ownership probe failed: {error}")
             finally:
                 if agent is not None:
                     agent.close()
+            if a.profile == "core-apps":
+                try:
+                    if not manager_ready:
+                        raise RuntimeError("original installed native session owner admission failed")
+                    from core_apps import Desktop
+                    factory = lambda *, deadline: guest_agent.GuestAgent(agent_path, deadline=deadline)
+                    core_desktop = Desktop(qmp, factory, os.path.join(out, "core-apps"), strip_image,
+                                           select_corner_mouse, nonce=core_nonce,
+                                           auth_records=lambda: session_records(read_text(serial_path)),
+                                           auth_refusal=answered_password_refused, leg=a.core_leg)
+                    core_desktop.run()
+                    record(core_apps_legs.LEG_ASSERTION, True,
+                           f"native Core leg {a.core_leg}: its installed applications completed; "
+                           "not the complete matrix and not signed-release qualification")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    record(core_apps_legs.LEG_ASSERTION, False, f"native Core leg {a.core_leg}: {error}")
             if a.profile == "colour":
                 try:
                     if not manager_ready:
@@ -5206,18 +6695,16 @@ def main():
                     record("V-COLOUR", True, "complete installed DEV virgl consumer; not physical HDR or signed-release qualification")
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     record("V-COLOUR", False, str(error))
+            if a.profile == "explicit-sync":
+                def prove_explicit_sync():
+                    from explicit_sync_vm import run as run_explicit_sync
+                    factory = lambda *, deadline=None: guest_agent.GuestAgent(agent_path, deadline=deadline)
+                    run_explicit_sync(qmp, factory, out, strip_image, owner, vm)
+                record_explicit_sync(record, manager_ready, prove_explicit_sync)
             if a.profile == "autotz":
-                try:
-                    if not manager_ready:
-                        raise RuntimeError("original installed native session owner admission failed")
-                    from core_apps_autotz import run_native
-                    factory = lambda *, deadline: guest_agent.GuestAgent(agent_path, deadline=deadline)
-                    consumer = run_native(qmp, factory, out, strip_image)
-                    record("V-AUTOTZ", isinstance(consumer, dict) and consumer.get("qualified") is True,
-                           "required independent native automatic-timezone consumer completed")
-                except Exception as error:
-                    record("V-AUTOTZ", False,
-                           f"native automatic-timezone consumer failed: {type(error).__name__}: {error}")
+                run_autotz(qmp, agent_path, out, strip_image, manager_ready, record, administrator)
+            if a.profile == "suite-search" and manager_ready:
+                run_suite_search(qmp, agent_path, out, serial_path, record)
             if a.soak and manager_ready:
                 run_soak(qmp, vm, agent_path, out, record, a.soak, a.soak_warmup, a.soak_interval,
                          a.soak_revision)
@@ -5236,6 +6723,16 @@ def main():
                                          public_ui_observer=lambda timeout: soak_call(
                                              agent_path, "tour-public-ui", timeout=timeout))
                     tour_serial_end = len(read_text(serial_path))
+                    # After the tour: its media keys must be the boot's first
+                    # volume changes (media_volume_ok), and this presses mute.
+                    from vm_shell_gates import run_status_click
+                    status_agent = guest_agent.GuestAgent(agent_path)
+                    try:
+                        run_status_click(qmp, status_agent, out, record, read_ppm,
+                                         lambda body: run_with_tablet(
+                                             qmp, os.path.join(out, "status-click-input-mouse.json"), body))
+                    finally:
+                        status_agent.close()
                     agent = guest_agent.GuestAgent(agent_path)
                     try:
                         run_lifecycle(qmp, agent, out, serial_path, record, strip_image=strip_image,
@@ -5243,6 +6740,14 @@ def main():
                                       published=a.published)
                     finally:
                         agent.close()
+                    if results.get("V-LOGOUT", (False,))[0]:
+                        from vm_lockdown_gates import run_locked_dconf
+                        run_locked_dconf(
+                            qmp, agent_path, out, serial_path, record, read_ppm,
+                            await_login=await_login, read_text=read_text,
+                            drm_re=DRM_RE, shell_re=SHELL_RE,
+                            guest_agent_cls=guest_agent.GuestAgent,
+                        )
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
                     record("V-LIFECYCLE", False, f"tour/lifecycle failed: {e}")
                     try:
@@ -5271,7 +6776,10 @@ def main():
             time.sleep(2)
         # V-NO-UPDATER's evidence, from the guest that ran every gate.
         updaters = observe_updaters(agent_path)
-        qmp.cmd("quit")
+        if a.tour and results.get("V-LIFECYCLE", (False,))[0]:
+            run_confirmed_power_gates(qmp, agent_path, out, serial_path, vm, record, published=a.published)
+        if vm.poll() is None:
+            qmp.cmd("quit")
     finally:
         try:
             vm.wait(timeout=30)
@@ -5284,7 +6792,7 @@ def main():
 
     if a.app_integration:
         for gate in app_integration.GATES:
-            results.setdefault(gate, (False, "session never came up; app-integration not run"))
+            results.setdefault(gate, (False, NotReached("session never came up; app-integration not run")))
     text = read_text(serial_path)
     drm = drm or DRM_RE.search(text)
     shell = shell or SHELL_RE.search(text)
@@ -5298,25 +6806,84 @@ def main():
     record("V-SHELL", bool(shell) and EXHAUSTED not in text,
            "tuna-shell-gtk started under supervision" if shell
            else "no tuna-shell-gtk: keybindings line")
-    results.setdefault("V-PANEL", (False, "session never came up, no screendump checked"))
+    results.setdefault("V-PANEL", (False, NotReached("session never came up, no screendump checked")))
+    if not a.published:
+        results.setdefault("V-WAYLAND-0", (False, NotReached("the session's socket was never read")))
+    if not a.published and a.profile == "lifecycle":
+        results.setdefault("V-WAYLAND-INFO", (False, NotReached("the session's globals were never read")))
     if a.profile == "colour":
-        results.setdefault("V-COLOUR", (False, "native session never admitted; required colour consumer did not run"))
+        results.setdefault("V-COLOUR", (False, NotReached("native session never admitted; required colour consumer did not run")))
+    if a.profile == "explicit-sync":
+        results.setdefault("V-SYNCOBJ", (False, NotReached("native session never admitted; required explicit-sync consumer did not run")))
     if a.tour:
         from vm_desktop_gates import GATES as DESKTOP_GATES
         from vm_wm_gates import CLEANUP_GATE, GATES as WM_GATES
-        from vm_shell_gates import GATES as SHELL_GATES, PANEL_LAYOUT_GATE
+        from vm_shell_gates import GATES as SHELL_GATES
+        from vm_search_gates import GATES as SEARCH_GATES
+        from vm_lockdown_gates import GATES as LOCKDOWN_GATES
+        from vm_input_aids import GATES as INPUT_AID_GATES
+
+        from vm_shell_gates import GATES as SHELL_GATES, PANEL_LAYOUT_GATE, STATUS_CLICK_GATE
         for gate in DESKTOP_GATES:
-            results.setdefault(gate, (False, "the lifecycle never reached the installed desktop gates"))
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed desktop gates")))
         for gate in WM_GATES:
-            results.setdefault(gate, (False, "the lifecycle never reached the installed window-manager gates"))
-        results.setdefault(CLEANUP_GATE, (False, "the lifecycle never reached its Log Out"))
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed window-manager gates")))
+        results.setdefault(CLEANUP_GATE, (False, NotReached("the lifecycle never reached its Log Out")))
         for gate in SHELL_GATES:
-            results.setdefault(gate, (False, "the lifecycle never reached the installed shell gates"))
-        results.setdefault(PANEL_LAYOUT_GATE, (False, "the tour never reached the installed panel layout gate"))
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed shell gates")))
+        for gate in SEARCH_GATES:
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed search gates")))
+        for gate in LOCKDOWN_GATES:
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed lockdown gates")))
+        for gate in INPUT_AID_GATES:
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the installed keyboard input aids")))
+
+        for gate in ("V-QUERY-END-SESSION", "V-END-SESSION-ACCOUNTS", "V-END-SESSION-USERS",
+                     *CONFIRMED_POWER_GATES):
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the end-session gates")))
+
+        from vm_custom_shortcuts import CustomShortcuts, NumlockPersist
+        from vm_notify_lock import GATE as NOTIFY_LOCK_GATE
+        results.setdefault(NOTIFY_LOCK_GATE, (False, NotReached("the lifecycle never reached the lock-screen notifications")))
+        from vm_notify_app import GATE as NOTIFY_APP_GATE
+        results.setdefault(NOTIFY_APP_GATE, (False, NotReached("the lifecycle never reached the per-app notifications")))
+        from vm_notify_sound import GATE as NOTIFY_SOUND_GATE
+        results.setdefault(NOTIFY_SOUND_GATE, (False, NotReached("the lifecycle never reached the notification sounds")))
+        from vm_notify_settings import GATE as NOTIFY_SETTINGS_GATE
+        results.setdefault(NOTIFY_SETTINGS_GATE, (False, NotReached("the lifecycle never reached the Settings notification switches")))
+        from vm_notify_persist import GATE as NOTIFY_PERSIST_GATE
+        results.setdefault(NOTIFY_PERSIST_GATE, (False, NotReached("the lifecycle never reached the notification restart gate")))
+        from vm_background_persist import GATE as BACKGROUND_PERSIST_GATE
+        from vm_background_suspend import GATE as BACKGROUND_SUSPEND_GATE
+        from vm_datetime_persist import GATE as DATETIME_PERSIST_GATE
+        from vm_focus_persist import GATE as FOCUS_PERSIST_GATE
+        from vm_multitasking import PERSIST_GATE as WORKSPACES_PERSIST_GATE
+        from vm_retention import GATE as RETENTION_GATE, PERSIST_GATE
+        for gate in (RETENTION_GATE, PERSIST_GATE):
+            results.setdefault(gate, (False, NotReached("the lifecycle never reached the privacy retention gates")))
+        results.setdefault(DATETIME_PERSIST_GATE, (False, NotReached("the lifecycle never reached the time zone restart gate")))
+        results.setdefault(WORKSPACES_PERSIST_GATE,
+                           (False, NotReached("the lifecycle never reached the Multitasking restart gate")))
+        results.setdefault(FOCUS_PERSIST_GATE, (False, NotReached("the lifecycle never reached the focus policy restart gate")))
+        results.setdefault(BACKGROUND_PERSIST_GATE, (False, NotReached("the lifecycle never reached the background restart gate")))
+        results.setdefault(BACKGROUND_SUSPEND_GATE, (False, NotReached("the lifecycle never reached the background suspend gate")))
+        results.setdefault(CustomShortcuts.GATE, (False, NotReached("the lifecycle never reached the custom shortcut restart gate")))
+        results.setdefault(NumlockPersist.GATE, (False, NotReached("the lifecycle never reached the Num Lock restart gate")))
+
+        results.setdefault(PANEL_LAYOUT_GATE, (False, NotReached("the tour never reached the installed panel layout gate")))
+        results.setdefault(STATUS_CLICK_GATE, (False, NotReached("the tour never reached the status area click gate")))
     if a.profile == "autotz":
-        results.setdefault("V-AUTOTZ", (False, "native session never admitted; required consumer did not run"))
+        results.setdefault("V-AUTOTZ", (False, NotReached("native session never admitted; required consumer did not run")))
+        results.setdefault("V-NIGHT-LIGHT-GEOCLUE", (False, NotReached("native session never admitted; required consumer did not run")))
+    if a.profile == "suite-search":
+        from vm_suite_search import GATES as SUITE_SEARCH_GATES
+        for gate in SUITE_SEARCH_GATES:
+            results.setdefault(gate, (False, NotReached("not reached: the native session never admitted the suite search")))
     if a.soak:
-        results.setdefault("V-SOAK", (False, "the session never became ready, so the soak did not run"))
+        results.setdefault("V-SOAK", (False, NotReached("the session never became ready, so the soak did not run")))
+    if a.profile == "core-apps":
+        results.setdefault(core_apps_legs.LEG_ASSERTION,
+                           (False, NotReached(f"native Core leg {a.core_leg}: original native session never admitted its consumer")))
     # GDM starting its greeter on the login VT takes DRM master from the
     # running session; say so instead of leaving a bare pixel failure.
     paused = "tuna-compositor: drm: session paused" in text
@@ -5353,7 +6920,7 @@ def main():
     qemu_version = subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True,
                                   text=True).stdout.splitlines()[0]
     manifest = {
-        "lane": "marlin-vm",
+        "lane": "native-core-apps-" + a.core_leg if a.profile == "core-apps" else "marlin-vm",
         "profile": a.profile,
         **mode,
         "session": ("published Tuna Desktop flavor" if a.published else "source-built Tuna Desktop")
@@ -5362,8 +6929,14 @@ def main():
         "resolution": f"{WIDTH}x{HEIGHT}",
         "kvm": kvm,
         "qemu": qemu_version,
-        "gpu_profile": baseline.GPU_PROFILE,
-        "gpu_devices": baseline.gpu_devices(),
+        "gpu_profile": ("std-vga-plus-virtio-gl-render-v4" if a.profile == "explicit-sync"
+                        else "virtio-vga-gl-virgl-llvmpipe-v1" if a.profile == "colour"
+                        else baseline.GPU_PROFILE),
+        "gpu_devices": native_gpu_devices(a.profile),
+        **({"explicit_sync_host_qemu": explicit_sync_host} if a.profile == "explicit-sync" else {}),
+        "gpu_display": ("egl-headless" if a.profile == "explicit-sync"
+                        else "gtk,gl=on,full-screen=on" if a.profile == "colour"
+                        else "none"),
         "session_up_s": round(elapsed) if drm and shell else None,
         "drm_session_paused": paused,
         "captured_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -5375,18 +6948,25 @@ def main():
         manifest[key] = value
     with open(os.path.join(out, "manifest.json"), "w") as fh:
         json.dump(manifest, fh, indent=2)
+    if a.profile == "core-apps":
+        # Written for a failed leg too: the join needs every leg's identity,
+        # exact application list and verdict, and treats a missing one as failure.
+        receipt = core_apps_legs.receipt(
+            a.core_leg, strip_image, getattr(core_desktop, "inventory", None),
+            [row["app"]["app_id"] for row in getattr(core_desktop, "_results", [])],
+            getattr(core_desktop, "timezone", None), {k: v[0] for k, v in results.items()},
+            run={"run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT")})
+        with open(os.path.join(out, core_apps_legs.RECEIPT_NAME), "w") as fh:
+            json.dump(receipt, fh, indent=2)
+            fh.write("\n")
     for name in os.listdir(scratch):
         os.remove(os.path.join(scratch, name))
     os.rmdir(scratch)
 
-    failed = [k for k, (ok, _) in results.items() if not ok]
-    if a.tour and not failed and not (tour_info and tour_info["video"]):
-        sys.exit("tuna-vm-lane: assertions passed but the tour video was not produced")
-    if failed:
-        print(excerpt(text), file=sys.stderr)
-        sys.exit(f"tuna-vm-lane: FAILED {', '.join(sorted(failed))} "
-                 f"(after {elapsed:.0f}s of {a.timeout}s)")
-    log(f"OK: Tuna Desktop hardware session up on Marlin in {elapsed:.0f}s; artifacts in {out}")
+    # `elapsed` is when the session came up, not when an assertion failed (#2140).
+    finish(results, tour=a.tour, video=tour_info and tour_info["video"], serial=text, timeout=a.timeout,
+           reached=f"session up after {elapsed:.0f}s" if drm and shell else "session not up",
+           ok=f"Tuna Desktop hardware session up on Marlin in {elapsed:.0f}s; artifacts in {out}")
 
 
 if __name__ == "__main__":

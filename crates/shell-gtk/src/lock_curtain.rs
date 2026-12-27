@@ -18,8 +18,9 @@
 //!
 //! The clock's hint ([`Hint`], `UnlockDialogClock._hint`) is hidden
 //! until the session has been idle for [`HINT_TIMEOUT_MS`], then fades
-//! in over [`CROSSFADE_MS`]; it says "Swipe up" in touch mode and "Click
-//! or press a key" otherwise ([`hint_text`]).
+//! in over [`CROSSFADE_MS`]; it says the chosen authentication mechanism's
+//! own hint if it has one, else "Swipe up" in touch mode and "Click or
+//! press a key" otherwise ([`hint_text`]).
 //!
 //! Reduced Motion keeps the fades and drops the translation and scale
 //! (as `_setTransitionProgress` does); animations off land at once; the
@@ -32,7 +33,6 @@
 //! (not just transparent) once it is fully off, so it takes no input,
 //! keeps no keyboard focus and leaves the accessible tree.
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -45,116 +45,10 @@ use crate::transient::{ease_out_quad, lerp, Frame};
 use crate::ws_dots::ease_out_cubic;
 use tuna_shell_control::MotionPolicy;
 
-/// `CROSSFADE_TIME`: clock to prompt and back by key, click or wheel.
-pub const CROSSFADE_MS: f64 = 300.0;
-/// `FADE_OUT_TRANSLATION`: how far a page travels, in logical px (GNOME
-/// multiplies by St's scale factor, which is 1 on Wayland's scaled
-/// stage views, as GTK's logical pixels are).
-pub const FADE_OUT_TRANSLATION: f64 = 200.0;
-/// `FADE_OUT_SCALE`: the smallest a page shrinks to.
-pub const FADE_OUT_SCALE: f64 = 0.3;
-/// `ClutterPanGesture` `DEFAULT_BEGIN_THRESHOLD_PX` along the pan axis.
-pub const DRAG_THRESHOLD: f64 = 16.0;
-/// `EVENT_HISTORY_THRESHOLD_MS` / `EVENT_HISTORY_DURATION_MS`.
-const HISTORY_MS: u32 = 150;
-/// `EVENT_HISTORY_MAX_LENGTH` of `ClutterPanGesture`.
-const PAN_HISTORY_LEN: usize = 150;
-const MIN_ANIMATION_MS: f64 = 100.0;
-const MAX_ANIMATION_MS: f64 = 400.0;
-const VELOCITY_THRESHOLD_TOUCH: f64 = 0.3;
-const DECELERATION_TOUCH: f64 = 0.998;
-const VELOCITY_CURVE_THRESHOLD: f64 = 2.0;
-const DECELERATION_PARABOLA_MULTIPLIER: f64 = 0.35;
-/// The derivative of ease-out cubic at 0: a release keeps its speed.
-const DURATION_MULTIPLIER: f64 = 3.0;
-const ANIMATION_BASE_VELOCITY: f64 = 0.002;
-/// `TOUCHPAD_BASE_HEIGHT`: the page a touchpad swipe or scroll moves
-/// over (swipeTracker.js passes it, not the stack's height, for
-/// touchpad updates and releases).
-pub const TOUCHPAD_DISTANCE: f64 = 300.0;
-const VELOCITY_THRESHOLD_TOUCHPAD: f64 = 0.6;
-const DECELERATION_TOUCHPAD: f64 = 0.997;
+pub use crate::lock_curtain_rules::*;
+
 /// `GESTURE_FINGER_COUNT`: fewer fingers are not a swipe.
 pub const SWIPE_FINGERS: u32 = 3;
-/// `HINT_TIMEOUT` (unlockDialog.js:31): idle time before the hint shows.
-pub const HINT_TIMEOUT_MS: u32 = 4000;
-
-/// What moves the curtain: a pointer or touch drag, or a touchpad
-/// swipe or scroll (`isTouchpad` in `_endGesture`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Source {
-    #[default]
-    Drag,
-    Swipe,
-    Scroll,
-}
-
-impl Source {
-    pub fn name(self) -> &'static str {
-        match self {
-            Source::Drag => "drag",
-            Source::Swipe => "swipe",
-            Source::Scroll => "scroll",
-        }
-    }
-
-    pub fn touchpad(self) -> bool {
-        self != Source::Drag
-    }
-}
-
-/// swipeTracker.js `EventHistory`: the touchpad deltas of the last
-/// 150 ms. `trim` keeps everything when nothing is that recent, as
-/// `splice(0, -1)` removes nothing.
-#[derive(Debug, Default, Clone)]
-pub struct EventHistory {
-    samples: VecDeque<(u32, f64)>,
-}
-
-impl EventHistory {
-    pub fn trim(&mut self, time: u32) {
-        let threshold = i64::from(time) - i64::from(HISTORY_MS);
-        if let Some(index) = self
-            .samples
-            .iter()
-            .position(|&(at, _)| i64::from(at) >= threshold)
-        {
-            self.samples.drain(..index);
-        }
-    }
-
-    pub fn append(&mut self, time: u32, delta: f64) {
-        self.trim(time);
-        self.samples.push_back((time, delta));
-    }
-
-    /// `calculateVelocity`: every delta but the first over the time the
-    /// samples span, in delta units per ms.
-    pub fn velocity(&self) -> f64 {
-        let (Some(&(first, _)), Some(&(last, _))) = (self.samples.front(), self.samples.back())
-        else {
-            return 0.0;
-        };
-        if self.samples.len() < 2 || first == last {
-            return 0.0;
-        }
-        let total: f64 = self.samples.iter().skip(1).map(|&(_, delta)| delta).sum();
-        total / (f64::from(last) - f64::from(first))
-    }
-
-    pub fn reset(&mut self) {
-        self.samples.clear();
-    }
-}
-
-/// What a touchpad gesture hands the tracker: a begin (with the delta of
-/// the event that began it), an update, or the end.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Step {
-    Begin { time: u32, delta: f64 },
-    Update { time: u32, delta: f64 },
-    End { time: u32 },
-}
 
 /// A touchpad swipe event's phase; GNOME ends on a cancel as on an end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,47 +136,6 @@ impl TouchpadSwipe {
     }
 }
 
-/// swipeTracker.js `ScrollGesture`, vertical: a two-finger touchpad
-/// scroll follows from its first moving event and ends on the axis stop.
-/// GTK's surface-unit deltas are libinput's pixels, Clutter's deltas
-/// times `SCROLL_MULTIPLIER`, so they are the tracker's deltas as they
-/// come.
-#[derive(Debug, Default, Clone)]
-pub struct ScrollGesture {
-    began: bool,
-}
-
-impl ScrollGesture {
-    /// One smooth touchpad scroll; both deltas zero is the stop.
-    pub fn scroll(&mut self, dx: f64, dy: f64, time: u32) -> Step {
-        if dx == 0.0 && dy == 0.0 {
-            return self.stop(time);
-        }
-        if self.began {
-            Step::Update { time, delta: dy }
-        } else {
-            self.began = true;
-            Step::Begin { time, delta: dy }
-        }
-    }
-
-    /// The axis stop (`get_scroll_delta` 0, 0): the end, even of a
-    /// scroll that never began (the tracker ignores that one).
-    pub fn stop(&mut self, time: u32) -> Step {
-        self.began = false;
-        Step::End { time }
-    }
-}
-
-/// `Clock._updateHint` without an authentication mechanism's hint.
-pub fn hint_text(touch_mode: bool) -> &'static str {
-    if touch_mode {
-        "Swipe up"
-    } else {
-        "Click or press a key"
-    }
-}
-
 /// The hint's opacity (`_hint.opacity`, unlockDialog.js:378-409): 0
 /// until the idle watch fires, then eased to 1 over [`CROSSFADE_MS`] from
 /// where it stands, on Clutter's default mode, ease-out cubic (mutter
@@ -347,6 +200,8 @@ impl HintFade {
 /// clock and timed on [`crate::anim_clock`].
 pub struct Hint {
     label: gtk::Label,
+    touch_mode: Cell<bool>,
+    auth_hint: Cell<Option<&'static str>>,
     fade: Cell<HintFade>,
     ticking: Cell<bool>,
 }
@@ -357,16 +212,30 @@ impl Hint {
         label.set_opacity(0.0);
         let hint = Rc::new(Self {
             label: label.clone(),
+            touch_mode: Cell::new(touch_mode),
+            auth_hint: Cell::new(None),
             fade: Cell::new(HintFade::default()),
             ticking: Cell::new(false),
         });
-        hint.set_touch_mode(touch_mode);
+        hint.update_text();
         hint
     }
 
     /// `_updateHint` on `notify::touch-mode`.
     pub fn set_touch_mode(&self, touch_mode: bool) {
-        let text = hint_text(touch_mode);
+        self.touch_mode.set(touch_mode);
+        self.update_text();
+    }
+
+    /// `selectAuthHint`: the chosen mechanism's hint, if it has one.
+    pub fn set_auth_hint(&self, auth_hint: Option<&'static str>) {
+        self.auth_hint.set(auth_hint);
+        self.update_text();
+    }
+
+    /// Only the text: the fade goes on as it was.
+    fn update_text(&self) {
+        let text = hint_text(self.auth_hint.get(), self.touch_mode.get());
         if self.label.label() != text {
             self.label.set_label(text);
             trace(format_args!("hint text={text}"));
@@ -463,11 +332,13 @@ enum IdleWatch {
 /// What the hints follow while the lock screens are up: the core idle
 /// monitor's [`HINT_TIMEOUT_MS`] watch (`add_idle_watch`, over
 /// org.gnome.Mutter.IdleMonitor), mutter's power-save changes (the
-/// DisplayConfig `PowerSaveMode` property) and the seat's touch-mode.
+/// DisplayConfig `PowerSaveMode` property), the seat's touch-mode and the
+/// chosen authentication mechanism.
 #[derive(Default)]
 pub struct HintWatch {
     hints: RefCell<Vec<std::rc::Weak<Hint>>>,
     touch_mode: Cell<bool>,
+    auth_hint: Cell<Option<&'static str>>,
     watch: Cell<IdleWatch>,
     /// Watch ids fired before AddIdleWatch answered: a session already
     /// idle that long fires at once, as Mutter's does.
@@ -481,10 +352,11 @@ impl HintWatch {
         Rc::default()
     }
 
-    /// A lock window's hint joins: it says what touch-mode asks and
-    /// shows when the watch fires.
+    /// A lock window's hint joins: it says what the chosen mechanism and
+    /// touch-mode ask and shows when the watch fires.
     pub fn add(&self, hint: &Rc<Hint>) {
         hint.set_touch_mode(self.touch_mode.get());
+        hint.set_auth_hint(self.auth_hint.get());
         self.hints.borrow_mut().push(Rc::downgrade(hint));
     }
 
@@ -493,6 +365,15 @@ impl HintWatch {
         self.touch_mode.set(touch_mode);
         for hint in self.live() {
             hint.set_touch_mode(touch_mode);
+        }
+    }
+
+    /// A mechanism was chosen (`_selectAuthMechanism`): its hint, if any,
+    /// on every clock and on those that join later.
+    pub fn set_auth_hint(&self, auth_hint: Option<&'static str>) {
+        self.auth_hint.set(auth_hint);
+        for hint in self.live() {
+            hint.set_auth_hint(auth_hint);
         }
     }
 
@@ -618,8 +499,8 @@ impl HintWatch {
         }
     }
 
-    /// The lock screens went: drop the watch (`_onDestroy`) and the
-    /// hints.
+    /// The lock screens went: drop the watch (`_onDestroy`), the hints and
+    /// the last mechanism's text.
     pub fn disarm(&self) {
         if let IdleWatch::Armed(id) = self.watch.replace(IdleWatch::Off) {
             self.remove(id);
@@ -627,6 +508,7 @@ impl HintWatch {
         self.subscriptions.borrow_mut().clear();
         self.early.borrow_mut().clear();
         self.hints.borrow_mut().clear();
+        self.auth_hint.set(None);
     }
 }
 
@@ -729,204 +611,6 @@ impl Tween {
     }
 }
 
-/// `ClutterPanGesture`'s event history: per-event deltas, at most one per
-/// millisecond; the velocity sums every delta of the last 150 ms over
-/// the time they span, in px/ms.
-#[derive(Debug, Default, Clone)]
-pub struct PanHistory {
-    samples: VecDeque<(u32, f64)>,
-}
-
-impl PanHistory {
-    /// The press: a zero delta at its time (`point_began`).
-    pub fn begin(&mut self, time: u32) {
-        self.samples.clear();
-        self.samples.push_back((time, 0.0));
-    }
-
-    /// One motion (`add_delta_to_event_history`): dropped when the last
-    /// stored event is less than a millisecond older.
-    pub fn push(&mut self, time: u32, delta: f64) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|&(last, _)| last > time.wrapping_sub(1))
-        {
-            return;
-        }
-        if self.samples.len() == PAN_HISTORY_LEN {
-            self.samples.pop_front();
-        }
-        self.samples.push_back((time, delta));
-    }
-
-    /// The velocity at `time`, the release (`calculate_velocity`).
-    pub fn velocity(&self, time: u32) -> f64 {
-        let from = time.saturating_sub(HISTORY_MS);
-        let mut span: Option<(u32, u32)> = None;
-        let mut sum = 0.0;
-        for &(at, delta) in self.samples.iter().filter(|(at, _)| *at >= from) {
-            span = Some(span.map_or((at, at), |(first, _)| (first, at)));
-            sum += delta;
-        }
-        match span {
-            Some((first, last)) if last > first => sum / f64::from(last - first),
-            _ => 0.0,
-        }
-    }
-}
-
-/// One vertical pointer or touch drag (`Clutter.PanGesture` with
-/// `pan-axis` Y): nothing moves until the drag has gone
-/// [`DRAG_THRESHOLD`] px vertically; from then on each event's delta
-/// moves the curtain, the threshold travel itself staying unused.
-#[derive(Debug, Default, Clone)]
-pub struct Pan {
-    last_offset: f64,
-    total: f64,
-    recognized: bool,
-    history: PanHistory,
-}
-
-impl Pan {
-    pub fn new(time: u32) -> Self {
-        let mut history = PanHistory::default();
-        history.begin(time);
-        Self {
-            history,
-            ..Self::default()
-        }
-    }
-
-    /// The drag is `offset_y` px from where it started at `time`: the
-    /// vertical delta to apply, once recognized.
-    pub fn motion(&mut self, offset_y: f64, time: u32) -> Option<f64> {
-        let delta = offset_y - self.last_offset;
-        self.last_offset = offset_y;
-        self.history.push(time, delta);
-        self.total += delta;
-        if !self.recognized && self.total.abs() < DRAG_THRESHOLD {
-            return None;
-        }
-        self.recognized = true;
-        Some(delta)
-    }
-
-    /// The vertical velocity (px/ms, downward positive) at the release.
-    pub fn velocity(&self, time: u32) -> f64 {
-        self.history.velocity(time)
-    }
-}
-
-/// A swipe between the two pages (`SwipeTracker` confirmed with snap
-/// points `[0, 1]` and the current progress, `_swipeBegin`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Swipe {
-    pub initial: f64,
-    pub progress: f64,
-    /// Where a cancelled swipe returns: the page it started nearest.
-    pub cancel: f64,
-}
-
-impl Swipe {
-    pub fn begin(progress: f64) -> Self {
-        Self {
-            initial: progress,
-            progress,
-            cancel: progress.round(),
-        }
-    }
-
-    /// `_updateGesture`: `delta` swipe units over a page of `distance`.
-    pub fn update(&mut self, delta: f64, distance: f64) -> f64 {
-        self.progress = (self.progress + delta / distance.max(1.0)).clamp(0.0, 1.0);
-        self.progress
-    }
-
-    /// Where the released swipe settles and how long it takes
-    /// (`_getEndProgress` and `_endGesture`); `velocity` is in swipe
-    /// units per ms, toward the prompt positive; `touchpad` picks the
-    /// touchpad thresholds.
-    pub fn end(&self, velocity: f64, distance: f64, cancelled: bool, touchpad: bool) -> (f64, f64) {
-        release(
-            self.progress,
-            self.initial,
-            self.cancel,
-            velocity,
-            distance,
-            cancelled,
-            touchpad,
-        )
-    }
-}
-
-/// `_findClosestPoint` over `[0, 1]`: a tie picks the first.
-fn closest(pos: f64) -> f64 {
-    if (1.0 - pos).abs() < pos.abs() {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-/// `_getEndProgress` and `_endGesture` over snap points `[0, 1]`, with
-/// the touch or (`touchpad`) the touchpad thresholds.
-fn release(
-    progress: f64,
-    initial: f64,
-    cancel: f64,
-    velocity: f64,
-    distance: f64,
-    cancelled: bool,
-    touchpad: bool,
-) -> (f64, f64) {
-    let (threshold, deceleration) = if touchpad {
-        (VELOCITY_THRESHOLD_TOUCHPAD, DECELERATION_TOUCHPAD)
-    } else {
-        (VELOCITY_THRESHOLD_TOUCH, DECELERATION_TOUCH)
-    };
-    let end = if cancelled {
-        cancel
-    } else if velocity.abs() < threshold {
-        closest(progress)
-    } else {
-        let slope = deceleration / (1.0 - deceleration) / 1000.0;
-        let speed = velocity.abs();
-        let travel = if speed > VELOCITY_CURVE_THRESHOLD {
-            let c = slope / 2.0 / DECELERATION_PARABOLA_MULTIPLIER;
-            let x = speed - VELOCITY_CURVE_THRESHOLD + c;
-            slope * VELOCITY_CURVE_THRESHOLD + DECELERATION_PARABOLA_MULTIPLIER * x * x
-                - DECELERATION_PARABOLA_MULTIPLIER * c * c
-        } else {
-            speed * slope
-        };
-        let pos = (travel * velocity.signum() + progress).clamp(0.0, 1.0);
-        // `_findPointForProjection`: a projection that stays on the
-        // starting page still moves one page in the swipe's direction.
-        let prev = if pos >= 1.0 { 1.0 } else { 0.0 };
-        let next = if pos <= 0.0 { 0.0 } else { 1.0 };
-        let start = closest(initial);
-        if velocity > 0.0 && prev == start {
-            next
-        } else if velocity <= 0.0 && next == start {
-            prev
-        } else {
-            closest(pos)
-        }
-    };
-    let mut speed = velocity / distance.max(1.0);
-    if (end - progress) * speed <= 0.0 {
-        speed = ANIMATION_BASE_VELOCITY;
-    }
-    let points = (progress - end).abs().ceil().max(1.0);
-    let longest = MAX_ANIMATION_MS * (1.0 + points).log2();
-    let mut duration = ((progress - end) / speed * DURATION_MULTIPLIER).abs();
-    if duration > 0.0 {
-        duration = duration.clamp(MIN_ANIMATION_MS, longest);
-    }
-    (end, duration)
-}
-
 /// With `TUNA_TRANSIENT_TRACE` set, the curtain logs each ease, frame,
 /// swipe and settle (the GTK shell proof's G-LOCK-CURTAIN gates). No
 /// input, text or credential is ever logged.
@@ -948,6 +632,9 @@ fn unsigned_zero(value: f64) -> f64 {
 /// What runs when an ease ends undisturbed.
 type Settled = Rc<dyn Fn(Page)>;
 
+/// What follows the prompt's frame.
+type Applied = Rc<dyn Fn(Frame)>;
+
 mod imp {
     use super::*;
 
@@ -964,6 +651,7 @@ mod imp {
         pub tween: Cell<Option<Tween>>,
         pub ticking: Cell<bool>,
         pub settled: RefCell<Option<Settled>>,
+        pub applied: RefCell<Option<Applied>>,
     }
 
     #[glib::object_subclass]
@@ -983,41 +671,44 @@ mod imp {
 
     impl WidgetImpl for Curtain {
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            // As big as the bigger page shown (GTK sizes hidden ones 0).
-            let mut size = (0, 0);
+            // As big as the bigger page shown (GTK sizes hidden ones 0), but
+            // never at least that: a session-lock surface larger than its
+            // output is a protocol error that ends the shell (#2468).
+            let mut size = 0;
             let mut child = self.obj().first_child();
             while let Some(page) = child {
                 if page.should_layout() {
-                    let (min, natural, _, _) = page.measure(orientation, for_size);
-                    size = (size.0.max(min), size.1.max(natural));
+                    let (_, natural, _, _) = page.measure(orientation, for_size);
+                    size = size.max(natural);
                 }
                 child = page.next_sibling();
             }
-            (size.0, size.1, -1, -1)
+            (0, size, -1, -1)
         }
 
-        fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
             let Some((clock, prompt)) = self.obj().pages() else {
                 return;
             };
             let (clock_frame, prompt_frame) = frames(self.progress.get(), self.motion.get());
             for (page, frame) in [(clock, clock_frame), (prompt, prompt_frame)] {
                 if page.should_layout() {
-                    place(&page, width, frame);
+                    place(&page, width, height, frame);
                 }
             }
         }
     }
 }
 
-/// Allocate `page` at its natural size, centred, its top margin placing
-/// it, then moved and scaled about its own centre (GNOME's pivot point
-/// 0.5, 0.5) as `frame` says.
-fn place(page: &gtk::Widget, width: i32, frame: Frame) {
+/// Allocate `page` at its natural size, or as much of it as fits and the
+/// page can shrink to, centred, its top margin placing it, then moved and
+/// scaled about its own centre (GNOME's pivot point 0.5, 0.5) as `frame`
+/// says.
+fn place(page: &gtk::Widget, width: i32, height: i32, frame: Frame) {
     let (min_width, natural_width, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
     let page_width = natural_width.min(width).max(min_width);
     let (min_height, natural_height, _, _) = page.measure(gtk::Orientation::Vertical, page_width);
-    let page_height = natural_height.max(min_height);
+    let page_height = natural_height.min(height).max(min_height);
     let x = ((width - page_width) / 2) as f32;
     let top = page.margin_top();
     let content = (page_height - top - page.margin_bottom()).max(0);
@@ -1102,6 +793,15 @@ impl Curtain {
     /// (the `onComplete` of `_showClock` and `_swipeEnd`).
     pub fn connect_settled(&self, settled: impl Fn(Page) + 'static) {
         *self.imp().settled.borrow_mut() = Some(Rc::new(settled));
+    }
+
+    /// Called with the prompt's frame, now and whenever the curtain's
+    /// state is applied: `_setTransitionProgress` moves the bottom corners
+    /// with the pages.
+    pub fn connect_applied(&self, applied: impl Fn(Frame) + 'static) {
+        let applied: Applied = Rc::new(applied);
+        *self.imp().applied.borrow_mut() = Some(applied);
+        self.apply();
     }
 
     /// `_showPrompt` / `_showClock`: ease to `page` over
@@ -1365,6 +1065,10 @@ impl Curtain {
         clock.set_opacity(clock_frame.opacity.clamp(0.0, 1.0));
         prompt.set_opacity(prompt_frame.opacity.clamp(0.0, 1.0));
         self.queue_allocate();
+        let applied = imp.applied.borrow().clone();
+        if let Some(applied) = applied {
+            applied(prompt_frame);
+        }
     }
 }
 
@@ -1467,157 +1171,6 @@ mod tests {
             assert_eq!(show.at(start + Duration::from_millis(150)), (0.75, false));
             assert_eq!(show.at(start + Duration::from_millis(300)), (1.0, true));
         }
-    }
-
-    #[test]
-    fn a_drag_moves_nothing_until_16_px_then_follows_each_event() {
-        let mut pan = Pan::new(1000);
-        assert_eq!(pan.motion(-10.0, 1010), None);
-        assert_eq!(pan.motion(-15.9, 1020), None);
-        // The event that crosses the threshold moves by its own delta.
-        let delta = pan.motion(-26.0, 1030).unwrap();
-        assert!(close(delta, -10.1));
-        assert!(close(pan.motion(-36.0, 1040).unwrap(), -10.0));
-        // Moving back down counts as well.
-        assert!(close(pan.motion(-30.0, 1050).unwrap(), 6.0));
-    }
-
-    #[test]
-    fn pan_velocity_is_clutters_last_150_ms() {
-        let mut pan = Pan::new(0);
-        for (i, y) in [-20.0, -40.0, -60.0, -80.0].into_iter().enumerate() {
-            pan.motion(y, 40 * (i as u32 + 1));
-        }
-        // Press (0) and four 20 px moves over 160 ms; at 165 ms the press
-        // has left the window: 80 px over 120 ms, every delta counted.
-        assert!(close(pan.velocity(165), -80.0 / 120.0));
-        // A pause before release: no recent motion, no velocity.
-        assert_eq!(pan.velocity(500), 0.0);
-        // Events within a millisecond of the last stored one are dropped.
-        let mut history = PanHistory::default();
-        history.begin(10);
-        history.push(10, -5.0);
-        history.push(20, -10.0);
-        history.push(20, -10.0);
-        history.push(30, -10.0);
-        assert!(close(history.velocity(30), -20.0 / 20.0));
-    }
-
-    #[test]
-    fn slow_releases_settle_on_the_nearer_page() {
-        let mut swipe = Swipe::begin(0.0);
-        assert!(close(swipe.update(90.0, 300.0), 0.3));
-        let (end, duration) = swipe.end(0.0, 300.0, false, false);
-        assert_eq!(end, 0.0);
-        // Back at ANIMATION_BASE_VELOCITY: 0.3 / 0.002 * 3 = 450, capped.
-        assert!(close(duration, 400.0));
-        swipe.update(120.0, 300.0);
-        let (end, duration) = swipe.end(0.1, 300.0, false, false);
-        assert_eq!(end, 1.0);
-        // Too slow to project: the nearer page, the prompt; capped at
-        // 400 ms (0.3 / (0.1 / 300) * 3 = 2700 ms).
-        assert!(close(duration, 400.0));
-        // Exactly half way is a tie: the first snap point, the clock.
-        let half = Swipe {
-            initial: 0.0,
-            progress: 0.5,
-            cancel: 0.0,
-        };
-        assert_eq!(half.end(0.0, 300.0, false, false).0, 0.0);
-        // Never past either page.
-        let mut far = Swipe::begin(1.0);
-        assert_eq!(far.update(500.0, 300.0), 1.0);
-        assert_eq!(far.update(-900.0, 300.0), 0.0);
-    }
-
-    #[test]
-    fn a_flick_reaches_the_other_page_from_a_short_drag() {
-        let mut swipe = Swipe::begin(0.0);
-        swipe.update(30.0, 300.0);
-        // 0.6 px/ms toward the prompt beats the 0.3 touch threshold.
-        let (end, duration) = swipe.end(0.6, 300.0, false, false);
-        assert_eq!(end, 1.0);
-        // (1 - 0.1) / (0.6 / 300) * 3 = 1350 ms, capped at 400.
-        assert!(close(duration, 400.0));
-        // A fast flick finishes sooner: 0.9 / (6 / 300) * 3 = 135 ms.
-        let (_, fast) = swipe.end(6.0, 300.0, false, false);
-        assert!(close(fast, 135.0));
-        // Toward the clock from the prompt.
-        let mut down = Swipe::begin(1.0);
-        down.update(-30.0, 300.0);
-        assert_eq!(down.end(-0.6, 300.0, false, false).0, 0.0);
-        // Below the touch threshold the nearer page wins.
-        assert_eq!(swipe.end(0.29, 300.0, false, false).0, 0.0);
-        // Velocity against the end slows to the base rate, min 100 ms.
-        let near = Swipe {
-            initial: 0.0,
-            progress: 0.99,
-            cancel: 0.0,
-        };
-        let (end, duration) = near.end(0.0, 300.0, false, false);
-        assert_eq!(end, 1.0);
-        assert!(close(duration, 100.0));
-    }
-
-    #[test]
-    fn a_cancelled_swipe_returns_to_where_it_began() {
-        let mut swipe = Swipe::begin(0.0);
-        swipe.update(250.0, 300.0);
-        assert_eq!(swipe.end(5.0, 300.0, true, false).0, 0.0);
-        let mut back = Swipe::begin(1.0);
-        back.update(-250.0, 300.0);
-        assert_eq!(back.end(-5.0, 300.0, true, false).0, 1.0);
-        assert_eq!(back.end(-5.0, 300.0, true, true).0, 1.0);
-    }
-
-    /// swipeTracker.js `_getEndProgress` with `isTouchpad`: the release
-    /// must beat 0.6 (not 0.3) to project, and projects with 0.997.
-    #[test]
-    fn touchpad_releases_use_the_touchpad_thresholds() {
-        let mut swipe = Swipe::begin(0.0);
-        swipe.update(30.0, TOUCHPAD_DISTANCE);
-        // 0.5 delta/ms flicks a touch drag up, not a touchpad.
-        assert_eq!(swipe.end(0.5, TOUCHPAD_DISTANCE, false, false).0, 1.0);
-        assert_eq!(swipe.end(0.5, TOUCHPAD_DISTANCE, false, true).0, 0.0);
-        // Past 0.6 it projects: 0.997 / 0.003 / 1000 * 0.7 = 0.23 more,
-        // short of half way, yet `_findPointForProjection` moves on.
-        let (end, duration) = swipe.end(0.7, TOUCHPAD_DISTANCE, false, true);
-        assert_eq!(end, 1.0);
-        // 0.9 / (0.7 / 300) * 3 = 1157 ms, capped at 400.
-        assert!(close(duration, 400.0));
-        // A fast one finishes sooner: 0.9 / (6 / 300) * 3 = 135 ms.
-        let (_, fast) = swipe.end(6.0, TOUCHPAD_DISTANCE, false, true);
-        assert!(close(fast, 135.0));
-    }
-
-    /// `EventHistory`: deltas of the last 150 ms over the span they
-    /// cover, the first left out; nothing recent keeps everything.
-    #[test]
-    fn touchpad_history_is_gnomes_event_history() {
-        let mut history = EventHistory::default();
-        assert_eq!(history.velocity(), 0.0);
-        history.append(1000, 0.0);
-        assert_eq!(history.velocity(), 0.0, "one sample has no span");
-        for (i, delta) in [10.0, 10.0, 10.0].into_iter().enumerate() {
-            history.append(1000 + 20 * (i as u32 + 1), delta);
-        }
-        // 30 over 60 ms; the first sample's delta never counts.
-        assert!(close(history.velocity(), 30.0 / 60.0));
-        // At 1180 everything before 1030 goes.
-        history.trim(1180);
-        assert!(close(history.velocity(), 10.0 / 20.0));
-        // Held still past 150 ms: `splice(0, -1)` removes nothing.
-        history.trim(5000);
-        assert!(close(history.velocity(), 10.0 / 20.0));
-        history.append(5010, 40.0);
-        assert!(
-            close(history.velocity(), 50.0 / (5010.0 - 1040.0)),
-            "an append after a pause keeps the stale samples once"
-        );
-        history.append(5020, 30.0);
-        assert!(close(history.velocity(), 30.0 / 10.0));
-        history.reset();
-        assert_eq!(history.velocity(), 0.0);
     }
 
     /// `TouchpadSwipeGesture`: three fingers, 16 px before anything
@@ -1756,13 +1309,8 @@ mod tests {
         );
     }
 
-    /// `Clock._updateHint`: touch mode says swipe.
-    #[test]
-    fn the_hint_follows_touch_mode() {
-        assert_eq!(hint_text(false), "Click or press a key");
-        assert_eq!(hint_text(true), "Swipe up");
-    }
-
+    /// `Clock._updateHint`: touch mode says swipe, and the chosen
+    /// mechanism's own hint comes before both texts.
     /// `_hint.ease({opacity: 255, duration: CROSSFADE_TIME})`: Clutter's
     /// default ease-out cubic over 300 ms from where it stands; the
     /// power-save reset is immediate; Reduced Motion keeps the fade,

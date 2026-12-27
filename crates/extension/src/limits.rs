@@ -12,12 +12,22 @@ pub const MAX_KEY: usize = 64;
 pub const MAX_TEXT: usize = 256;
 /// Notification bodies.
 pub const MAX_BODY: usize = 1024;
+/// Actions on one notification.
+pub const MAX_NOTIFY_ACTIONS: usize = 3;
+/// Keyed notifications with actions the broker remembers per extension;
+/// the oldest is forgotten first.
+pub const MAX_NOTIFY_KEYS: usize = 16;
+/// Rows in one answer to a search.
+pub const MAX_SEARCH_RESULTS: usize = 5;
+/// The word in a manifest's `search-prefix`, without its space.
+pub const MAX_SEARCH_PREFIX: usize = 16;
 /// Themed icon names.
 pub const MAX_ICON: usize = 128;
 /// Live contributions (indicators, menus and toggles together).
 pub const MAX_CONTRIBUTIONS: usize = 8;
-/// Items in one menu.
-pub const MAX_MENU_ITEMS: usize = 32;
+/// Items in one menu, submenu rows included (a VPN's exit nodes by
+/// country and city run to about 150).
+pub const MAX_MENU_ITEMS: usize = 256;
 /// Sustained requests per second before the extension is cut off.
 pub const RATE_PER_SECOND: f64 = 50.0;
 /// Burst of requests allowed on top of the sustained rate.
@@ -52,6 +62,19 @@ pub fn valid_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// A manifest's `search-prefix`: one lowercase word of at least two
+/// characters and the space that ends it (`ts `), so nothing typed before
+/// the word is complete, or as part of a longer one, matches.
+pub fn valid_search_prefix(prefix: &str) -> bool {
+    prefix.strip_suffix(' ').is_some_and(|word| {
+        (2..=MAX_SEARCH_PREFIX).contains(&word.len())
+            && !word.starts_with('-')
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 /// Characters that are not Cc controls but still break a line or reorder

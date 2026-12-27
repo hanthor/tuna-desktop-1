@@ -51,6 +51,7 @@ pub enum Curve {
     OutQuad,
     OutCubic,
     OutExpo,
+    OutSine,
 }
 
 impl Curve {
@@ -60,6 +61,7 @@ impl Curve {
             Curve::InQuad => p * p,
             Curve::OutQuad => 1.0 - (1.0 - p).powi(2),
             Curve::OutCubic => 1.0 - (1.0 - p).powi(3),
+            Curve::OutSine => (p * std::f64::consts::FRAC_PI_2).sin(),
             Curve::OutExpo => {
                 if p >= 1.0 {
                     1.0
@@ -147,6 +149,9 @@ pub const LAUNCH_SCALE: f64 = 3.0;
 /// fading in on the switch from the window picker, and out on the way back.
 pub const GRID_FADE_IN: Timing = Timing::new(400.0, Curve::OutQuad, Part::Fade).delayed(100.0);
 pub const GRID_FADE_OUT: Timing = Timing::new(400.0, Curve::OutQuad, Part::Fade);
+/// `SIDE_CONTROLS_ANIMATION_TIME`: the app display sliding up from below
+/// the screen on Show Apps and back, ease-out-sine ([`crate::grid_slide`]).
+pub const GRID_SLIDE: Timing = Timing::new(250.0, Curve::OutSine, Part::Motion);
 /// `PAGE_SWITCH_TIME`: goToPage eases out-cubic over 300 ms from wherever
 /// the pages are drawn, even part of the way there.
 pub const PAGE_SWITCH: Timing = Timing::new(300.0, Curve::OutCubic, Part::Motion);
@@ -159,6 +164,14 @@ pub const REFLOW_STAGGER_MS: f64 = 10.0;
 
 pub fn lerp(from: f64, to: f64, t: f64) -> f64 {
     from + (to - from) * t
+}
+
+/// How far below its resting place the app grid is drawn while a swipe
+/// holds it `shown` of the way in (0 hidden, 1 shown): the grid rises
+/// from below the monitor as the fingers draw it (overviewControls.js
+/// `_getAppDisplayBoxForState`, :113-134), `height` px at 0.
+pub fn swipe_slide(shown: f64, height: f64) -> f64 {
+    (1.0 - shown.clamp(0.0, 1.0)) * height
 }
 
 /// The launch clone's box at `t`: (center x, center y, scale) of a clone
@@ -1247,6 +1260,14 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_held_swipe_draws_the_grid_rising_with_the_fingers() {
+        assert!(close(swipe_slide(0.0, 800.0), 800.0));
+        assert!(close(swipe_slide(0.25, 800.0), 600.0));
+        assert!(close(swipe_slide(1.0, 800.0), 0.0));
+        assert!(close(swipe_slide(2.0, 800.0), 0.0));
     }
 
     #[test]

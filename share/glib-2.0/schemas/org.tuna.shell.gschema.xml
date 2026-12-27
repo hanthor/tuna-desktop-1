@@ -56,6 +56,29 @@
     <value nick="ring" value="1"/>
     <value nick="none" value="2"/>
   </enum>
+  <enum id="org.tuna.shell.LayoutMode">
+    <value nick="windowed" value="0"/>
+    <value nick="mosaic" value="1"/>
+    <value nick="scrolling" value="2"/>
+  </enum>
+  <enum id="org.tuna.shell.TourOffer">
+    <value nick="not-offered" value="0"/>
+    <value nick="offered" value="1"/>
+    <value nick="tour" value="2"/>
+    <value nick="skip" value="3"/>
+  </enum>
+  <enum id="org.tuna.shell.MosaicOverflow">
+    <value nick="transient" value="0"/>
+    <value nick="new-workspace" value="1"/>
+  </enum>
+  <enum id="org.tuna.shell.OpenWindowPosition">
+    <value nick="right" value="0"/>
+    <value nick="left" value="1"/>
+    <value nick="start" value="2"/>
+    <value nick="end" value="3"/>
+    <value nick="below" value="4"/>
+    <value nick="above" value="5"/>
+  </enum>
   <enum id="org.tuna.shell.ColorFilter">
     <value nick="protanopia-correction" value="1"/>
     <value nick="deuteranopia-correction" value="2"/>
@@ -69,18 +92,105 @@
     <value nick="niri" value="0"/>
     <value nick="gnome" value="1"/>
   </enum>
-  <schema id="org.tuna.shell.strip" path="/org/tuna/shell/strip/">
-    <key name="enabled" type="b">
-      <default>false</default>
-      <summary>Scrolling window layout</summary>
+  <enum id="org.tuna.shell.StripSwipeFingers">
+    <value nick="three" value="0"/>
+    <value nick="four" value="1"/>
+    <value nick="disabled" value="2"/>
+  </enum>
+  <enum id="org.tuna.shell.CenterFocusedColumn">
+    <value nick="never" value="0"/>
+    <value nick="always" value="1"/>
+    <value nick="on-overflow" value="2"/>
+    <value nick="edge" value="3"/>
+  </enum>
+  <!-- Tuna's top-level shell settings. -->
+  <schema id="org.tuna.shell" path="/org/tuna/shell/">
+    <key name="default-agent" type="s">
+      <default>''</default>
+      <summary>Default coding agent</summary>
       <description>
-        Arrange every window as a column of one horizontally scrolling
-        strip, as niri and PaperWM do, instead of floating. Off by
-        default: GNOME Shell 51 floats windows. Super+Shift+T and the
-        Quick Settings "Scrolling" toggle change this key, so the choice
-        is kept across logins.
+        The coding agent the desktop opens (docs/default-agent.md): a desktop
+        app (agents, claude-desktop, codex-desktop, antigravity) or a CLI
+        (omp, claude, codex, gemini, opencode, copilot, agy, crush, grok,
+        pi). Empty (the default) turns every agent feature off: the
+        open-agent shortcut does nothing and crashes are not offered for
+        diagnosis. Compass reads the same key on Tuna.
       </description>
     </key>
+    <key name="agent-offer-pending" type="b">
+      <default>false</default>
+      <summary>The welcome's agent offer is still to be made</summary>
+      <description>
+        Set by the welcome dialog when Flatpak's preinstall lists Agents but
+        it is not installed yet; cleared when the offer is made, or once
+        default-agent is set.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.wm" path="/org/tuna/shell/wm/">
+    <key name="layout-mode" enum="org.tuna.shell.LayoutMode">
+      <default>'windowed'</default>
+      <summary>Window layout</summary>
+      <description>
+        "windowed" floats windows, as GNOME Shell 51 does. "mosaic"
+        (experimental) arranges the windows of the active workspace
+        automatically, without overlap, at the size each window asks for,
+        after GNOME Design's Mosaic mockups; org.tuna.shell.mosaic
+        overflow says what happens to a window that does not fit.
+        "scrolling" arranges every window as a column of one horizontally
+        scrolling strip, as niri and PaperWM do; org.tuna.shell.strip has
+        its options. Super+Shift+T switches between "scrolling" and the
+        layout before it, and the Quick Settings "Window Layout" tile
+        picks any of the three. Both change this key, so the choice is
+        kept across logins.
+      </description>
+    </key>
+    <key name="previous-layout-mode" enum="org.tuna.shell.LayoutMode">
+      <default>'windowed'</default>
+      <summary>Layout to return to from scrolling</summary>
+      <description>
+        The layout in use before "scrolling", which Super+Shift+T goes
+        back to. The compositor writes it; set layout-mode instead.
+      </description>
+    </key>
+    <key name="last-selected-layout-mode" enum="org.tuna.shell.LayoutMode">
+      <default>'scrolling'</default>
+      <summary>Last layout other than windowed</summary>
+      <description>
+        The layout pressing the Quick Settings "Window Layout" tile
+        switches to from "windowed". The shell writes it; set layout-mode
+        instead.
+      </description>
+    </key>
+    <key name="scrolling-tour-offer" enum="org.tuna.shell.TourOffer">
+      <default>'not-offered'</default>
+      <summary>Whether the Scrolling tour was offered</summary>
+      <description>
+        The tour of the Scrolling layout is offered once. "offered" is an
+        offer without an answer; "tour" and "skip" are the answers. The
+        shell writes it, and offers the tour when the user first turns
+        Scrolling on. Starting the tour also answers "tour".
+      </description>
+    </key>
+    <key name="mosaic-tour-offer" enum="org.tuna.shell.TourOffer">
+      <default>'not-offered'</default>
+      <summary>Whether the Mosaic tour was offered</summary>
+      <description>
+        The tour of the Mosaic layout is offered once. "offered" is an
+        offer without an answer; "tour" and "skip" are the answers. The
+        shell writes it when the tour is started. Nothing offers it yet (#2015).
+      </description>
+    </key>
+    <key name="corner-tiling" type="b">
+      <default>false</default>
+      <summary>Allow quarter tiling at screen corners</summary>
+      <description>
+        Dragging a window to a work-area corner tiles it to that quarter.
+        Off by default to match GNOME Shell 51.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.strip" path="/org/tuna/shell/strip/">
     <key name="focus-indicator" enum="org.tuna.shell.FocusIndicator">
       <default>'paperwm'</default>
       <summary>How the focused column is marked</summary>
@@ -88,6 +198,414 @@
         "paperwm" draws PaperWM's selection: a translucent rounded
         rectangle in the accent colour just outside the focused window.
         "ring" draws niri's thin focus ring. "none" draws nothing.
+      </description>
+    </key>
+    <key name="selection-border-size" type="i">
+      <range min="0" max="64"/>
+      <default>10</default>
+      <summary>Size of PaperWM's selection, in logical pixels</summary>
+      <description>
+        How far the selection reaches past the focused window and its
+        border when focus-indicator is "paperwm". 0 draws no selection. What reaches
+        past the gap lies beneath the neighbouring columns.
+      </description>
+    </key>
+    <key name="selection-border-radius" type="i">
+      <range min="-1" max="128"/>
+      <default>-1</default>
+      <summary>Corner radius of PaperWM's selection, in logical pixels</summary>
+      <description>
+        The radius of the selection's four outer corners when
+        focus-indicator is "paperwm". 0 makes them square. -1 follows the
+        window's own corners: their radius, 15, plus
+        selection-border-size.
+      </description>
+    </key>
+    <key name="focus-ring-width" type="i">
+      <range min="0" max="1024"/>
+      <default>4</default>
+      <summary>Width of the focus ring, in logical pixels</summary>
+      <description>
+        How far the ring reaches outside the focused column and its border
+        when focus-indicator is "ring". 0 draws no ring. What reaches past the
+        gap lies beneath the neighbouring columns.
+      </description>
+    </key>
+    <key name="focus-ring-active-color" type="s">
+      <default>'#7fc8ff'</default>
+      <summary>Focus ring colour while the column has the keyboard</summary>
+      <description>
+        As "#rrggbb". Any other value acts as the default.
+      </description>
+    </key>
+    <key name="focus-ring-inactive-color" type="s">
+      <default>'#505050'</default>
+      <summary>Focus ring colour while the keyboard is elsewhere</summary>
+      <description>
+        Used while a part of the shell, such as an open menu, holds the
+        keyboard instead of the focused column. As "#rrggbb". Any other
+        value acts as the default.
+      </description>
+    </key>
+    <key name="focus-ring-urgent-color" type="s">
+      <default>'#9b0000'</default>
+      <summary>Focus ring colour while the window is urgent</summary>
+      <description>
+        Used while the focused window asks for attention, whoever holds
+        the keyboard. Like niri's, the ring marks only the focused
+        column, never other urgent windows. As "#rrggbb". Any other value
+        acts as the default.
+      </description>
+    </key>
+    <key name="focus-ring-active-gradient" type="s">
+      <default>''</default>
+      <summary>Focus ring gradient while the column has the keyboard</summary>
+      <description>
+        Drawn instead of focus-ring-active-color. As "#rrggbb #rrggbb
+        [angle]": the colours it runs from and to, across the whole ring,
+        and a CSS angle in whole degrees, 180 (top to bottom) when left
+        out; 90 runs left to right. Empty, the default, or any other value
+        draws the plain colour.
+      </description>
+    </key>
+    <key name="focus-ring-inactive-gradient" type="s">
+      <default>''</default>
+      <summary>Focus ring gradient while the keyboard is elsewhere</summary>
+      <description>
+        Drawn instead of focus-ring-inactive-color, in the form of
+        focus-ring-active-gradient. Empty, the default, or any other value
+        draws the plain colour.
+      </description>
+    </key>
+    <key name="focus-ring-urgent-gradient" type="s">
+      <default>''</default>
+      <summary>Focus ring gradient while the window is urgent</summary>
+      <description>
+        Drawn instead of focus-ring-urgent-color, in the form of
+        focus-ring-active-gradient. Empty, the default, or any other value
+        draws the plain colour.
+      </description>
+    </key>
+    <key name="border-width" type="i">
+      <range min="0" max="1024"/>
+      <default>0</default>
+      <summary>Width of the border around every column's windows, in logical pixels</summary>
+      <description>
+        niri's border. Unlike the focus ring, every window in the
+        scrolling layout has one and the layout makes room for it: the
+        gap is left outside the borders. 0, the default, draws none.
+      </description>
+    </key>
+    <key name="border-active-color" type="s">
+      <default>'#ffc87f'</default>
+      <summary>Border colour of the window with the keyboard</summary>
+      <description>
+        As "#rrggbb". Any other value acts as the default.
+      </description>
+    </key>
+    <key name="border-inactive-color" type="s">
+      <default>'#505050'</default>
+      <summary>Border colour of the other windows</summary>
+      <description>
+        Also the focused window's while a part of the shell, such as an
+        open menu, holds the keyboard. As "#rrggbb". Any other value acts
+        as the default.
+      </description>
+    </key>
+    <key name="border-urgent-color" type="s">
+      <default>'#9b0000'</default>
+      <summary>Border colour of urgent windows</summary>
+      <description>
+        Used for every window that asks for attention, focused or not. As
+        "#rrggbb". Any other value acts as the default.
+      </description>
+    </key>
+    <key name="border-active-gradient" type="s">
+      <default>''</default>
+      <summary>Border gradient of the window with the keyboard</summary>
+      <description>
+        Drawn instead of border-active-color, in the form of
+        focus-ring-active-gradient, across the window's whole border.
+        Empty, the default, or any other value draws the plain colour.
+      </description>
+    </key>
+    <key name="border-inactive-gradient" type="s">
+      <default>''</default>
+      <summary>Border gradient of the other windows</summary>
+      <description>
+        Drawn instead of border-inactive-color, in the form of
+        focus-ring-active-gradient. Empty, the default, or any other value
+        draws the plain colour.
+      </description>
+    </key>
+    <key name="border-urgent-gradient" type="s">
+      <default>''</default>
+      <summary>Border gradient of urgent windows</summary>
+      <description>
+        Drawn instead of border-urgent-color, in the form of
+        focus-ring-active-gradient. Empty, the default, or any other value
+        draws the plain colour.
+      </description>
+    </key>
+    <key name="center-focused-column" enum="org.tuna.shell.CenterFocusedColumn">
+      <default>'never'</default>
+      <summary>How the scrolling layout centers the focused column</summary>
+      <description>
+        "never" scrolls only far enough to show the focused column whole.
+        "always" centers it in the work area where the strip's ends allow.
+        "on-overflow" centers it only when the column and its gaps are
+        wider than the work area. "edge" keeps it at the nearer edge of
+        the work area, a gap in, where the strip's ends allow. Gesture
+        snapping uses the same mode.
+        Super+Shift+C cycles the value, and the top panel shows it while
+        the scrolling layout is on.
+      </description>
+    </key>
+    <key name="gaps" type="i">
+      <range min="0" max="1024"/>
+      <default>16</default>
+      <summary>Gap around scrolling-layout columns, in logical pixels</summary>
+      <description>
+        The niri scrolling-layout gap on every side of a column. The
+        default 16 keeps today's layout.
+      </description>
+    </key>
+    <key name="strut-left" type="i">
+      <range min="0" max="1024"/>
+      <default>0</default>
+      <summary>Space kept to the left of the scrolling layout, in logical pixels</summary>
+      <description>
+        Reserved at the left edge of the work area besides gaps, as
+        niri's struts and PaperWM's margins are. Columns still show
+        through this space as the strip scrolls; its ends stop short of it.
+      </description>
+    </key>
+    <key name="strut-right" type="i">
+      <range min="0" max="1024"/>
+      <default>0</default>
+      <summary>Space kept to the right of the scrolling layout, in logical pixels</summary>
+      <description>
+        Reserved at the right edge of the work area besides gaps, as
+        niri's struts and PaperWM's margins are. See
+        strut-left.
+      </description>
+    </key>
+    <key name="strut-top" type="i">
+      <range min="0" max="1024"/>
+      <default>0</default>
+      <summary>Space kept above the scrolling layout, in logical pixels</summary>
+      <description>
+        Reserved at the top edge of the work area besides gaps, as
+        niri's struts and PaperWM's margins are. The top bar
+        and docks already have their own space.
+      </description>
+    </key>
+    <key name="strut-bottom" type="i">
+      <range min="0" max="1024"/>
+      <default>0</default>
+      <summary>Space kept below the scrolling layout, in logical pixels</summary>
+      <description>
+        Reserved at the bottom edge of the work area besides gaps, as
+        niri's struts and PaperWM's margins are. See
+        strut-top.
+      </description>
+    </key>
+    <key name="preset-column-widths" type="ad">
+      <default>[0.3333333333, 0.5, 0.6666666667]</default>
+      <summary>Column width presets as fractions of the work area</summary>
+      <description>
+        Fractions between zero and one, cycled by Super+R in the order
+        listed. The default is one third, one half, and two thirds.
+      </description>
+    </key>
+    <key name="insert-hint" type="b">
+      <default>true</default>
+      <summary>Show where a moved window lands in the scrolling layout</summary>
+      <description>
+        While a window is dragged along the strip, highlight the place it
+        would be dropped, as niri's insert-hint does: 300 pixels where a
+        new column would open, or part of the column it would join.
+      </description>
+    </key>
+    <key name="move-leaves-layout" type="b">
+      <default>true</default>
+      <summary>Take a moved window out of the scrolling layout</summary>
+      <description>
+        During a scroll-mode window move the window leaves the strip and
+        the other columns close up, as in niri. Turn this off to keep the
+        window's place in the strip until it is dropped. A change applies
+        from the next move.
+      </description>
+    </key>
+    <key name="edge-preview-enable" type="b">
+      <default>true</default>
+      <summary>Preview off-screen columns at the screen edges</summary>
+      <description>
+        In the scrolling layout, the pointer at a screen edge shows a
+        small preview of the column fully off screen there, as PaperWM's
+        does. Off shows none, and neither a click nor waiting at the edge
+        activates anything.
+      </description>
+    </key>
+    <key name="edge-preview-scale" type="d">
+      <range min="0.05" max="0.5"/>
+      <default>0.15</default>
+      <summary>Size of the edge previews</summary>
+      <description>
+        As a fraction of the previewed window's size.
+      </description>
+    </key>
+    <key name="edge-preview-click-enable" type="b">
+      <default>true</default>
+      <summary>Activate an edge preview by clicking it</summary>
+      <description>
+        A click or tap on the preview focuses its column and scrolls it
+        into view. Off, the preview takes no input: what is beneath it
+        gets the click.
+      </description>
+    </key>
+    <key name="edge-preview-timeout-enable" type="b">
+      <default>false</default>
+      <summary>Activate an edge preview by waiting at the edge</summary>
+      <description>
+        Keeping the pointer at the screen edge for edge-preview-timeout
+        activates the preview as a click does, once until the pointer
+        leaves the edge.
+      </description>
+    </key>
+    <key name="edge-preview-timeout" type="i">
+      <range min="0" max="10000"/>
+      <default>800</default>
+      <summary>Wait at the edge before activating, in milliseconds</summary>
+      <description>
+        Used while edge-preview-timeout-enable is on.
+      </description>
+    </key>
+    <key name="keep-named-workspaces" type="b">
+      <default>false</default>
+      <summary>Keep named workspaces in the scrolling layout</summary>
+      <description>
+        Every workspace up to the last one named in
+        org.gnome.desktop.wm.preferences workspace-names always exists,
+        even when empty, as niri's named workspaces do. One empty
+        workspace follows them. At most 36 are kept. Applies only to the
+        scrolling layout with dynamic workspaces.
+      </description>
+    </key>
+    <key name="open-on-workspace" type="a{ss}">
+      <default>{}</default>
+      <summary>Named workspaces that apps open on in the scrolling layout</summary>
+      <description>
+        Maps an app id to a workspace name from
+        org.gnome.desktop.wm.preferences workspace-names, for example
+        {'org.gnome.Geary': 'Mail'}. New windows of the app open there,
+        without focus and without switching workspace. A name whose
+        workspace does not exist changes nothing; keep-named-workspaces
+        makes sure that named workspaces exist. Dialogs stay with their
+        parent, and windows already open never move. Applies only to the
+        scrolling layout.
+      </description>
+    </key>
+    <key name="workspace-colors" type="a{ss}">
+      <default>{}</default>
+      <summary>Colours of named workspaces in the scrolling layout</summary>
+      <description>
+        Maps a workspace name from org.gnome.desktop.wm.preferences
+        workspace-names to a colour as "#rrggbb", for example
+        {'Mail': '#3584e4'}. The top bar shows a mark in that colour before
+        the name of the active workspace. Any other value shows no mark.
+        Applies only to the scrolling layout.
+      </description>
+    </key>
+    <key name="workspace-backgrounds" type="a{ss}">
+      <default>{}</default>
+      <summary>Background pictures of named workspaces in the scrolling layout</summary>
+      <description>
+        Maps a workspace name from org.gnome.desktop.wm.preferences
+        workspace-names to the file:// URI of a local picture, for example
+        {'Mail': 'file:///home/me/mail.jpg'}. The desktop shows that picture
+        instead of GNOME's while the workspace is active, placed as GNOME's
+        picture-options says. Any other value shows GNOME's picture, and so
+        does the lock screen. Applies only to the scrolling layout.
+      </description>
+    </key>
+    <key name="workspace-directories" type="a{ss}">
+      <default>{}</default>
+      <summary>Directories of named workspaces in the scrolling layout</summary>
+      <description>
+        Maps a workspace name from org.gnome.desktop.wm.preferences
+        workspace-names to the absolute path of a local directory, for
+        example {'Code': '/home/me/src/project'}. Programs started from the
+        overview, the dash, app menus and the Run dialog while the workspace
+        is active start in that directory. "~" and variables are not
+        expanded. Any other value, or a directory that does not exist,
+        changes nothing. Applies only to the scrolling layout.
+      </description>
+    </key>
+    <key name="workspaces-without-top-bar" type="as">
+      <default>[]</default>
+      <summary>Named workspaces without the top bar in the scrolling layout</summary>
+      <description>
+        Workspace names from org.gnome.desktop.wm.preferences
+        workspace-names, for example ['Mail']. The top bar is hidden while
+        a workspace with one of these names is active, and no window moves.
+        The toggle-top-bar shortcut shows it there again for the session.
+        Applies only to the scrolling layout.
+      </description>
+    </key>
+    <key name="default-column-width" type="d">
+      <range min="0.0" max="1.0"/>
+      <default>0.5</default>
+      <summary>Width of new columns as a fraction of the work area</summary>
+      <description>
+        The width a column opens with in the scrolling layout. 0 lets the
+        window choose its own initial width, at most the work area's.
+        Columns already open keep their widths when this changes.
+      </description>
+    </key>
+    <key name="window-rules" type="aa{sv}">
+      <default>[]</default>
+      <summary>How the windows of chosen apps open</summary>
+      <description>
+        A list of rules, as niri's window-rule and PaperWM's winprops. A
+        rule names the windows it is for with "app-id", "title" or both,
+        and sets at least one of: "default-column-width" for their new
+        columns, written as in the key of that name; "open-maximized" and
+        "open-fullscreen", true or false; "open-floating", true or false,
+        to open them above the columns at the size they choose;
+        "open-on-workspace", the name of the workspace they open on, which
+        wins over the key of that name; "open-on-output", the connector
+        name of the output whose strip they open on, ignored while that
+        output is not connected. An app id or title is matched
+        exactly, or as a regular expression when put between slashes. Each
+        setting comes from the last matching rule that sets it; a rule that
+        is not valid is skipped. Windows already open stay as they are when
+        this changes. For example:
+        [{'app-id': &lt;'org.gnome.Nautilus'&gt;, 'default-column-width': &lt;0.33&gt;}]
+      </description>
+    </key>
+    <key name="focus-follows-mouse-max-scroll" type="d">
+      <range min="0.0" max="1.0"/>
+      <default>0.0</default>
+      <summary>Farthest hovering may scroll the scrolling layout</summary>
+      <description>
+        With org.gnome.desktop.wm.preferences focus-mode "sloppy" or
+        "mouse", hovering a window of the scrolling layout focuses it only
+        if showing its column moves the view by at most this fraction of
+        the work area's width. 0 focuses only windows that need no scroll;
+        1 is effectively no limit. Clicks and keys are never limited, and
+        focus-mode "click" ignores this key.
+      </description>
+    </key>
+    <key name="open-window-position" enum="org.tuna.shell.OpenWindowPosition">
+      <default>'right'</default>
+      <summary>Where the scrolling layout opens new windows</summary>
+      <description>
+        PaperWM's open-window-position. "right" and "left" open a new
+        column beside the focused one, "start" and "end" at either end of
+        the strip, "below" and "above" stack the window into the focused
+        column. Super+Shift+W cycles the value, and the top panel shows it
+        while the scrolling layout is on.
       </description>
     </key>
     <key name="touchpad-swipe" enum="org.tuna.shell.TouchpadSwipe">
@@ -99,22 +617,603 @@
         momentum, settling on a column edge and focusing the furthest
         column in view; up and down it switches workspaces. Four-finger
         swipes keep GNOME's gestures, so up opens the Activities overview.
-        "gnome" keeps GNOME's three-finger gestures in the scrolling
+        strip-swipe-fingers and workspace-swipe-fingers change the number
+        of fingers for each direction. "gnome" keeps GNOME's three-finger gestures in the scrolling
         layout too. The floating layout always uses GNOME's gestures.
       </description>
     </key>
+    <key name="strip-swipe-fingers" enum="org.tuna.shell.StripSwipeFingers">
+      <default>'three'</default>
+      <summary>Fingers that scroll the strip of columns</summary>
+      <description>
+        How many fingers a sideways touchpad swipe needs to scroll the
+        strip in the scrolling layout: "three" or "four". "disabled"
+        never scrolls it. A sideways swipe with any other number of
+        fingers keeps GNOME's gesture and switches workspaces. Up and
+        down swipes do not change. Used only while touchpad-swipe is
+        "niri".
+      </description>
+    </key>
+    <key name="workspace-swipe-fingers" enum="org.tuna.shell.StripSwipeFingers">
+      <default>'three'</default>
+      <summary>Fingers that switch workspaces up and down</summary>
+      <description>
+        How many fingers an up or down touchpad swipe needs to switch
+        workspaces in the scrolling layout, on the desktop and in the
+        window picker of the Activities overview: "three" or "four".
+        "disabled" never switches them that way. An up or down swipe with
+        any other number of fingers, three or more, keeps GNOME's gesture
+        and moves the overview. Sideways swipes do not change. Used only
+        while touchpad-swipe is "niri".
+      </description>
+    </key>
+    <key name="strip-swipe-sensitivity" type="d">
+      <range min="0.1" max="10.0"/>
+      <default>1.0</default>
+      <summary>How far a swipe moves the strip of columns</summary>
+      <description>
+        Multiplies how far the strip moves for the same finger travel. 1
+        is niri's distance: 1200 touchpad units move the strip by the
+        work area's width. 2 moves it twice as far. This multiplies
+        Tuna's default; it is not the raw number of PaperWM's
+        swipe-sensitivity. Used only while touchpad-swipe is "niri".
+      </description>
+    </key>
+    <key name="strip-swipe-friction" type="d">
+      <range min="0.1" max="10.0"/>
+      <default>1.0</default>
+      <summary>How quickly the strip of columns stops after a swipe</summary>
+      <description>
+        How strongly the strip slows once the fingers lift. 1 is niri's
+        deceleration; 2 coasts half as far. The strip still settles on a
+        column. Movement while the fingers are down does not change. This
+        multiplies Tuna's default; it is not the raw number of PaperWM's
+        swipe-friction. Used only while touchpad-swipe is "niri".
+      </description>
+    </key>
+    <key name="animation-time" type="d">
+      <range min="0.0" max="10.0"/>
+      <default>0.25</default>
+      <summary>Length of scrolling-layout animations, in seconds</summary>
+      <description>
+        PaperWM's animation-time: how long an "easing" animation of the
+        keys below takes when it has no duration-ms of its own. A spring
+        takes the time its parameters give it. Reduced Motion and
+        disabled animations always win over these keys.
+      </description>
+    </key>
+    <key name="workspace-switch-animation" type="s">
+      <default>'easing'</default>
+      <summary>Animation of a workspace switch in the scrolling layout</summary>
+      <description>
+        "off", "easing" or "spring", optionally followed by niri's
+        parameters: "easing duration-ms=250 curve=ease-out-cubic" (or
+        linear, ease-out-quad, ease-out-expo, or a CSS curve such as
+        cubic-bezier(0.25,0.1,0.25,1), without spaces: x1,y1,x2,y2 with
+        x from 0 to 1 and y from -10 to 10), or "spring
+        damping-ratio=1.0 stiffness=1000 epsilon=0.0001". The default is
+        GNOME's slide; "spring" is niri's. A swipe follows the fingers
+        and settles as in GNOME whatever this says. An invalid value
+        acts as the default.
+      </description>
+    </key>
+    <key name="view-movement-animation" type="s">
+      <default>'spring'</default>
+      <summary>Animation of the scrolling layout's view</summary>
+      <description>
+        How the strip scrolls to a column, written as in
+        workspace-switch-animation. Its spring's stiffness is 800 unless
+        given.
+      </description>
+    </key>
+    <key name="window-movement-animation" type="s">
+      <default>'spring'</default>
+      <summary>Animation of windows moving in the scrolling layout</summary>
+      <description>
+        How a column or window, and the mark on the focused column, moves
+        to a new place, written as in view-movement-animation.
+      </description>
+    </key>
+    <key name="window-resize-animation" type="s">
+      <default>'spring'</default>
+      <summary>Animation of windows resizing in the scrolling layout</summary>
+      <description>
+        How a column or window changes size, written as in
+        view-movement-animation.
+      </description>
+    </key>
+    <key name="window-open-animation" type="s">
+      <default>'default'</default>
+      <summary>Animation of windows opening in the scrolling layout</summary>
+      <description>
+        "default" is GNOME's effect: 150 ms for a window and 100 ms for a
+        dialog. Any other value, written as in view-movement-animation,
+        replaces its timing and keeps its look; "off" shows the window at
+        once. An invalid value acts as the default.
+      </description>
+    </key>
+    <key name="window-close-animation" type="s">
+      <default>'default'</default>
+      <summary>Animation of windows closing in the scrolling layout</summary>
+      <description>
+        Written as in window-open-animation; "off" removes the window at
+        once.
+      </description>
+    </key>
+    <key name="drift-speed" type="i">
+      <range min="0" max="20"/>
+      <default>2</default>
+      <summary>Speed of a held drift key, in pixels per millisecond</summary>
+      <description>
+        PaperWM's drift-speed. The drift-left and drift-right shortcuts
+        slide the scrolling layout's view by an eighth of the work area.
+        Held for longer than that step takes at this speed, they go on
+        sliding it until they are released or the strip ends. 0 leaves the
+        step alone, as do Reduced Motion and disabled animations.
+      </description>
+    </key>
+    <key name="scripting" type="b">
+      <default>false</default>
+      <summary>Let scripts drive the scrolling layout</summary>
+      <description>
+        Answer org.tuna.Shell.Strip on the session bus: your own programs
+        can focus, move and resize columns, and read the columns' widths
+        and window numbers. Off, and while the session is locked, every
+        call is refused. Flatpak and Snap apps are always refused.
+      </description>
+    </key>
   </schema>
-  <schema id="org.tuna.shell.mosaic" path="/org/tuna/shell/mosaic/">
+  <!-- Scroll mode's shortcuts (#2002). Their defaults are also in
+       crates/compositor/src/windows/strip_keys.rs, for a session without
+       this schema; a unit test keeps the two the same. -->
+  <schema id="org.tuna.shell.strip.keybindings" path="/org/tuna/shell/strip/keybindings/">
+    <key name="focus-column-left" type="as">
+      <default>[
+        '&lt;Super&gt;Left',
+        '&lt;Super&gt;comma'
+      ]</default>
+      <summary>Focus the column on the left</summary>
+    </key>
+    <key name="focus-column-right" type="as">
+      <default>[
+        '&lt;Super&gt;Right',
+        '&lt;Super&gt;period'
+      ]</default>
+      <summary>Focus the column on the right</summary>
+    </key>
+    <key name="focus-column-first" type="as">
+      <default>['&lt;Super&gt;Home']</default>
+      <summary>Focus the first column</summary>
+    </key>
+    <key name="focus-column-last" type="as">
+      <default>['&lt;Super&gt;End']</default>
+      <summary>Focus the last column</summary>
+    </key>
+    <key name="focus-window-up" type="as">
+      <default>[
+        '&lt;Super&gt;Up',
+        '&lt;Super&gt;&lt;Alt&gt;Up',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Up'
+      ]</default>
+      <summary>Focus the window above in the column</summary>
+      <description>
+        In a column of one window, an arrow keeps its GNOME meaning.
+      </description>
+    </key>
+    <key name="focus-window-down" type="as">
+      <default>[
+        '&lt;Super&gt;Down',
+        '&lt;Super&gt;&lt;Alt&gt;Down',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Alt&gt;Down'
+      ]</default>
+      <summary>Focus the window below in the column</summary>
+      <description>
+        In a column of one window, an arrow keeps its GNOME meaning.
+      </description>
+    </key>
+    <key name="focus-monitor-left" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Left']</default>
+      <summary>Focus the monitor to the left</summary>
+      <description>
+        Without another monitor on that axis, or once a move action sharing
+        the chord is set to other than its default, the chord moves as that
+        action does.
+      </description>
+    </key>
+    <key name="focus-monitor-right" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Right']</default>
+      <summary>Focus the monitor to the right</summary>
+      <description>
+        Without another monitor on that axis, or once a move action sharing
+        the chord is set to other than its default, the chord moves as that
+        action does.
+      </description>
+    </key>
+    <key name="focus-monitor-up" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Up']</default>
+      <summary>Focus the monitor above</summary>
+      <description>
+        Without another monitor on that axis, or once a move action sharing
+        the chord is set to other than its default, the chord moves as that
+        action does.
+      </description>
+    </key>
+    <key name="focus-monitor-down" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Down']</default>
+      <summary>Focus the monitor below</summary>
+      <description>
+        Without another monitor on that axis, or once a move action sharing
+        the chord is set to other than its default, the chord moves as that
+        action does.
+      </description>
+    </key>
+    <key name="move-column-left" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;Left',
+        '&lt;Super&gt;&lt;Control&gt;Left',
+        '&lt;Super&gt;&lt;Shift&gt;comma',
+        '&lt;Super&gt;&lt;Control&gt;comma',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;comma'
+      ]</default>
+      <summary>Move the column left</summary>
+    </key>
+    <key name="move-column-right" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;Right',
+        '&lt;Super&gt;&lt;Control&gt;Right',
+        '&lt;Super&gt;&lt;Shift&gt;period',
+        '&lt;Super&gt;&lt;Control&gt;period',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;period'
+      ]</default>
+      <summary>Move the column right</summary>
+    </key>
+    <key name="move-column-to-first" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;Home']</default>
+      <summary>Move the column to the first place</summary>
+    </key>
+    <key name="move-column-to-last" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;End']</default>
+      <summary>Move the column to the last place</summary>
+    </key>
+    <key name="move-column-to-monitor-left" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Left']</default>
+      <summary>Move the column to the monitor to the left</summary>
+    </key>
+    <key name="move-column-to-monitor-right" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Right']</default>
+      <summary>Move the column to the monitor to the right</summary>
+    </key>
+    <key name="move-column-to-monitor-up" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Up']</default>
+      <summary>Move the column to the monitor above</summary>
+    </key>
+    <key name="move-column-to-monitor-down" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;Down']</default>
+      <summary>Move the column to the monitor below</summary>
+    </key>
+    <key name="move-column-to-workspace-up" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;Page_Up']</default>
+      <summary>Move the column to the previous workspace</summary>
+    </key>
+    <key name="move-column-to-workspace-down" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;Page_Down']</default>
+      <summary>Move the column to the next workspace</summary>
+    </key>
+    <key name="move-workspace-up" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Page_Up']</default>
+      <summary>Move the workspace up</summary>
+    </key>
+    <key name="move-workspace-down" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Page_Down']</default>
+      <summary>Move the workspace down</summary>
+    </key>
+    <key name="move-window-up" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;Up',
+        '&lt;Super&gt;&lt;Control&gt;Up',
+        '&lt;Super&gt;&lt;Shift&gt;&lt;Alt&gt;Up',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;&lt;Alt&gt;Up'
+      ]</default>
+      <summary>Move the window up in the column</summary>
+      <description>
+        In a column of one window, Shift with an arrow keeps its GNOME
+        meaning.
+      </description>
+    </key>
+    <key name="move-window-down" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;Down',
+        '&lt;Super&gt;&lt;Control&gt;Down',
+        '&lt;Super&gt;&lt;Shift&gt;&lt;Alt&gt;Down',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;&lt;Alt&gt;Down'
+      ]</default>
+      <summary>Move the window down in the column</summary>
+      <description>
+        In a column of one window, Shift with an arrow keeps its GNOME
+        meaning.
+      </description>
+    </key>
+    <key name="drift-left" type="as">
+      <default>['&lt;Super&gt;bracketleft']</default>
+      <summary>Slide the view left without moving focus</summary>
+    </key>
+    <key name="drift-right" type="as">
+      <default>['&lt;Super&gt;bracketright']</default>
+      <summary>Slide the view right without moving focus</summary>
+    </key>
+    <key name="consume-or-expel-window-left" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;bracketleft']</default>
+      <summary>Move the window into or out of the column on the left</summary>
+    </key>
+    <key name="consume-or-expel-window-right" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;bracketright']</default>
+      <summary>Move the window into or out of the column on the right</summary>
+    </key>
+    <key name="consume-window-into-column" type="as">
+      <default>['&lt;Super&gt;i']</default>
+      <summary>Take the next column's top window into this column</summary>
+    </key>
+    <key name="expel-window-from-column" type="as">
+      <default>['&lt;Super&gt;o']</default>
+      <summary>Move the column's bottom window out</summary>
+    </key>
+    <key name="expel-focused-window" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;o']</default>
+      <summary>Move the focused window out of its column</summary>
+    </key>
+    <key name="decrease-column-width" type="as">
+      <default>['&lt;Super&gt;minus']</default>
+      <summary>Shrink the column</summary>
+    </key>
+    <key name="increase-column-width" type="as">
+      <default>['&lt;Super&gt;equal']</default>
+      <summary>Grow the column</summary>
+    </key>
+    <key name="decrease-window-height" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;minus']</default>
+      <summary>Shrink the window's height</summary>
+    </key>
+    <key name="increase-window-height" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;equal']</default>
+      <summary>Grow the window's height</summary>
+    </key>
+    <key name="cycle-column-width" type="as">
+      <default>['&lt;Super&gt;r']</default>
+      <summary>Cycle the column width</summary>
+    </key>
+    <key name="cycle-column-width-backward" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;r']</default>
+      <summary>Cycle the column width backward</summary>
+    </key>
+    <key name="cycle-window-height" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;r',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;r'
+      ]</default>
+      <summary>Cycle the window height</summary>
+    </key>
+    <key name="cycle-window-height-backward" type="as">
+      <default>[
+        '&lt;Super&gt;&lt;Shift&gt;&lt;Alt&gt;r',
+        '&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;&lt;Alt&gt;r'
+      ]</default>
+      <summary>Cycle the window height backward</summary>
+    </key>
+    <key name="reset-window-height" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;r']</default>
+      <summary>Give the window its automatic height back</summary>
+    </key>
+    <key name="toggle-full-width" type="as">
+      <default>['&lt;Super&gt;f']</default>
+      <summary>Give the column the full width, or its width back</summary>
+    </key>
+    <key name="expand-column-to-available-width" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;f']</default>
+      <summary>Widen the column to the free space in view</summary>
+    </key>
+    <key name="toggle-fullscreen" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;f']</default>
+      <summary>Toggle fullscreen in the strip</summary>
+    </key>
+    <key name="toggle-windowed-fullscreen" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;f']</default>
+      <summary>Toggle windowed fullscreen</summary>
+    </key>
+    <key name="toggle-window-floating" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;v']</default>
+      <summary>Float the window above the strip, or tile it again</summary>
+    </key>
+    <key name="switch-focus-between-floating-and-tiling" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;&lt;Shift&gt;v']</default>
+      <summary>Switch focus between floating windows and the strip</summary>
+    </key>
+    <key name="center-column" type="as">
+      <default>['&lt;Super&gt;c']</default>
+      <summary>Center the column</summary>
+    </key>
+    <key name="center-visible-columns" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;c']</default>
+      <summary>Center the columns in view</summary>
+    </key>
+    <key name="switch-focus-mode" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;c']</default>
+      <summary>Switch how the focused column is centered</summary>
+    </key>
+    <key name="switch-open-window-position" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;w']</default>
+      <summary>Switch where new windows open</summary>
+    </key>
+    <key name="toggle-column-tabbed" type="as">
+      <default>['&lt;Super&gt;w']</default>
+      <summary>Show the column's windows as tabs, or stacked</summary>
+    </key>
+    <key name="toggle-top-bar" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;b']</default>
+      <summary>Hide or show the top bar</summary>
+    </key>
+    <key name="take-window" type="as">
+      <default>['&lt;Super&gt;t']</default>
+      <summary>Take the window, or drop the taken windows</summary>
+    </key>
+    <key name="take-another-window" type="as">
+      <default>['&lt;Super&gt;&lt;Control&gt;t']</default>
+      <summary>Take another window</summary>
+    </key>
+    <key name="close-window" type="as">
+      <default>['&lt;Super&gt;BackSpace']</default>
+      <summary>Close the focused window</summary>
+    </key>
+    <!-- niri's and PaperWM's further actions, without a chord. -->
+    <key name="focus-window-or-workspace-up" type="as">
+      <default>[]</default>
+      <summary>Focus the window above, or the previous workspace</summary>
+    </key>
+    <key name="focus-window-or-workspace-down" type="as">
+      <default>[]</default>
+      <summary>Focus the window below, or the next workspace</summary>
+    </key>
+    <key name="swap-window-left" type="as">
+      <default>[]</default>
+      <summary>Swap the window with the one in the column on the left</summary>
+    </key>
+    <key name="swap-window-right" type="as">
+      <default>[]</default>
+      <summary>Swap the window with the one in the column on the right</summary>
+    </key>
+    <key name="focus-column-left-or-last" type="as">
+      <default>[]</default>
+      <summary>Focus the column on the left, or the last one</summary>
+    </key>
+    <key name="focus-column-right-or-first" type="as">
+      <default>[]</default>
+      <summary>Focus the column on the right, or the first one</summary>
+    </key>
+    <key name="focus-window-up-or-bottom" type="as">
+      <default>[]</default>
+      <summary>Focus the window above, or the column's bottom one</summary>
+    </key>
+    <key name="focus-window-down-or-top" type="as">
+      <default>[]</default>
+      <summary>Focus the window below, or the column's top one</summary>
+    </key>
+    <key name="focus-column-second" type="as">
+      <default>[]</default>
+      <summary>Focus the second column</summary>
+    </key>
+    <key name="focus-column-third" type="as">
+      <default>[]</default>
+      <summary>Focus the third column</summary>
+    </key>
+    <key name="focus-column-fourth" type="as">
+      <default>[]</default>
+      <summary>Focus the fourth column</summary>
+    </key>
+    <key name="focus-column-fifth" type="as">
+      <default>[]</default>
+      <summary>Focus the fifth column</summary>
+    </key>
+    <key name="focus-column-sixth" type="as">
+      <default>[]</default>
+      <summary>Focus the sixth column</summary>
+    </key>
+    <key name="focus-column-seventh" type="as">
+      <default>[]</default>
+      <summary>Focus the seventh column</summary>
+    </key>
+    <key name="focus-column-eighth" type="as">
+      <default>[]</default>
+      <summary>Focus the eighth column</summary>
+    </key>
+    <key name="focus-column-ninth" type="as">
+      <default>[]</default>
+      <summary>Focus the ninth column</summary>
+    </key>
+    <key name="focus-column-tenth" type="as">
+      <default>[]</default>
+      <summary>Focus the tenth column</summary>
+    </key>
+    <key name="focus-column-eleventh" type="as">
+      <default>[]</default>
+      <summary>Focus the eleventh column</summary>
+    </key>
+    <key name="focus-workspace-previous" type="as">
+      <default>[]</default>
+      <summary>Focus the workspace used before this one</summary>
+    </key>
+    <key name="move-column-to-workspace-previous" type="as">
+      <default>[]</default>
+      <summary>Move the column to the workspace used before this one</summary>
+    </key>
+    <key name="move-column-to-workspace-1" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 1</summary>
+    </key>
+    <key name="move-column-to-workspace-2" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 2</summary>
+    </key>
+    <key name="move-column-to-workspace-3" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 3</summary>
+    </key>
+    <key name="move-column-to-workspace-4" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 4</summary>
+    </key>
+    <key name="move-column-to-workspace-5" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 5</summary>
+    </key>
+    <key name="move-column-to-workspace-6" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 6</summary>
+    </key>
+    <key name="move-column-to-workspace-7" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 7</summary>
+    </key>
+    <key name="move-column-to-workspace-8" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 8</summary>
+    </key>
+    <key name="move-column-to-workspace-9" type="as">
+      <default>[]</default>
+      <summary>Move the column to workspace 9</summary>
+    </key>
+    <key name="move-column-to-new-workspace-below" type="as">
+      <default>[]</default>
+      <summary>Move the column to a new workspace below</summary>
+    </key>
+    <key name="move-column-to-new-workspace-above" type="as">
+      <default>[]</default>
+      <summary>Move the column to a new workspace above</summary>
+    </key>
+  </schema>
+  <!-- The keys org.tuna.shell.wm layout-mode replaced, at their old
+       paths. The compositor migrates a value set here when it starts, then
+       resets it; nothing else reads them. -->
+  <schema id="org.tuna.shell.strip.deprecated" path="/org/tuna/shell/strip/">
     <key name="enabled" type="b">
       <default>false</default>
-      <summary>Mosaic window layout (experimental)</summary>
+      <summary>Deprecated: use org.tuna.shell.wm layout-mode</summary>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.mosaic.deprecated" path="/org/tuna/shell/mosaic/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Deprecated: use org.tuna.shell.wm layout-mode</summary>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.mosaic" path="/org/tuna/shell/mosaic/">
+    <key name="overflow" enum="org.tuna.shell.MosaicOverflow">
+      <default>'transient'</default>
+      <summary>What Mosaic does with a window that does not fit</summary>
       <description>
-        Arrange the windows of the active workspace automatically, without
-        overlap, at the size each window asks for, after GNOME Design's
-        Mosaic mockups. A window that does not fit floats centred above
-        the others. An experiment, off by default: GNOME Shell 51 floats
-        windows. Scrolling (org.tuna.shell.strip enabled) takes precedence
-        while it is on.
+        "transient" floats it centred above the others. "new-workspace"
+        moves it, and any window that is maximized or fullscreen, alone to
+        a new workspace next to its own, and brings it back when it is
+        restored or fits again. With a fixed number of workspaces it acts
+        as "transient".
       </description>
     </key>
   </schema>
@@ -162,6 +1261,39 @@
         While blur is enabled, blur behind the quick settings menu.
       </description>
     </key>
+    <key name="popups" type="b">
+      <default>true</default>
+      <summary>Blur behind menus, notifications and pop-ups</summary>
+      <description>
+        While blur is enabled, blur behind the shell's other pop-ups, as
+        Blur my Shell's popup component does: the top bar's and the dash's
+        menus, the date menu, notification banners, on-screen displays,
+        the Alt+Tab switcher, the shell's dialogs and the dimmed screen
+        behind them, IBus candidates, the on-screen keyboard, the
+        screenshot UI's panel and the size shown while a window is
+        resized. Each follows Blur my Shell's own switch for it (blur-menus,
+        blur-calendar, blur-notifications, blur-osds, blur-switchers,
+        blur-dialogs, blur-behind-dialogs, blur-candidates,
+        blur-keyboard, blur-screenshot, blur-resize-popups).
+      </description>
+    </key>
+    <key name="app-folder" type="b">
+      <default>true</default>
+      <summary>Blur behind app folders</summary>
+      <description>
+        While blur is enabled, blur behind an open app folder in the app
+        grid (Blur my Shell's appfolder component).
+      </description>
+    </key>
+    <key name="overview" type="b">
+      <default>true</default>
+      <summary>Blurred wallpaper behind the overview</summary>
+      <description>
+        While blur is enabled, the overview's backdrop is the wallpaper
+        blurred and dimmed (Blur my Shell's overview component) instead of
+        GNOME's flat dark grey.
+      </description>
+    </key>
   </schema>
   <schema id="org.tuna.shell.keybindings" path="/org/tuna/shell/keybindings/">
     <key name="show-keyboard-shortcuts" type="as">
@@ -172,6 +1304,77 @@
         the compositor honor, as currently set, with the touch gestures
         and custom shortcuts. Super+? (Super+Shift+/ on a US layout) is
         free in GNOME 51 and in Bluefin's and Dakota's own bindings.
+      </description>
+    </key>
+    <key name="open-agent" type="as">
+      <default>[]</default>
+      <summary>Open the default coding agent</summary>
+      <description>
+        Open org.tuna.shell default-agent: a desktop app directly, a CLI in
+        a terminal. Unbound by default,
+        as GNOME 51 has no such shortcut; does nothing while default-agent
+        is empty.
+      </description>
+    </key>
+    <key name="power-off-monitors" type="as">
+      <default>[]</default>
+      <summary>Turn off the displays</summary>
+      <description>
+        Turn every display off until the next key press, click, scroll,
+        touch or pointer motion. The session is not locked. Unbound by
+        default, as GNOME 51 has no such shortcut; niri uses
+        ['&lt;Shift&gt;&lt;Super&gt;p'].
+      </description>
+    </key>
+    <key name="toggle-tiled-top-left" type="as">
+      <default>[]</default>
+      <summary>Tile window to top left</summary>
+      <description>
+        Tile the focused window to the top left quarter of the work area,
+        or restore it when already there. Unbound by default, as GNOME 51
+        has no such shortcut; works whether or not org.tuna.shell.wm
+        corner-tiling, which governs dragging, is on.
+      </description>
+    </key>
+    <key name="toggle-tiled-top-right" type="as">
+      <default>[]</default>
+      <summary>Tile window to top right</summary>
+      <description>
+        Tile the focused window to the top right quarter of the work area,
+        or restore it when already there. Unbound by default, as GNOME 51
+        has no such shortcut; works whether or not org.tuna.shell.wm
+        corner-tiling, which governs dragging, is on.
+      </description>
+    </key>
+    <key name="toggle-tiled-bottom-left" type="as">
+      <default>[]</default>
+      <summary>Tile window to bottom left</summary>
+      <description>
+        Tile the focused window to the bottom left quarter of the work area,
+        or restore it when already there. Unbound by default, as GNOME 51
+        has no such shortcut; works whether or not org.tuna.shell.wm
+        corner-tiling, which governs dragging, is on.
+      </description>
+    </key>
+    <key name="toggle-tiled-bottom-right" type="as">
+      <default>[]</default>
+      <summary>Tile window to bottom right</summary>
+      <description>
+        Tile the focused window to the bottom right quarter of the work area,
+        or restore it when already there. Unbound by default, as GNOME 51
+        has no such shortcut; works whether or not org.tuna.shell.wm
+        corner-tiling, which governs dragging, is on.
+      </description>
+    </key>
+    <key name="toggle-mosaic-float" type="as">
+      <default>[]</default>
+      <summary>Float window above the mosaic</summary>
+      <description>
+        Take the focused window out of the Mosaic layout, to float above it
+        where it is placed, or put it back. Unbound by default, as GNOME 51
+        has no such shortcut; does nothing unless org.tuna.shell.wm
+        layout-mode is "mosaic", or while the window is maximized,
+        fullscreen or tiled to an edge.
       </description>
     </key>
   </schema>
@@ -200,6 +1403,253 @@
         Blur my Shell's is 0.6.
       </description>
     </key>
+    <key name="pipelines" type="a{sa{sv}}">
+      <default>{}</default>
+      <summary>Blur my Shell's effect pipelines</summary>
+      <description>
+        Blur my Shell's pipelines, by id: each a name and a list of
+        effects. When any are set, each part's blur radius and brightness
+        come from the first blur effect (dual_kawase_blur, or a gaussian)
+        of the pipeline that part uses, followed by its color, noise,
+        luminosity and refraction effects, and sigma and brightness above
+        are not read, as Blur my Shell 2 and later ignore them. Wave is
+        not drawn, since its animation would repaint continuously.
+        Empty by default: Tuna's own look.
+      </description>
+    </key>
+    <key name="power-saver" type="b">
+      <default>true</default>
+      <summary>Whether to disable blur effects in Power Saver mode</summary>
+      <description>
+        While the power profile is Power Saver, nothing is blurred: the
+        shell, the windows of applications and the overview, and the lock
+        screen keeps GNOME's own look. The blur comes back live with
+        another profile, or when this is false. On by default, as in Blur
+        my Shell.
+      </description>
+    </key>
+  </schema>
+  <!-- Blur my Shell's per-part keys, at the extension's dconf paths with
+       its key names, types and defaults, read with org.tuna.shell.blur's
+       own: a part is blurred when both say so. docs/dock-and-blur.md. -->
+  <schema id="org.tuna.shell.blur-my-shell.panel" path="/org/gnome/shell/extensions/blur-my-shell/panel/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur behind the top bar</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
+    <key name="static-blur" type="b">
+      <default>true</default>
+      <summary>Blur only the wallpaper behind the top bar</summary>
+      <description>
+        Show the wallpaper blurred once instead of blurring what is on
+        screen in every frame: windows do not show through. When false,
+        and wherever the still picture cannot be drawn, the blur is live.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.blur-my-shell.dash-to-dock" path="/org/gnome/shell/extensions/blur-my-shell/dash-to-dock/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur behind the dash and dock</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
+    <key name="static-blur" type="b">
+      <default>true</default>
+      <summary>Blur only the wallpaper behind the dash and dock</summary>
+      <description>
+        Show the wallpaper blurred once instead of blurring what is on
+        screen in every frame: windows do not show through. When false,
+        and wherever the still picture cannot be drawn, the blur is live.
+      </description>
+    </key>
+    <key name="style-dash-to-dock" type="i">
+      <default>3</default>
+      <summary>The dock's style: 0 transparent, 1 light, 2 dark, 3 automatic</summary>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.blur-my-shell.popup" path="/org/gnome/shell/extensions/blur-my-shell/popup/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur behind the shell's pop-ups</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
+    <key name="blur-menus" type="b">
+      <default>true</default>
+      <summary>Blur behind menus</summary>
+    </key>
+    <key name="blur-quick-settings" type="b">
+      <default>true</default>
+      <summary>Blur behind quick settings</summary>
+    </key>
+    <key name="blur-calendar" type="b">
+      <default>true</default>
+      <summary>Blur behind the date menu</summary>
+    </key>
+    <key name="blur-notifications" type="b">
+      <default>true</default>
+      <summary>Blur behind notification banners</summary>
+    </key>
+    <key name="blur-osds" type="b">
+      <default>true</default>
+      <summary>Blur behind on-screen displays</summary>
+    </key>
+    <key name="blur-switchers" type="b">
+      <default>true</default>
+      <summary>Blur behind the Alt+Tab switcher</summary>
+    </key>
+    <key name="blur-dialogs" type="b">
+      <default>true</default>
+      <summary>Blur behind the shell's dialogs</summary>
+    </key>
+    <key name="blur-behind-dialogs" type="b">
+      <default>true</default>
+      <summary>Blur the dimmed screen behind the shell's modal dialogs</summary>
+    </key>
+    <key name="blur-candidates" type="b">
+      <default>true</default>
+      <summary>Blur behind IBus candidate pop-ups</summary>
+    </key>
+    <key name="blur-keyboard" type="b">
+      <default>true</default>
+      <summary>Blur behind the on-screen keyboard</summary>
+    </key>
+    <key name="blur-screenshot" type="b">
+      <default>true</default>
+      <summary>Blur behind the screenshot UI's panel</summary>
+    </key>
+    <key name="blur-resize-popups" type="b">
+      <default>true</default>
+      <summary>Blur behind the size shown while a window is resized</summary>
+    </key>
+    <key name="screenshot-corner-radius" type="i">
+      <default>32</default>
+      <summary>Corner radius of the blurred screenshot UI panel</summary>
+      <description>
+        In logical pixels, drawn between 0 and 84 (half the panel's
+        height). Without the blur the panel keeps GNOME's 32.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.blur-my-shell.appfolder" path="/org/gnome/shell/extensions/blur-my-shell/appfolder/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur behind app folders</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.blur-my-shell.overview" path="/org/gnome/shell/extensions/blur-my-shell/overview/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Blur the wallpaper behind the overview</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
+    <key name="override-overview-component-style" type="b">
+      <default>true</default>
+      <summary>Style the overview's components over its blurred backdrop</summary>
+    </key>
+    <key name="style-components" type="i">
+      <default>3</default>
+      <summary>The overview components' style</summary>
+      <description>0 light, 1 dark, 2 transparent, 3 (or any other value) automatic: by color-scheme.</description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.blur-my-shell.lockscreen" path="/org/gnome/shell/extensions/blur-my-shell/lockscreen/">
+    <key name="blur" type="b">
+      <default>true</default>
+      <summary>Draw the lock screen with its pipeline's blur</summary>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
+    </key>
   </schema>
   <!-- Blur my Shell's applications component, at the extension's dconf
        path with its key names and types: windows the compositor blurs
@@ -207,15 +1657,40 @@
        blur-my-shell@aunetx is enabled). docs/dock-and-blur.md. -->
   <schema id="org.tuna.shell.blur-my-shell.applications" path="/org/gnome/shell/extensions/blur-my-shell/applications/">
     <key name="blur" type="b">
-      <default>true</default>
+      <default>false</default>
       <summary>Blur behind application windows</summary>
       <description>
         Blur behind the windows of the apps in whitelist (or every app with
         enable-all), so a translucent window, such as a terminal with a
-        background opacity, shows its backdrop blurred. On by default in
-        Tuna (Blur my Shell's is off): the shell blur itself is off by
-        default. Apps that ask for a blur region themselves keep theirs.
+        background opacity, shows its backdrop blurred. Off by default, as
+        in Blur my Shell: a Blur my Shell user who never turned it on gets
+        no blur behind app windows (enable-all alone does not turn it on).
+        Apps that ask for a blur region themselves keep theirs.
       </description>
+    </key>
+    <key name="blur-on-overview" type="b">
+      <default>false</default>
+      <summary>Keep application blur in the overview</summary>
+      <description>
+        Blur behind the previews of blurred application windows in the
+        overview. Off by default, as in Blur my Shell.
+      </description>
+    </key>
+    <key name="pipeline" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline this part uses</summary>
+    </key>
+    <key name="pipeline-auto-mode" type="b">
+      <default>true</default>
+      <summary>Pick the light or dark pipeline by the style</summary>
+    </key>
+    <key name="pipeline-light" type="s">
+      <default>'pipeline_default_light'</default>
+      <summary>The pipeline in the light style</summary>
+    </key>
+    <key name="pipeline-dark" type="s">
+      <default>'pipeline_default'</default>
+      <summary>The pipeline in the dark style</summary>
     </key>
     <key name="enable-all" type="b">
       <default>false</default>
@@ -389,8 +1864,8 @@
       <default>'cycle-windows'</default>
       <summary>Action on clicking a running app</summary>
       <description>
-        Dash to Dock's actions. Tuna has no window-preview menu: the
-        previews actions cycle the app's windows instead, and the app
+        Dash to Dock's actions. The previews actions open a menu of
+        the app's windows with live previews, and the app
         spread opens the overview.
       </description>
     </key>
@@ -418,6 +1893,15 @@
         DEFAULT and DOT draw GNOME's one dot; DOTS, SQUARES and DASHES one
         mark per window (up to four); SEGMENTED a bar split per window;
         SOLID one bar. CILIORA, METRO and BINARY draw as DOTS.
+      </description>
+    </key>
+    <key name="disable-overview-on-startup" type="b">
+      <default>false</default>
+      <summary>Start on the desktop, not the overview</summary>
+      <description>
+        While the dock is on, a login starts on the desktop instead of
+        GNOME's startup overview (Dash to Dock's "Show overview on
+        startup" off).
       </description>
     </key>
   </schema>
@@ -472,6 +1956,16 @@
         offers Open in Gradia and Extract Text, as the Gradia integration
         extension does. Off by default: GNOME Shell 51's notification has
         no such actions.
+      </description>
+    </key>
+    <key name="interactive-portal" type="b">
+      <default>true</default>
+      <summary>Let apps ask for an interactive screenshot</summary>
+      <description>
+        An app that asks the Screenshot portal for an interactive
+        screenshot opens the screenshot UI, and gets the picture only if
+        the user captures one, as in GNOME Shell 51. Off: such requests
+        fail without showing anything.
       </description>
     </key>
   </schema>
@@ -835,6 +2329,30 @@
     </key>
   </schema>
   <schema id="org.tuna.shell.quick-settings" path="/org/tuna/shell/quick-settings/">
+    <key name="editable" type="b">
+      <default>false</default>
+      <summary>Show the Quick Settings editor</summary>
+      <description>
+        When true, Quick Settings offers an editor for adding, removing and
+        ordering toggles. False keeps GNOME 51's fixed grid.
+      </description>
+    </key>
+    <key name="layout" type="as">
+      <default>[]</default>
+      <summary>Ordered Quick Settings toggle ids</summary>
+      <description>
+        Toggle ids in display order. Toggles not listed here, including newly
+        installed extension toggles, are appended in their default order.
+      </description>
+    </key>
+    <key name="hidden" type="as">
+      <default>[]</default>
+      <summary>Hidden Quick Settings toggle ids</summary>
+      <description>
+        Toggle ids omitted from the Quick Settings grid while retaining their
+        availability in the editor.
+      </description>
+    </key>
     <key name="auto-brightness" type="b">
       <default>false</default>
       <summary>Automatic Screen Brightness switch in Quick Settings</summary>
@@ -846,6 +2364,19 @@
         org.gnome.settings-daemon.plugins.power ambient-enabled, the
         setting GNOME Settings shows under Power. False is GNOME 51: no
         menu on the brightness slider.
+      </description>
+    </key>
+  </schema>
+  <schema id="org.tuna.shell.privacy" path="/org/tuna/shell/privacy/">
+    <key name="capture-exclusion" type="b">
+      <default>false</default>
+      <summary>Offer Hide from Screen Sharing in the window menu</summary>
+      <description>
+        The window menu offers Hide from Screen Sharing: the window and its
+        dialogs stay on screen but are left out of screen sharing, screen
+        recordings and screenshots, until the item is chosen again or the
+        window closes. Turning this key off shows every window in captures
+        again. Off by default to match GNOME Shell 51.
       </description>
     </key>
   </schema>
@@ -864,6 +2395,21 @@
       </description>
     </key>
   </schema>
+  <schema id="org.tuna.shell.workspaces" path="/org/tuna/shell/workspaces/">
+    <key name="edge-feedback" type="b">
+      <default>false</default>
+      <summary>Bump at the first and last workspace</summary>
+      <description>
+        Ahead of GNOME (gnome-shell!2537 and !2539, unmerged). When true,
+        switching past the first or last workspace with the keyboard
+        moves the workspace view a short way past the edge and springs
+        it back, and a touchpad swipe past an edge stretches the view
+        with resistance and springs back on release. Honours
+        enable-animations and Reduced Motion: with either, nothing
+        moves. False is GNOME 51: nothing happens at the edge.
+      </description>
+    </key>
+  </schema>
   <schema id="org.tuna.shell.panel" path="/org/tuna/shell/panel/">
     <key name="battery-gauge" type="b">
       <default>false</default>
@@ -875,6 +2421,67 @@
         icon: green with a bolt while charging, the foreground colour
         normally, yellow at 20 % or less, red with "!" at 10 % or less,
         and an all-red indicator at 5 % or less. False is GNOME 51.
+      </description>
+    </key>
+  </schema>
+  <!-- Compass and other launchers (#1686, #1687, docs/design/compass-integration.md).
+       Tuna ships the grant empty; an image pre-grants its launcher. -->
+  <schema id="org.tuna.shell.launcher" path="/org/tuna/shell/launcher/">
+    <key name="list-windows-allowed-clients" type="as">
+      <default>[]</default>
+      <summary>Clients allowed to list and switch windows</summary>
+      <description>
+        Application ids (from Flatpak metadata or the systemd app scope,
+        never from the client's own claim) granted list-windows: the
+        org.tunaos.compass.Shell.Windows contract on org.gnome.Shell, which
+        lists window titles and workspaces and focuses or closes windows.
+        Removing an app id revokes it on the next call. Nothing is served
+        while locked.
+      </description>
+    </key>
+    <key name="list-windows-denied-clients" type="as">
+      <default>[]</default>
+      <summary>Clients denied window access</summary>
+      <description>
+        Application ids the user refused list-windows. Their calls are
+        refused without asking again. Any other app is refused and the
+        user is asked once.
+      </description>
+    </key>
+    <!-- The read-clipboard-history grant (#1651): kept here with the other
+         launcher grants, not in org.tuna.shell.clipboard, so a tool that
+         may change clipboard preferences cannot grant itself access. -->
+    <key name="clipboard-history-allowed-clients" type="as">
+      <default>[]</default>
+      <summary>Clients allowed to use the clipboard history</summary>
+      <description>
+        Application ids (from Flatpak metadata or the systemd app scope,
+        never from the client's own claim) granted read-clipboard-history:
+        listing, reading, copying, pasting and removing entries through
+        org.tuna.Shell.ClipboardHistory1. Removing an app id revokes it on
+        the next call. Sensitive copies are never served, and nothing is
+        served while locked.
+      </description>
+    </key>
+    <key name="clipboard-history-denied-clients" type="as">
+      <default>[]</default>
+      <summary>Clients denied the clipboard history</summary>
+      <description>
+        Application ids the user refused read-clipboard-history. Their
+        calls are refused without asking again. Any other app is refused
+        and the user is asked once.
+      </description>
+    </key>
+    <key name="app-ids" type="as">
+      <default>[]</default>
+      <summary>Verified launcher app ids</summary>
+      <description>
+        Application ids (matched against wp_security_context_v1, never
+        the client's own set_app_id) whose xdg_toplevel windows use
+        launcher placement: floating, centred on the pointer's output,
+        above normal windows and below shell popups and the lock screen,
+        and excluded from the scroll strip, Alt+Tab, the overview and
+        the dock. Empty by default: GNOME 51 has no third-party launcher.
       </description>
     </key>
   </schema>

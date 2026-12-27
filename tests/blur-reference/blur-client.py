@@ -1,17 +1,21 @@
 #!/usr/bin/python3
-"""The GTK 4.24 clients of the rounded-blur parity gate.
+"""The GTK 4.24 clients of the blur-parity lane.
 
-Usage: blur-client.py stripes|frost
+Usage: blur-client.py stripes|solid|frost|entry
 
 stripes: a maximized, undecorated window of one-device-pixel black and
 white columns (a colour node per white column, on the surface's
 fractional scale), so every pixel the compositor shows of it is pure
 black or pure white.
+solid: a maximized, undecorated, all-white window, for the shell capture's
+static blur (run-shell.sh).
 frost: an undecorated 480x320 window, clear, holding a box with
 `backdrop-filter: blur(24px)` and `border-radius: 32px` 16 px inside its
 edges: GTK 4.24 sends that rounded box as the surface's
 ext_background_effect_surface_v1 blur region (gsk/gskblurutils.c), and
 draws nothing else. Run with WAYLAND_DEBUG=client to record the region.
+entry: an undecorated 480x240 window with a text entry in its middle, for
+the shell capture's on-screen keyboard (run-shell.sh).
 """
 import math
 import sys
@@ -57,12 +61,26 @@ class Stripes(Gtk.Widget):
             snapshot.append_color(WHITE, Graphene.Rect().init(x / scale, 0, 1 / scale, height))
 
 
+class Solid(Gtk.Widget):
+    """White all over."""
+
+    def __init__(self):
+        super().__init__(hexpand=True, vexpand=True)
+
+    def do_snapshot(self, snapshot):
+        snapshot.append_color(
+            WHITE, Graphene.Rect().init(0, 0, self.get_width(), self.get_height()))
+
+
 def activate(app, kind):
     window = Gtk.ApplicationWindow(application=app, title=f"blur {kind}")
     window.set_decorated(False)
-    if kind == "stripes":
-        window.set_child(Stripes())
+    if kind in ("stripes", "solid"):
+        window.set_child(Stripes() if kind == "stripes" else Solid())
         window.maximize()
+    elif kind == "entry":
+        window.set_default_size(480, 240)
+        window.set_child(Gtk.Entry(hexpand=True, vexpand=True, valign=Gtk.Align.CENTER))
     else:
         provider = Gtk.CssProvider()
         provider.load_from_data(FROST_CSS)
@@ -81,8 +99,8 @@ def activate(app, kind):
 
 def main():
     kind = sys.argv[1]
-    if kind not in ("stripes", "frost"):
-        sys.exit(f"unknown client {kind!r}: stripes or frost")
+    if kind not in ("stripes", "solid", "frost", "entry"):
+        sys.exit(f"unknown client {kind!r}: stripes, solid, frost or entry")
     app = Gtk.Application(application_id=f"org.tuna.BlurProbe.{kind.capitalize()}")
     app.connect("activate", activate, kind)
     app.run([])

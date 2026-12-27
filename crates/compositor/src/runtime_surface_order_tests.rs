@@ -10,7 +10,7 @@
 //! test renderer, so no GL is needed.
 
 use super::*;
-use smithay::backend::renderer::element::{Element, Id};
+use smithay::backend::renderer::element::{solid, Element, Id};
 use smithay::backend::renderer::test::DummyRenderer;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -19,6 +19,7 @@ use wayland_client::{
         wl_buffer::WlBuffer,
         wl_callback::WlCallback,
         wl_compositor::WlCompositor,
+        wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
         wl_shm::{Format, WlShm},
         wl_shm_pool::WlShmPool,
@@ -27,6 +28,13 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::xdg::dialog::v1::client::{
+    xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1,
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup::{self, XdgPopup},
@@ -49,6 +57,8 @@ struct Globals {
     shm: Option<WlShm>,
     xdg_base: Option<XdgWmBase>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    dialogs: Option<XdgWmDialogV1>,
+    effects: Option<ExtBackgroundEffectManagerV1>,
     synced: bool,
     /// `xdg_surface` configures acked so far.
     configures: u32,
@@ -78,6 +88,10 @@ impl Dispatch<WlRegistry, ()> for Globals {
             "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => state.xdg_base = Some(registry.bind(name, version.min(6), qh, ())),
+            "xdg_wm_dialog_v1" => state.dialogs = Some(registry.bind(name, 1, qh, ())),
+            "ext_background_effect_manager_v1" => {
+                state.effects = Some(registry.bind(name, 1, qh, ()))
+            }
             "zwlr_layer_shell_v1" => {
                 state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()))
             }
@@ -187,6 +201,11 @@ empty!(
     XdgToplevel,
     XdgPositioner,
     ZwlrLayerShellV1,
+    XdgWmDialogV1,
+    XdgDialogV1,
+    WlRegion,
+    ExtBackgroundEffectManagerV1,
+    ExtBackgroundEffectSurfaceV1,
 );
 
 /// One client connection.
@@ -234,9 +253,14 @@ impl Peer {
 
     /// Attach and commit a `width`x`height` shm buffer of a pool of its own.
     fn draw(&mut self, surface: &WlSurface, width: i32, height: i32) {
+        self.fill(surface, width, height, [0; 4]);
+    }
+
+    /// The same, every pixel `bgra`.
+    fn fill(&mut self, surface: &WlSurface, width: i32, height: i32, bgra: [u8; 4]) {
         let stride = width * 4;
-        let file = tempfile::tempfile().unwrap();
-        file.set_len((stride * height) as u64).unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bgra.repeat((width * height) as usize)).unwrap();
         let pool = self.globals.shm.as_ref().unwrap().create_pool(
             file.as_fd(),
             stride * height,
@@ -532,4 +556,1750 @@ fn a_drag_icon_draws_its_subsurfaces_on_either_side_of_it() {
         (100.0, 100.0).into(),
     );
     assert_eq!(ids(&elements), [above, icon_id, below]);
+}
+
+/// The shell maps its share confirmation (ADR 0020), full screen.
+fn map_share_prompt(s: &mut Session) -> (WlSurface, ZwlrLayerSurfaceV1) {
+    let surface = s.shell.surface();
+    let prompt = s
+        .shell
+        .globals
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &surface,
+            None,
+            Layer::Overlay,
+            tuna_shell_control::SHARE_PROMPT_NAMESPACE.to_owned(),
+            &s.shell.qh,
+            (),
+        );
+    prompt.set_size(64, 48);
+    surface.commit();
+    s.roundtrip();
+    assert!(s.comp.state.share_prompt_open());
+    (surface, prompt)
+}
+
+fn close_share_prompt(s: &mut Session, (surface, prompt): (WlSurface, ZwlrLayerSurfaceV1)) {
+    prompt.destroy();
+    surface.destroy();
+    s.roundtrip();
+    assert!(!s.comp.state.share_prompt_open());
+}
+
+/// ADR 0020: a drag icon is drawn over every layer and takes no keyboard,
+/// so none is drawn while the share confirmation is up.
+#[test]
+fn a_share_prompt_leaves_out_the_drag_icon() {
+    let mut s = Session::new();
+    let icon = s.app.surface();
+    s.app.subsurfaces(&icon);
+    s.roundtrip();
+    s.comp.state.dnd_icon = Some(s.app.server_surface(&s.comp, &icon));
+    let drawn = |s: &Session| {
+        let view = View {
+            offset: (0, 0),
+            scale: 1.0,
+        };
+        dnd_icon_elements(&mut DummyRenderer, &s.comp.state, view, (9.0, 9.0).into()).len()
+    };
+    assert_eq!(drawn(&s), 3);
+    let prompt = map_share_prompt(&mut s);
+    assert_eq!(drawn(&s), 0);
+    close_share_prompt(&mut s, prompt);
+    assert_eq!(drawn(&s), 3, "the drag goes on");
+}
+
+/// ADR 0020: a cursor surface can be of any size. While the share
+/// confirmation is up, neither the pointer nor a tablet tool draws a
+/// client's; the shell's own stays.
+#[test]
+fn a_share_prompt_replaces_a_clients_pointer_and_tablet_cursor() {
+    use crate::cursor::Pointer;
+    use smithay::input::pointer::{CursorIcon, CursorImageStatus, MotionEvent};
+
+    let mut s = Session::new();
+    s.comp.state.set_output_size(1280, 800);
+    let (_, _, window, _xdg) = s.window();
+    let own = s.shell.surface();
+    s.shell.draw(&own, 16, 16);
+    s.roundtrip();
+    let app = s.app.server_surface(&s.comp, &window);
+    let shell = s.shell.server_surface(&s.comp, &own);
+    // Pointer focus on a client, so that its cursor request is in force.
+    let pointer = s.comp.state.seat.get_pointer().unwrap();
+    pointer.motion(
+        &mut s.comp.state,
+        Some((app.clone(), (0.0, 0.0).into())),
+        &MotionEvent {
+            location: (1.0, 1.0).into(),
+            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+            time: 1,
+        },
+    );
+    let tool = smithay::backend::input::TabletToolDescriptor {
+        tool_type: smithay::backend::input::TabletToolType::Pen,
+        hardware_serial: 1,
+        hardware_id_wacom: 0,
+        capabilities: smithay::backend::input::TabletToolCapabilities::empty(),
+    };
+    // What the pointer and the tool draw for a cursor surface.
+    let drawn =
+        |s: &mut Session,
+         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface| {
+            let image = CursorImageStatus::Surface(surface.clone());
+            s.comp.state.cursor_image = image.clone();
+            s.comp.state.tablet_cursor = None;
+            let session = unlocked_pointer(&s.comp.state, &s.manager, false, false);
+            let frame = frame_pointer(&s.comp.state, &s.manager, false, true, false, false);
+            assert_eq!(frame, (session.clone(), None));
+            s.comp.state.tablet_cursor = Some((tool.clone(), (5.0, 5.0).into()));
+            s.comp
+                .state
+                .tablet_cursor_images
+                .insert(tool.clone(), image);
+            let (tablet, at) = frame_pointer(&s.comp.state, &s.manager, false, true, false, false);
+            assert_eq!(at, Some((5.0, 5.0).into()));
+            (session, tablet)
+        };
+    let theirs = Pointer::Surface(app.clone());
+    assert_eq!(drawn(&mut s, &app), (theirs.clone(), theirs.clone()));
+    let prompt = map_share_prompt(&mut s);
+    let replaced = drawn(&mut s, &app);
+    assert!(
+        matches!(replaced.0, Pointer::Named(CursorIcon::Default, _)),
+        "{replaced:?}"
+    );
+    assert!(
+        matches!(replaced.1, Pointer::Named(CursorIcon::Default, _)),
+        "{replaced:?}"
+    );
+    let ours = Pointer::Surface(shell.clone());
+    assert_eq!(drawn(&mut s, &shell), (ours.clone(), ours));
+    close_share_prompt(&mut s, prompt);
+    assert_eq!(drawn(&mut s, &app), (theirs.clone(), theirs));
+}
+
+/// ADR 0020: the switcher's window images are drawn over every layer and
+/// show a client's content, so none are while the share confirmation is up.
+#[cfg(feature = "drm")]
+#[test]
+fn a_share_prompt_leaves_out_the_switchers_window_images() {
+    let Some(mut renderer) = headless_renderer() else {
+        // G-CLOUDDRIVE-SHARE-PROMPT-COVER must not pass on a skip.
+        assert_ne!(
+            std::env::var("TUNA_REQUIRE_SHARE_PROMPT").as_deref(),
+            Ok("1"),
+            "no surfaceless EGL"
+        );
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.set_output_size(1280, 800);
+    s.window();
+    let window = s.manager.window_ids().next().unwrap();
+    let thumbnails = [tuna_shell_control::SwitcherThumbnail {
+        window,
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 24,
+        opacity: 255,
+    }];
+    let drawn = |s: &Session, renderer: &mut GlesRenderer| {
+        let view = View {
+            offset: (0, 0),
+            scale: 1.0,
+        };
+        switcher_elements(
+            renderer,
+            &mut Default::default(),
+            &s.comp.state,
+            &s.manager,
+            view,
+            &thumbnails,
+            &HashSet::new(),
+        )
+        .len()
+    };
+    let shown = drawn(&s, &mut renderer);
+    assert!(shown > 0);
+    let prompt = map_share_prompt(&mut s);
+    assert_eq!(drawn(&s, &mut renderer), 0);
+    close_share_prompt(&mut s, prompt);
+    assert_eq!(drawn(&s, &mut renderer), shown);
+}
+
+/// A surfaceless GL renderer, or `None` on a machine without EGL (the
+/// test skips, as the other GL tests do).
+#[cfg(feature = "drm")]
+fn headless_renderer() -> Option<GlesRenderer> {
+    use smithay::backend::egl::{native::EGLSurfacelessDisplay, EGLContext, EGLDisplay};
+    let display = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.ok()?;
+    let context = EGLContext::new(&display).ok()?;
+    unsafe { GlesRenderer::new(context) }.ok()
+}
+
+/// Mosaic (#1722): a miniature is drawn in its slot above every window, and
+/// right below a window that covers the work area, never at full size.
+#[cfg(feature = "drm")]
+#[test]
+fn a_mosaic_miniature_is_drawn_below_a_covering_window() {
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    let base = s.app.globals.xdg_base.clone().unwrap();
+    let mut keep = Vec::new();
+    for count in 1..=2 {
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        toplevel.set_min_size(1300, 200);
+        toplevel.set_max_size(1300, 200);
+        surface.commit();
+        s.pump(|s| s.app.globals.configures >= count);
+        s.app.fill(&surface, 1300, 200, [200, 160, 120, 255]);
+        s.roundtrip();
+        keep.push((surface, xdg, toplevel));
+    }
+    s.manager.set_mosaic(true);
+    s.manager.reconcile(&mut s.comp.state);
+    let summary = s.manager.mosaic_summary();
+    let front = summary["front"].as_u64().unwrap();
+    let stashed = summary["stash"][0]["id"].as_u64().unwrap();
+    // The windows drawn, topmost first, and how wide.
+    let mut drawn = |s: &Session| -> Vec<(u64, i32)> {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let scene = scene_elements(
+            &mut renderer,
+            &s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &s.comp.state,
+            View {
+                offset: (0, 0),
+                scale: 1.0,
+            },
+            true,
+            None,
+            None,
+            None,
+            Ghosts::Omitted,
+            &HashSet::new(),
+        );
+        scene
+            .elements
+            .iter()
+            .zip(&scene.owners)
+            .filter_map(|(element, owner)| Some(((*owner)?, element.geometry(1.0.into()).size.w)))
+            .collect()
+    };
+    let widths = |drawn: &[(u64, i32)]| -> Vec<(u64, bool)> {
+        drawn.iter().map(|(id, w)| (*id, *w > 256)).collect()
+    };
+    assert_eq!(widths(&drawn(&s)), [(stashed, false), (front, true)]);
+    assert!(s.manager.set_maximized(&mut s.comp.state, front, true));
+    s.manager.reconcile(&mut s.comp.state);
+    assert_eq!(widths(&drawn(&s)), [(front, true), (stashed, false)]);
+}
+
+/// Two overflowing 1300x200 windows under Mosaic on a 1280x800 output, one
+/// in front and one a miniature, drawn with a real renderer.
+#[cfg(feature = "drm")]
+struct Stash {
+    renderer: GlesRenderer,
+    s: Session,
+    front: u64,
+    stashed: u64,
+    /// Client handles by window id; dropping them does not close anything.
+    clients: Vec<(u64, WlSurface, XdgSurface, XdgToplevel)>,
+}
+
+#[cfg(feature = "drm")]
+impl Stash {
+    /// `None` without surfaceless EGL.
+    fn new() -> Option<Self> {
+        let Some(renderer) = headless_renderer() else {
+            eprintln!("no surfaceless EGL: skipped");
+            return None;
+        };
+        let mut s = Session::new();
+        s.comp.state.add_output("tuna-0", None, 1280, 800);
+        s.manager.set_mosaic(true);
+        let mut stash = Self {
+            renderer,
+            s,
+            front: 0,
+            stashed: 0,
+            clients: Vec::new(),
+        };
+        stash.open();
+        stash.open();
+        stash.follow();
+        // Their map effects are over.
+        stash.step(0);
+        stash.step(1000);
+        Some(stash)
+    }
+
+    /// Open one more window that does not fit.
+    fn open(&mut self) -> u64 {
+        self.open_sized(1300, 200)
+    }
+
+    /// Open a window of one fixed size.
+    fn open_sized(&mut self, width: i32, height: i32) -> u64 {
+        let s = &mut self.s;
+        let base = s.app.globals.xdg_base.clone().unwrap();
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        toplevel.set_min_size(width, height);
+        toplevel.set_max_size(width, height);
+        surface.commit();
+        let before = s.app.globals.configures;
+        s.pump(|s| s.app.globals.configures > before);
+        s.app.fill(&surface, width, height, [200, 160, 120, 255]);
+        s.roundtrip();
+        let server = s.app.server_surface(&s.comp, &surface);
+        let id = s
+            .manager
+            .window_ids()
+            .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+            .unwrap();
+        self.clients.push((id, surface, xdg, toplevel));
+        id
+    }
+
+    fn follow(&mut self) {
+        self.s.manager.reconcile(&mut self.s.comp.state);
+        let summary = self.s.manager.mosaic_summary();
+        self.front = summary["front"].as_u64().unwrap();
+        self.stashed = summary["stash"][0]["id"].as_u64().unwrap();
+    }
+
+    fn slot(&self, id: u64) -> Rectangle<i32, Logical> {
+        self.s.manager.mosaic_stash(id).expect("a stash slot").0
+    }
+
+    /// Step the window effects to `at` milliseconds.
+    fn step(&mut self, at: u64) {
+        crate::window_lifecycle::step_frame(
+            &mut self.s.manager,
+            &mut self.renderer,
+            &self.s.comp.state,
+            Duration::from_millis(at),
+            Default::default(),
+            true,
+            crate::minimize::TargetContext {
+                right_to_left: false,
+                dash_visible: false,
+            },
+        );
+    }
+
+    /// The windows drawn now, topmost first, and where.
+    fn drawn(&mut self) -> Vec<(u64, Rectangle<i32, Logical>)> {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let scene = scene_elements(
+            &mut self.renderer,
+            &self.s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &self.s.comp.state,
+            View {
+                offset: (0, 0),
+                scale: 1.0,
+            },
+            true,
+            None,
+            None,
+            None,
+            Ghosts::Omitted,
+            &HashSet::new(),
+        );
+        scene
+            .elements
+            .iter()
+            .zip(&scene.owners)
+            .filter_map(|(element, owner)| {
+                let rect = element.geometry(1.0.into()).to_logical(1);
+                Some(((*owner)?, rect))
+            })
+            .collect()
+    }
+
+    fn drawn_at(&mut self, id: u64) -> Rectangle<i32, Logical> {
+        let drawn = self.drawn();
+        let found = drawn.iter().find(|(other, _)| *other == id);
+        found.unwrap_or_else(|| panic!("{id} in {drawn:?}")).1
+    }
+}
+
+/// Within a pixel: a slot rounds the scaled window.
+#[cfg(feature = "drm")]
+#[track_caller]
+fn assert_at(drawn: Rectangle<i32, Logical>, slot: Rectangle<i32, Logical>) {
+    let off = [
+        drawn.loc.x - slot.loc.x,
+        drawn.loc.y - slot.loc.y,
+        drawn.size.w - slot.size.w,
+        drawn.size.h - slot.size.h,
+    ];
+    assert!(
+        off.iter().all(|d| d.abs() <= 1),
+        "{drawn:?} is not {slot:?}"
+    );
+}
+
+/// Mosaic (#1722): show-desktop takes a miniature from its slot, above the
+/// other windows, to its icon, and back into the slot when it is undone.
+#[cfg(feature = "drm")]
+#[test]
+fn a_mosaic_miniature_minimizes_from_its_slot_and_returns_to_it() {
+    let Some(mut t) = Stash::new() else { return };
+    let (front, stashed) = (t.front, t.stashed);
+    let slot = t.slot(stashed);
+    assert_at(t.drawn_at(stashed), slot);
+
+    assert!(t.s.manager.toggle_show_desktop(&mut t.s.comp.state));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    t.step(2000);
+    let order: Vec<u64> = t.drawn().iter().map(|(id, _)| *id).collect();
+    assert_eq!(order, [stashed, front]);
+    assert_at(t.drawn_at(stashed), slot);
+    t.step(2100);
+    let away = t.drawn_at(stashed);
+    assert!(
+        away.size.w < slot.size.w && away.loc.y < slot.loc.y,
+        "{away:?}"
+    );
+    t.step(3000);
+    assert_eq!(t.drawn(), []);
+
+    assert!(t.s.manager.toggle_show_desktop(&mut t.s.comp.state));
+    t.follow();
+    let stashed = t.stashed;
+    let slot = t.slot(stashed);
+    t.step(4000);
+    t.step(4100);
+    let back = t.drawn_at(stashed);
+    assert!(
+        back.size.w < slot.size.w - 8 && back.loc.y < slot.loc.y - 8,
+        "{back:?}"
+    );
+    t.step(5000);
+    assert_at(t.drawn_at(stashed), slot);
+}
+
+/// Mosaic (#1722): under a covering window the slot outlives the minimize,
+/// and the miniature still leaves from it, below that window.
+#[cfg(feature = "drm")]
+#[test]
+fn a_covered_mosaic_miniature_minimizes_from_its_slot() {
+    let Some(mut t) = Stash::new() else { return };
+    let (front, stashed) = (t.front, t.stashed);
+    let slot = t.slot(stashed);
+    assert!(t.s.manager.set_maximized(&mut t.s.comp.state, front, true));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    t.step(2000);
+    assert!(t.s.manager.minimize(&mut t.s.comp.state, stashed));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    t.step(3000);
+    let order: Vec<u64> = t.drawn().iter().map(|(id, _)| *id).collect();
+    assert_eq!(order, [front, stashed]);
+    assert_at(t.drawn_at(stashed), slot);
+    t.step(3100);
+    let away = t.drawn_at(stashed);
+    assert!(
+        away.size.w < slot.size.w && away.loc.y < slot.loc.y,
+        "{away:?}"
+    );
+}
+
+/// Mosaic (#1722): a miniature whose client goes away while it minimizes
+/// goes on from where it was, not from the full-size rectangle.
+#[cfg(feature = "drm")]
+#[test]
+fn a_mosaic_miniature_closed_while_minimizing_goes_on_from_its_slot() {
+    let Some(mut t) = Stash::new() else { return };
+    let stashed = t.stashed;
+    let slot = t.slot(stashed);
+    assert!(t.s.manager.minimize(&mut t.s.comp.state, stashed));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    t.step(2000);
+    let at = t.clients.iter().position(|c| c.0 == stashed).unwrap();
+    let (_, surface, xdg, toplevel) = t.clients.remove(at);
+    toplevel.destroy();
+    xdg.destroy();
+    surface.destroy();
+    t.s.roundtrip();
+    // Its last frame again: the copy takes over without a jump.
+    t.step(2000);
+    let life = t.s.manager.window_lifecycle();
+    assert_eq!(life.ghosts().count(), 1);
+    let rect = &life.to_json()["minimizing"][0]["rect"];
+    let part = |i: usize| rect[i].as_f64().unwrap().round() as i32;
+    let drawn = Rectangle::new((part(0), part(1)).into(), (part(2), part(3)).into());
+    assert_at(drawn, slot);
+}
+
+/// Mosaic (#1722): a window that opens straight into the stash has its map
+/// effect there.
+#[cfg(feature = "drm")]
+#[test]
+fn a_window_opening_into_the_mosaic_stash_grows_in_its_slot() {
+    let Some(mut t) = Stash::new() else { return };
+    let front = t.front;
+    let opened = t.open();
+    // Something else kept the focus.
+    assert!(t.s.manager.focus(&mut t.s.comp.state, Some(front)));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    let slot = t.slot(opened);
+    t.step(2000);
+    t.step(2030);
+    let growing = t.drawn_at(opened);
+    assert!(growing.size.w < slot.size.w - 8, "{growing:?}");
+    assert!(growing.loc.x > slot.loc.x && growing.loc.y > slot.loc.y);
+    t.step(3000);
+    assert_at(t.drawn_at(opened), slot);
+}
+
+/// Mosaic (#1722): a stashed client that maximizes itself grows out of its
+/// slot; the size change does not start at the full-size rectangle.
+#[cfg(feature = "drm")]
+#[test]
+fn a_mosaic_miniature_maximizes_from_its_slot() {
+    let Some(mut t) = Stash::new() else { return };
+    let stashed = t.stashed;
+    let slot = t.slot(stashed);
+    assert!(t
+        .s
+        .manager
+        .set_maximized(&mut t.s.comp.state, stashed, true));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    crate::size_change::step_frame(
+        &mut t.s.manager,
+        &mut t.renderer,
+        &t.s.comp.state,
+        Duration::from_millis(2000),
+        crate::size_change::Policy::from_motion(Default::default()),
+        true,
+    );
+    let changes = t.s.manager.size_changes().to_json();
+    assert_eq!(
+        changes["in_flight"][0]["from"],
+        serde_json::json!([slot.loc.x, slot.loc.y, slot.size.w, slot.size.h]),
+        "{changes}"
+    );
+}
+
+/// #498: GNOME's window clones (overview previews, workspace thumbnails,
+/// the switcher's thumbnails) paint the window actor with its
+/// `WindowDimmer` effect, so the parent of an attached modal dialog is
+/// dimmed in them too, and nothing else is.
+#[cfg(feature = "drm")]
+#[test]
+fn window_clones_keep_the_modal_dim_of_their_window() {
+    use smithay::backend::{
+        allocator::Fourcc,
+        renderer::{gles::GlesTexture, Bind, ExportMem, Offscreen, Renderer},
+    };
+    const BODY: [u8; 4] = [200, 160, 120, 255];
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    let globals = &s.app.globals;
+    let (base, dialogs) = (
+        globals.xdg_base.clone().unwrap(),
+        globals.dialogs.clone().unwrap(),
+    );
+    let mut windows = Vec::new();
+    for count in 1..=2 {
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        if let Some((_, _, parent, _)) = windows.first() {
+            toplevel.set_parent(Some(parent));
+        }
+        surface.commit();
+        s.pump(|s| s.app.globals.configures >= count);
+        // Drawn at the size the manager laid it out.
+        let server = s.app.server_surface(&s.comp, &surface);
+        let mut ids = s.manager.window_ids();
+        let id = ids
+            .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+            .unwrap();
+        drop(ids);
+        let size = s.manager.geometry(id).unwrap().size;
+        s.app.fill(&surface, size.w, size.h, BODY);
+        s.roundtrip();
+        windows.push((surface, xdg, toplevel, id));
+    }
+    let [parent, dialog] = [windows[0].3, windows[1].3];
+
+    let view = View {
+        offset: (0, 0),
+        scale: 1.0,
+    };
+    // Each window's clone in a 32x24 slot: the overview's at the top, the
+    // switcher's below.
+    let slot = |id: u64| if id == parent { 0 } else { 40 };
+    let layout = crate::overview::OverviewLayout {
+        previews: [parent, dialog]
+            .map(|id| {
+                let rect = Rectangle::new((slot(id), 0).into(), (32, 24).into());
+                crate::overview::Preview {
+                    id,
+                    rect,
+                    exact: rect.to_f64(),
+                    scale: 0.5,
+                    active: true,
+                    alpha: 1.0,
+                    clip: None,
+                }
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let thumbnails = [parent, dialog].map(|window| tuna_shell_control::SwitcherThumbnail {
+        window,
+        x: slot(window),
+        y: 40,
+        width: 32,
+        height: 24,
+        opacity: 255,
+    });
+    // The red channel in the middle of the parent's and the dialog's
+    // clones, overview then switcher, and how many elements are dimmed.
+    let mut shown = |s: &Session| -> ([u8; 4], usize) {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let mut scene = scene_elements(
+            &mut renderer,
+            &s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &s.comp.state,
+            view,
+            true,
+            Some(&layout),
+            None,
+            None,
+            Ghosts::Omitted,
+            &HashSet::new(),
+        );
+        scene.top = switcher_elements(
+            &mut renderer,
+            &mut mipmaps,
+            &s.comp.state,
+            &s.manager,
+            view,
+            &thumbnails,
+            &HashSet::new(),
+        );
+        let previews = preview_elements(
+            &mut renderer,
+            &mut mipmaps,
+            &s.manager,
+            view,
+            Some(&layout),
+            &HashSet::new(),
+        );
+        let output = Rectangle::from_size((80, 80).into());
+        let mut texture: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (80, 80).into())
+            .unwrap();
+        let mut target = renderer.bind(&mut texture).unwrap();
+        let mut frame = renderer
+            .render(&mut target, output.size, Transform::Normal)
+            .unwrap();
+        draw_scene(
+            &mut frame,
+            Color32F::BLACK,
+            &[],
+            &scene,
+            Target {
+                output,
+                damage: &[output],
+                scale: 1.0,
+                blank_alpha: 0.0,
+                tint: None,
+                colors: &Default::default(),
+                opaque: false,
+            },
+            &[],
+            &previews,
+        )
+        .unwrap();
+        let _ = frame.finish().unwrap();
+        let mapping = renderer
+            .copy_framebuffer(
+                &target,
+                Rectangle::from_size((80, 80).into()),
+                Fourcc::Abgr8888,
+            )
+            .unwrap();
+        let pixels = renderer.map_texture(&mapping).unwrap();
+        let red = |x: usize, y: usize| pixels[(y * 80 + x) * 4];
+        (
+            [red(16, 12), red(56, 12), red(16, 52), red(56, 52)],
+            scene.dimmed(&previews).len(),
+        )
+    };
+    let step = |s: &mut Session, enabled: bool| {
+        let policy = tuna_shell_control::motion::MotionPolicy::default();
+        s.manager
+            .step_modal_dim(Duration::ZERO, policy, false, enabled);
+    };
+
+    // A dialog that is only transient dims nothing.
+    step(&mut s, true);
+    assert_eq!(shown(&s), ([120; 4], 0));
+    let modal = dialogs.get_xdg_dialog(&windows[1].2, &s.app.qh, ());
+    modal.set_modal();
+    s.roundtrip();
+    step(&mut s, true);
+    let dimmed = (120.0 * crate::modal_dim::DIM_MULTIPLIER).round() as u8;
+    assert_eq!(shown(&s), ([dimmed, 120, dimmed, 120], 2));
+    // attach-modal-dialogs off.
+    step(&mut s, false);
+    assert_eq!(shown(&s), ([120; 4], 0));
+}
+
+/// #498: each level of a nested modal stack dims its own parent, and
+/// closing the innermost dialog restores only the one it was modal for.
+#[test]
+fn a_nested_modal_stack_dims_every_parent_and_closing_the_top_restores_one() {
+    let mut s = Session::new();
+    let globals = &s.app.globals;
+    let (base, dialogs) = (
+        globals.xdg_base.clone().unwrap(),
+        globals.dialogs.clone().unwrap(),
+    );
+    let mut stack = Vec::new();
+    for count in 1..=3 {
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        let modal = stack.last().map(|(_, _, parent, _, _)| {
+            toplevel.set_parent(Some(parent));
+            let modal = dialogs.get_xdg_dialog(&toplevel, &s.app.qh, ());
+            modal.set_modal();
+            modal
+        });
+        surface.commit();
+        s.pump(|s| s.app.globals.configures >= count);
+        s.app.fill(&surface, 200, 100, [200, 160, 120, 255]);
+        s.roundtrip();
+        let server = s.app.server_surface(&s.comp, &surface);
+        let id = s
+            .manager
+            .window_ids()
+            .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+            .unwrap();
+        stack.push((surface, xdg, toplevel, modal, id));
+    }
+    let ids = [stack[0].4, stack[1].4, stack[2].4];
+    let brightness = |s: &mut Session| {
+        let policy = tuna_shell_control::motion::MotionPolicy::default();
+        s.manager
+            .step_modal_dim(Duration::ZERO, policy, false, true);
+        ids.map(|id| s.manager.modal_dim().multiplier(id))
+    };
+    let dim = crate::modal_dim::DIM_MULTIPLIER;
+    // Parent P, modal A on P, modal B on A.
+    assert_eq!(brightness(&mut s), [dim, dim, 1.0]);
+
+    let (surface, xdg, toplevel, modal, top) = stack.pop().unwrap();
+    modal.unwrap().destroy();
+    toplevel.destroy();
+    xdg.destroy();
+    surface.destroy();
+    s.roundtrip();
+    assert!(!s.manager.window_ids().any(|id| id == top));
+    assert_eq!(brightness(&mut s), [dim, 1.0, 1.0]);
+}
+
+/// #2027: the border is just outside the window; the ring and PaperWM's
+/// selection, which are beneath it, reach their own width past it.
+#[test]
+fn strip_border_is_drawn_inside_the_focus_indicator() {
+    use crate::windows::{FocusIndicator, FocusRing};
+    let mut s = Session::new();
+    s.comp.state.set_output_size(1280, 800);
+    s.manager.set_motion_allowed(false);
+    let _window = s.window();
+    s.manager.set_scroll(&mut s.comp.state, true);
+    let id = s.manager.model().focused().unwrap();
+    let extents = |elements: &[solid::SolidColorRenderElement]| {
+        elements
+            .iter()
+            .map(|element| element.geometry(1.0.into()))
+            .reduce(|all, geo| all.merge(geo))
+    };
+    let view = View {
+        offset: (0, 0),
+        scale: 1.0,
+    };
+    for width in [0, 8] {
+        let border = FocusRing::border_default().with_keys(width, "#ff0000", "", "");
+        s.manager.set_strip_border(&mut s.comp.state, border);
+        s.manager.step_strip_view(0.0);
+        let window = s.manager.render_geometry(id).unwrap();
+        let around = |by: i32| {
+            Some(Rectangle::<i32, smithay::utils::Physical>::new(
+                (window.loc.x - by, window.loc.y - by).into(),
+                (window.size.w + 2 * by, window.size.h + 2 * by).into(),
+            ))
+        };
+        // A border is four solids, drawn over the mark.
+        let solids = if width > 0 { 4 } else { 0 };
+        for (indicator, reach) in [
+            (FocusIndicator::None, None),
+            (FocusIndicator::Ring, Some(4)),
+            (FocusIndicator::PaperWm, Some(10)),
+        ] {
+            s.manager.set_focus_indicator(indicator);
+            s.manager.step_strip_view(0.0);
+            let drawn = focus_ring_elements(
+                &s.manager,
+                &s.comp.state,
+                view,
+                [0.0, 0.0, 1.0],
+                &HashSet::new(),
+            );
+            let (border, mark) = drawn.split_at(solids);
+            let expected = if width > 0 { around(width) } else { None };
+            assert_eq!(extents(border), expected, "{indicator:?}, border {width}");
+            assert!(border
+                .iter()
+                .all(|solid| solid.color() == Color32F::new(1.0, 0.0, 0.0, 1.0)));
+            assert_eq!(
+                extents(mark),
+                reach.and_then(|reach| around(width + reach)),
+                "{indicator:?}, border {width}"
+            );
+        }
+    }
+}
+
+/// #2025: the open and close keys drive the drawn effects, in scroll mode
+/// only and from the next effect on; `off` runs none and copies nothing.
+#[cfg(feature = "drm")]
+#[test]
+fn strip_window_animation_settings_drive_open_and_close_in_scroll_mode_only() {
+    use crate::animation_settings::{AnimationKeys, AnimationSettings};
+    let Some(renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    let mut t = Stash {
+        renderer,
+        s,
+        front: 0,
+        stashed: 0,
+        clients: Vec::new(),
+    };
+    let set = |t: &mut Stash, open: &str, close: &str| {
+        let (settings, invalid) = AnimationSettings::from_keys(&AnimationKeys {
+            window_open: open.into(),
+            window_close: close.into(),
+            ..Default::default()
+        });
+        assert!(invalid.is_empty(), "{invalid:?}");
+        t.s.manager.set_animation_settings(settings);
+    };
+    let close = |t: &mut Stash| {
+        let (_, surface, xdg, toplevel) = t.clients.pop().unwrap();
+        toplevel.destroy();
+        xdg.destroy();
+        surface.destroy();
+        t.s.roundtrip();
+    };
+    // Every running effect of `kind`, and how long it lasts.
+    let running = |t: &Stash, kind: &str| -> Vec<u64> {
+        let life = t.s.manager.window_lifecycle().to_json();
+        let effects = life[kind].as_array().unwrap();
+        effects
+            .iter()
+            .map(|run| run["duration_ms"].as_u64().unwrap())
+            .collect()
+    };
+    let slow = "easing duration-ms=400 curve=linear";
+
+    // GNOME mode ignores the keys.
+    set(&mut t, slow, "off");
+    t.open();
+    t.step(0);
+    assert_eq!(running(&t, "opening"), [150]);
+    t.step(1000);
+    close(&mut t);
+    t.step(1000);
+    assert_eq!(running(&t, "destroying"), [150]);
+    t.step(2000);
+
+    // Scroll mode follows them; a change waits for the next effect.
+    t.s.manager.set_scroll(&mut t.s.comp.state, true);
+    let id = t.open();
+    t.step(3000);
+    assert_eq!(running(&t, "opening"), [400]);
+    set(&mut t, "off", slow);
+    t.step(3200);
+    let frame = t.s.manager.window_lifecycle().opening_frame(id).unwrap();
+    assert!((frame.scale.0 - 0.505).abs() < 1e-9, "{frame:?}");
+    t.step(3400);
+    assert!(!t.s.manager.window_lifecycle().running());
+    close(&mut t);
+    t.step(4000);
+    assert_eq!(running(&t, "destroying"), [400]);
+    set(&mut t, "off", "off");
+    t.step(4399);
+    assert_eq!(running(&t, "destroying"), [400]);
+    t.step(4400);
+    assert!(!t.s.manager.window_lifecycle().running());
+
+    // `off` shows and removes the window at once, and a later setting
+    // does not replay the map.
+    let id = t.open();
+    t.step(5000);
+    let life = t.s.manager.window_lifecycle();
+    assert!(!life.running() && life.holds(id));
+    set(&mut t, slow, "off");
+    t.step(5100);
+    assert!(!t.s.manager.window_lifecycle().running());
+    close(&mut t);
+    t.step(6000);
+    assert_eq!(t.s.manager.window_lifecycle().ghosts().count(), 0);
+}
+
+/// closeDialog.js parents the dialog to the window actor (P-WM-11): it is
+/// drawn right above its window, under a window raised over that one, and
+/// goes with the window.
+#[cfg(feature = "drm")]
+#[test]
+fn a_close_dialog_is_drawn_right_above_its_window() {
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    let base = s.app.globals.xdg_base.clone().unwrap();
+    let mut windows = Vec::new();
+    for count in 1..=2 {
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        surface.commit();
+        s.pump(|s| s.app.globals.configures >= count);
+        s.app.fill(&surface, 300, 200, [200, 160, 120, 255]);
+        s.roundtrip();
+        let server = s.app.server_surface(&s.comp, &surface);
+        let id = s
+            .manager
+            .window_ids()
+            .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+            .unwrap();
+        windows.push((id, s.app.id(&s.comp, &surface), surface, xdg, toplevel));
+    }
+    let (hung, other) = (windows[0].0, windows[1].0);
+    let (hung_id, other_id) = (windows[0].1.clone(), windows[1].1.clone());
+
+    let surface = s.shell.surface();
+    let layer = s
+        .shell
+        .globals
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &surface,
+            None,
+            Layer::Top,
+            tuna_shell_control::close_dialog_namespace(hung),
+            &s.shell.qh,
+            (),
+        );
+    layer.set_size(300, 200);
+    surface.commit();
+    s.pump(|s| s.shell.globals.layer_configured);
+    s.shell.fill(&surface, 300, 200, [0, 0, 0, 77]);
+    s.roundtrip();
+    let dialog = s.shell.id(&s.comp, &surface);
+
+    // The scene topmost first, each element with its owner.
+    let mut drawn = |s: &Session| -> Vec<(Id, Option<u64>)> {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let scene = scene_elements(
+            &mut renderer,
+            &s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &s.comp.state,
+            View {
+                offset: (0, 0),
+                scale: 1.0,
+            },
+            true,
+            None,
+            None,
+            None,
+            Ghosts::Omitted,
+            &HashSet::new(),
+        );
+        ids(&scene.elements)
+            .into_iter()
+            .zip(scene.owners.iter().copied())
+            .collect()
+    };
+    // Their map effects do not matter: only the order does.
+    let below = [
+        (other_id.clone(), Some(other)),
+        (dialog.clone(), Some(hung)),
+        (hung_id.clone(), Some(hung)),
+    ];
+    assert!(s.manager.focus(&mut s.comp.state, Some(other)));
+    assert_eq!(drawn(&s), below);
+    assert!(s.manager.focus(&mut s.comp.state, Some(hung)));
+    assert_eq!(
+        drawn(&s),
+        [
+            (dialog, Some(hung)),
+            (hung_id, Some(hung)),
+            (other_id.clone(), Some(other))
+        ]
+    );
+    assert!(s.manager.minimize(&mut s.comp.state, hung));
+    s.manager.reconcile(&mut s.comp.state);
+    assert_eq!(drawn(&s), [(other_id, Some(other))]);
+}
+
+/// A child of the window actor moves, scales and fades with it (P-WM-11):
+/// while its window restores, opens, changes size or slides with its
+/// workspace, the close dialog is drawn where the window is and takes the
+/// pointer there.
+#[cfg(feature = "drm")]
+#[test]
+fn a_close_dialog_follows_its_windows_animations() {
+    let Some(renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    let mut t = Stash {
+        renderer,
+        s,
+        front: 0,
+        stashed: 0,
+        clients: Vec::new(),
+    };
+    let id = t.open_sized(300, 200);
+    let frame = t.s.manager.geometry(id).unwrap();
+    // The dialog covers its window exactly, as the shell places it.
+    let shell = &mut t.s.shell;
+    let surface = shell.surface();
+    let layer = shell
+        .globals
+        .layer_shell
+        .as_ref()
+        .unwrap()
+        .get_layer_surface(
+            &surface,
+            None,
+            Layer::Top,
+            tuna_shell_control::close_dialog_namespace(id),
+            &shell.qh,
+            (),
+        );
+    layer.set_size(frame.size.w as u32, frame.size.h as u32);
+    layer.set_anchor(zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left);
+    layer.set_margin(frame.loc.y, 0, 0, frame.loc.x);
+    layer.set_exclusive_zone(-1);
+    surface.commit();
+    t.s.pump(|s| s.shell.globals.layer_configured);
+    t.s.shell
+        .fill(&surface, frame.size.w, frame.size.h, [0, 0, 0, 77]);
+    t.s.roundtrip();
+    let dialog = t.s.shell.server_surface(&t.s.comp, &surface);
+
+    // The dialog and the window under it, as drawn: both `id`'s, in the
+    // same place, with the pointer going to the dialog only there.
+    let follows = |t: &mut Stash, what: &str| -> Rectangle<i32, Logical> {
+        let size = crate::windows::buffer_size(&dialog).unwrap();
+        let drawn = t.drawn();
+        let [(top, over), (bottom, under)] = drawn[..] else {
+            panic!("{what}: {drawn:?} is not a dialog over its window");
+        };
+        assert_eq!((top, bottom), (id, id), "{what}");
+        assert_at(over, under);
+        let hit = |x: i32, y: i32| {
+            let pos = Point::<i32, Logical>::from((x, y)).to_f64();
+            t.s.manager
+                .close_dialog_hit(&t.s.comp.state, id, pos)
+                .map(|(surface, origin)| {
+                    assert_eq!(surface, dialog, "{what}");
+                    pos - origin
+                })
+        };
+        let (left, top) = (over.loc.x, over.loc.y);
+        let (right, bottom) = (left + over.size.w, top + over.size.h);
+        // The client hears the point of its surface that shows there.
+        let middle = hit((left + right) / 2, (top + bottom) / 2)
+            .unwrap_or_else(|| panic!("{what}: the drawn dialog is not hit"));
+        let off = middle - size.to_f64().downscale(2.0).to_point();
+        let step = f64::from(size.w) / f64::from(over.size.w);
+        assert!(
+            off.x.abs() <= 2.0 * step && off.y.abs() <= 2.0 * step,
+            "{what}: the middle is {middle:?}"
+        );
+        for (x, y) in [
+            (left - 2, top + 5),
+            (right + 2, top + 5),
+            (left + 5, top - 2),
+            (left + 5, bottom + 2),
+        ] {
+            assert_eq!(hit(x, y), None, "{what}: beside it at {x},{y}");
+        }
+        over
+    };
+
+    t.step(0);
+    t.step(75);
+    assert!(t.s.manager.window_lifecycle().opening_frame(id).is_some());
+    assert!(follows(&mut t, "opening").size.w < frame.size.w);
+    t.step(1000);
+    assert_at(follows(&mut t, "at rest"), frame);
+
+    assert!(t.s.manager.minimize(&mut t.s.comp.state, id));
+    t.step(1000);
+    t.step(1010);
+    // The shell hides the dialog as its window minimizes.
+    assert_eq!(t.drawn().len(), 1);
+    t.step(3000);
+    assert!(t.s.manager.focus(&mut t.s.comp.state, Some(id)));
+    t.step(3000);
+    t.step(3100);
+    assert!(t.s.manager.window_lifecycle().arriving(id));
+    assert!(follows(&mut t, "restoring").size.w < frame.size.w);
+    t.step(5000);
+    assert_at(follows(&mut t, "restored"), frame);
+
+    // Maximized, the shell's dialog already at the new place: it waits
+    // over the old frame's snapshot, and travels with the window once the
+    // client answers with a new size.
+    assert!(t.s.manager.set_maximized(&mut t.s.comp.state, id, true));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    let to = t.s.manager.geometry(id).unwrap().loc;
+    assert_ne!(to, frame.loc);
+    layer.set_margin(to.y, 0, 0, to.x);
+    surface.commit();
+    t.s.roundtrip();
+    let change = |t: &mut Stash, at: u64| {
+        crate::size_change::step_frame(
+            &mut t.s.manager,
+            &mut t.renderer,
+            &t.s.comp.state,
+            Duration::from_millis(at),
+            crate::size_change::Policy::from_motion(Default::default()),
+            true,
+        )
+    };
+    assert!(change(&mut t, 6000));
+    assert_eq!(t.drawn(), [(id, frame)]);
+    let client = t.clients[0].1.clone();
+    t.s.app.fill(&client, 360, 240, [200, 160, 120, 255]);
+    layer.set_size(360, 240);
+    t.s.shell.fill(&surface, 360, 240, [0, 0, 0, 77]);
+    t.s.roundtrip();
+    assert!(change(&mut t, 6100));
+    assert!(change(&mut t, 6150));
+    let on_the_way = follows(&mut t, "changing size");
+    assert!((301..360).contains(&on_the_way.size.w), "{on_the_way:?}");
+    assert!(!change(&mut t, 7000));
+    let frame = Rectangle::new(to, (360, 240).into());
+    assert_at(follows(&mut t, "maximized"), frame);
+
+    // A workspace switch takes both along, to the pixel.
+    let motion = tuna_shell_control::MotionPolicy::default();
+    let row = crate::workspace_slide::SlidePath {
+        output: (1280, 800),
+        axis: crate::workspace_slide::Axis::Horizontal,
+    };
+    let observe = |t: &mut Stash, at: Duration| {
+        let active = t.s.manager.model().active_workspace();
+        let workspaces = t.s.manager.model().workspaces().to_vec();
+        t.s.manager
+            .workspace_slide_mut()
+            .observe(active, &workspaces, row, motion, false, at);
+    };
+    observe(&mut t, Duration::from_secs(10));
+    assert!(t.s.manager.switch_relative(&mut t.s.comp.state, 1));
+    observe(&mut t, Duration::from_secs(10));
+    assert!(t
+        .s
+        .manager
+        .workspace_slide_mut()
+        .step(Duration::from_millis(10_050)));
+    let dx = t.s.manager.slide_offset(id).x;
+    assert!(dx < 0);
+    let slid = Rectangle::new((frame.loc.x + dx, frame.loc.y).into(), frame.size);
+    assert_eq!(follows(&mut t, "sliding"), slid);
+}
+
+/// Hide from Screen Sharing (#1725): a capture draws neither the marked
+/// window nor its dialog, in the scene, the overview, the window switcher
+/// or their close effects. The screen draws all of them.
+#[cfg(feature = "drm")]
+#[test]
+fn a_window_hidden_from_captures_is_left_out_of_every_scene_but_the_screens() {
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    let base = s.app.globals.xdg_base.clone().unwrap();
+    // A window, its dialog, and another window.
+    let mut windows: Vec<(WlSurface, XdgSurface, XdgToplevel, u64)> = Vec::new();
+    for index in 0..3 {
+        let surface = s.app.surface();
+        let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+        let toplevel = xdg.get_toplevel(&s.app.qh, ());
+        if index == 1 {
+            toplevel.set_parent(Some(&windows[0].2));
+        }
+        surface.commit();
+        let before = s.app.globals.configures;
+        s.pump(|s| s.app.globals.configures > before);
+        s.app.fill(&surface, 200, 100, [200, 160, 120, 255]);
+        s.roundtrip();
+        let server = s.app.server_surface(&s.comp, &surface);
+        let id = s
+            .manager
+            .window_ids()
+            .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+            .unwrap();
+        windows.push((surface, xdg, toplevel, id));
+    }
+    let [marked, dialog, other] = [0, 1, 2].map(|i: usize| windows[i].3);
+    let policy = tuna_shell_control::WorkspacePolicy {
+        capture_exclusion: true,
+        ..Default::default()
+    };
+    s.manager.apply_workspace_policy(&mut s.comp.state, policy);
+    let toggle = tuna_shell_control::WindowAction::ToggleCaptureExclusion;
+    assert!(s.manager.window_action(&mut s.comp.state, marked, toggle));
+
+    let view = View {
+        offset: (0, 0),
+        scale: 1.0,
+    };
+    let rect = Rectangle::new((0, 0).into(), (32, 24).into());
+    let layout = crate::overview::OverviewLayout {
+        previews: [marked, dialog, other]
+            .map(|id| crate::overview::Preview {
+                id,
+                rect,
+                exact: rect.to_f64(),
+                scale: 0.5,
+                active: true,
+                alpha: 1.0,
+                clip: None,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let thumbnails = [marked, dialog, other].map(|window| tuna_shell_control::SwitcherThumbnail {
+        window,
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 24,
+        opacity: 255,
+    });
+    // The scene's windows; how many clones and close effects are drawn.
+    let shown = |s: &Session, renderer: &mut GlesRenderer, excluded: &HashSet<u64>| {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let scene = scene_elements(
+            renderer,
+            &s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &s.comp.state,
+            view,
+            true,
+            None,
+            None,
+            None,
+            Ghosts::Drawn,
+            excluded,
+        );
+        let mut ids: Vec<u64> = scene.owners.iter().copied().flatten().collect();
+        ids.sort_unstable();
+        let switcher = switcher_elements(
+            renderer,
+            &mut mipmaps,
+            &s.comp.state,
+            &s.manager,
+            view,
+            &thumbnails,
+            excluded,
+        );
+        let previews = preview_elements(
+            renderer,
+            &mut mipmaps,
+            &s.manager,
+            view,
+            Some(&layout),
+            excluded,
+        );
+        (ids, switcher.len(), previews.len(), scene.snapshots.len())
+    };
+    let step = |s: &mut Session, renderer: &mut GlesRenderer, at: u64| {
+        crate::window_lifecycle::step_frame(
+            &mut s.manager,
+            renderer,
+            &s.comp.state,
+            Duration::from_millis(at),
+            Default::default(),
+            true,
+            crate::minimize::TargetContext {
+                right_to_left: false,
+                dash_visible: false,
+            },
+        );
+    };
+    step(&mut s, &mut renderer, 0);
+    step(&mut s, &mut renderer, 1000);
+    let screen = HashSet::new();
+    let capture = s.manager.capture_excluded();
+    assert_eq!(
+        shown(&s, &mut renderer, &screen),
+        (vec![marked, dialog, other], 3, 3, 0)
+    );
+    assert_eq!(shown(&s, &mut renderer, &capture), (vec![other], 1, 1, 0));
+
+    // Closed, the dialog and then the window (which ends its dialog's effect)
+    // fade out on the screen, and are in no capture.
+    for (index, at) in [(1, 1010), (0, 1020)] {
+        let (surface, xdg, toplevel, _) = windows.remove(index);
+        toplevel.destroy();
+        xdg.destroy();
+        surface.destroy();
+        s.roundtrip();
+        s.manager.reconcile(&mut s.comp.state);
+        step(&mut s, &mut renderer, at);
+        let capture = s.manager.capture_excluded();
+        let (_, _, _, on_screen) = shown(&s, &mut renderer, &screen);
+        assert_eq!(on_screen, 1);
+        assert_eq!(shown(&s, &mut renderer, &capture), (vec![other], 1, 1, 0));
+    }
+}
+
+/// Mutter paints a surface's background blur inside the surface actor's own
+/// paint (meta-surface-content.c), so the window clones blur too, their
+/// region and radius scaled with them: the overview's previews and the
+/// Alt+Tab switcher's thumbnails.
+#[cfg(feature = "drm")]
+#[test]
+fn window_clones_blur_what_is_behind_their_blur_region() {
+    use smithay::backend::{
+        allocator::Fourcc,
+        renderer::{gles::GlesTexture, Bind, ExportMem, Offscreen, Renderer},
+    };
+    const W: i32 = 160;
+    const H: i32 = 96;
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let mut s = Session::new();
+    let surface = s.app.surface();
+    let base = s.app.globals.xdg_base.clone().unwrap();
+    let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+    let _toplevel = xdg.get_toplevel(&s.app.qh, ());
+    surface.commit();
+    s.pump(|s| s.app.globals.configures >= 1);
+    let server = s.app.server_surface(&s.comp, &surface);
+    let id = s
+        .manager
+        .window_ids()
+        .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+        .unwrap();
+    let size = s.manager.geometry(id).unwrap().size;
+    // A clear window: all that shows in its clone is the blur.
+    s.app.fill(&surface, size.w, size.h, [0; 4]);
+    s.roundtrip();
+    let effects = &mut s.comp.state.protocols.background_effects;
+    effects.set_blur_supported(true);
+    let manager = s.app.globals.effects.clone().unwrap();
+    let effect = manager.get_background_effect(&surface, &s.app.qh, ());
+    let compositor = s.app.globals.compositor.clone().unwrap();
+
+    let view = View {
+        offset: (0, 0),
+        scale: 1.0,
+    };
+    let slot = Rectangle::new((16, 16).into(), (64, 48).into());
+    let preview = |clip| crate::overview::OverviewLayout {
+        previews: vec![crate::overview::Preview {
+            id,
+            rect: slot,
+            exact: slot.to_f64(),
+            scale: 64.0 / f64::from(size.w),
+            active: false,
+            alpha: 1.0,
+            clip,
+        }],
+        ..Default::default()
+    };
+    // One-pixel white stripes on black, under the clones.
+    let stripes = [(
+        Color32F::new(1.0, 1.0, 1.0, 1.0),
+        (0..W / 2)
+            .map(|x| Rectangle::new((2 * x, 0).into(), (1, H).into()))
+            .collect::<Vec<_>>(),
+    )];
+    // The mean step between neighbouring pixels of row `y` over `x`:
+    // about 255 across sharp stripes, near 0 where they are blurred.
+    let step = |pixels: &[u8], x: std::ops::Range<i32>, y: i32| {
+        let red = |x: i32| i32::from(pixels[((y * W + x) * 4) as usize]);
+        let count = x.len() as i32;
+        x.map(|x| (red(x + 1) - red(x)).abs()).sum::<i32>() / count
+    };
+    let mut draw =
+        |s: &Session, layout: Option<&crate::overview::OverviewLayout>, thumbnails: &[_]| {
+            let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+            let mut scene = scene_elements(
+                &mut renderer,
+                &s.manager,
+                &mut mipmaps,
+                &Default::default(),
+                &s.comp.state,
+                view,
+                true,
+                // The overview's scene has no windows of its own.
+                Some(&Default::default()),
+                None,
+                None,
+                Ghosts::Omitted,
+                &HashSet::new(),
+            );
+            scene.top = switcher_elements(
+                &mut renderer,
+                &mut mipmaps,
+                &s.comp.state,
+                &s.manager,
+                view,
+                thumbnails,
+                &HashSet::new(),
+            );
+            let previews = preview_elements(
+                &mut renderer,
+                &mut mipmaps,
+                &s.manager,
+                view,
+                layout,
+                &HashSet::new(),
+            );
+            scene.blur_clones(&s.comp.state, &previews, view.scale);
+            let output = Rectangle::from_size((W, H).into());
+            let mut texture: GlesTexture = renderer
+                .create_buffer(Fourcc::Abgr8888, (W, H).into())
+                .unwrap();
+            let mut target = renderer.bind(&mut texture).unwrap();
+            let mut frame = renderer
+                .render(&mut target, output.size, Transform::Normal)
+                .unwrap();
+            draw_scene(
+                &mut frame,
+                Color32F::BLACK,
+                &[],
+                &scene,
+                Target {
+                    output,
+                    damage: &[output],
+                    scale: 1.0,
+                    blank_alpha: 0.0,
+                    tint: None,
+                    colors: &Default::default(),
+                    opaque: false,
+                },
+                &stripes,
+                &previews,
+            )
+            .unwrap();
+            let _ = frame.finish().unwrap();
+            let mapping = renderer
+                .copy_framebuffer(
+                    &target,
+                    Rectangle::from_size((W, H).into()),
+                    Fourcc::Abgr8888,
+                )
+                .unwrap();
+            let pixels = renderer.map_texture(&mapping).unwrap().to_vec();
+            // What a change under one pixel of the clone repaints.
+            let damage =
+                scene.blur_damage(vec![Rectangle::new((40, 40).into(), (1, 1).into())], output);
+            (pixels, scene.blurs_live(), damage)
+        };
+    let commit_region = |s: &mut Session, rect: Option<(i32, i32, i32, i32)>| {
+        let region = rect.map(|(x, y, w, h)| {
+            let region = compositor.create_region(&s.app.qh, ());
+            region.add(x, y, w, h);
+            region
+        });
+        effect.set_blur_region(region.as_ref());
+        surface.commit();
+        s.roundtrip();
+    };
+    let inside = 20..76;
+    let beside = 100..150;
+
+    // No region: a sharp clone, and nothing extra to draw or repaint.
+    let layout = preview(None);
+    let (pixels, live, damage) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, inside.clone(), 40) > 128);
+    assert!(!live);
+    assert_eq!(damage.len(), 1);
+
+    commit_region(&mut s, Some((0, 0, size.w, size.h)));
+    let (pixels, live, damage) = draw(&s, Some(&layout), &[]);
+    assert!(
+        step(&pixels, inside.clone(), 40) < 16,
+        "preview not blurred: {}",
+        step(&pixels, inside.clone(), 40)
+    );
+    // Outside the preview the stripes stay sharp.
+    assert!(step(&pixels, beside.clone(), 40) > 128);
+    assert!(step(&pixels, inside.clone(), 8) > 128);
+    assert!(step(&pixels, inside.clone(), 72) > 128);
+    // A change beneath repaints all the blur samples.
+    assert!(live);
+    assert!(
+        damage.iter().any(|d| d.contains_rect(slot_physical(slot))),
+        "{damage:?}"
+    );
+
+    // The region is mapped into the scaled clone: the left half alone.
+    commit_region(&mut s, Some((0, 0, size.w / 2, size.h)));
+    let (pixels, ..) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, 20..44, 40) < 16);
+    assert!(step(&pixels, 52..76, 40) > 128);
+
+    // A clipped clone blurs nothing past its clip.
+    commit_region(&mut s, Some((0, 0, size.w, size.h)));
+    let clipped = preview(Some(Rectangle::new((0, 0).into(), (48, H).into())));
+    let (pixels, ..) = draw(&s, Some(&clipped), &[]);
+    assert!(step(&pixels, 20..44, 40) < 16);
+    assert!(step(&pixels, 52..76, 40) > 128);
+
+    // The switcher's thumbnail.
+    let thumbnails = [tuna_shell_control::SwitcherThumbnail {
+        window: id,
+        x: 16,
+        y: 16,
+        width: 64,
+        height: 48,
+        opacity: 255,
+    }];
+    let at = switcher_previews(&s.manager, &thumbnails)[0].rect;
+    let row = at.loc.y + at.size.h / 2;
+    let (pixels, ..) = draw(&s, None, &thumbnails);
+    let within = at.loc.x + 4..at.loc.x + at.size.w - 4;
+    assert!(
+        step(&pixels, within.clone(), row) < 16,
+        "thumbnail not blurred"
+    );
+    assert!(step(&pixels, beside.clone(), row) > 128);
+
+    // Region removed: sharp again.
+    commit_region(&mut s, None);
+    let (pixels, live, _) = draw(&s, Some(&layout), &thumbnails);
+    assert!(step(&pixels, inside.clone(), 40) > 128);
+    assert!(!live);
+
+    // The window blurred behind as a whole (Blur my Shell's applications):
+    // its preview stays sharp until `blur-on-overview`, the default.
+    let whole = vec![(server.clone(), vec![Rectangle::from_size(size)])];
+    let effects = |s: &mut Session, windows: &[_], overview| {
+        let effects = &mut s.comp.state.protocols.background_effects;
+        effects.set_blurred_windows(windows.to_vec());
+        effects.set_overview_windows(overview);
+    };
+    effects(&mut s, &whole, false);
+    let (pixels, live, damage) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, inside.clone(), 40) > 128);
+    assert!(!live);
+    assert_eq!(damage.len(), 1);
+    // Turned on live: blurred in the preview alone, not the thumbnail.
+    effects(&mut s, &whole, true);
+    let (pixels, live, _) = draw(&s, Some(&layout), &[]);
+    assert!(
+        step(&pixels, inside.clone(), 40) < 16,
+        "preview of a whole-window blur not blurred: {}",
+        step(&pixels, inside.clone(), 40)
+    );
+    assert!(step(&pixels, beside.clone(), 40) > 128);
+    assert!(live);
+    let (pixels, ..) = draw(&s, None, &thumbnails);
+    assert!(step(&pixels, within, row) > 128, "thumbnail changed");
+    // The client's own region wins: blurred there once, nowhere else.
+    commit_region(&mut s, Some((0, 0, size.w / 2, size.h)));
+    let (pixels, ..) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, 20..44, 40) < 16);
+    assert!(step(&pixels, 52..76, 40) > 128);
+    commit_region(&mut s, None);
+    // A window the policy does not list is not among them.
+    effects(&mut s, &[], true);
+    let (pixels, live, _) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, inside.clone(), 40) > 128);
+    assert!(!live);
+    // Turned off live.
+    effects(&mut s, &whole, false);
+    let (pixels, live, _) = draw(&s, Some(&layout), &[]);
+    assert!(step(&pixels, inside, 40) > 128);
+    assert!(!live);
+}
+
+#[cfg(feature = "drm")]
+fn slot_physical(slot: Rectangle<i32, Logical>) -> Rectangle<i32, smithay::utils::Physical> {
+    Rectangle::new(
+        (slot.loc.x, slot.loc.y).into(),
+        (slot.size.w, slot.size.h).into(),
+    )
+}
+
+/// Scroll mode with a second output to the right of the primary and three
+/// columns, the view on the first, so that the third reaches past the
+/// primary's right edge. `None` without surfaceless EGL.
+#[cfg(feature = "drm")]
+fn overflowing_strip() -> Option<Stash> {
+    let renderer = headless_renderer()?;
+    let mut s = Session::new();
+    s.comp.state.add_output("tuna-0", None, 1280, 800);
+    s.comp.state.add_output("secondary", None, 1024, 768);
+    s.comp.state.set_output_location("secondary", (1280, 0));
+    s.manager.set_scroll(&mut s.comp.state, true);
+    let mut t = Stash {
+        renderer,
+        s,
+        front: 0,
+        stashed: 0,
+        clients: Vec::new(),
+    };
+    for _ in 0..3 {
+        t.open_sized(600, 400);
+    }
+    let first = t.clients[0].0;
+    assert!(t.s.manager.focus(&mut t.s.comp.state, Some(first)));
+    t.s.manager.reconcile(&mut t.s.comp.state);
+    for _ in 0..400 {
+        if !t.s.manager.step_strip_view(0.016) && !t.s.manager.strip_animating() {
+            break;
+        }
+    }
+    // Their map effects are over.
+    t.step(0);
+    t.step(1000);
+    Some(t)
+}
+
+/// Where the size-change and closing snapshots are drawn on the output at
+/// the origin.
+#[cfg(feature = "drm")]
+fn snapshots_drawn(t: &mut Stash) -> Vec<Rectangle<i32, smithay::utils::Physical>> {
+    let scene = scene_elements(
+        &mut t.renderer,
+        &t.s.manager,
+        &mut Default::default(),
+        &Default::default(),
+        &t.s.comp.state,
+        View {
+            offset: (0, 0),
+            scale: 1.0,
+        },
+        true,
+        None,
+        None,
+        None,
+        Ghosts::Drawn,
+        &HashSet::new(),
+    );
+    scene
+        .snapshots
+        .iter()
+        .map(|(_, element, _)| element.geometry(1.0.into()))
+        .collect()
+}
+
+/// ADR 0019 slice 2: a closing strip window's ghost stays on the strip's
+/// output.
+#[cfg(feature = "drm")]
+#[test]
+fn a_closing_strip_windows_ghost_stays_off_the_neighbouring_output() {
+    let Some(mut t) = overflowing_strip() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let third = t.s.manager.geometry(t.clients[2].0).unwrap();
+    assert!(third.loc.x + third.size.w > 1280, "{third:?}");
+    let (_, surface, xdg, toplevel) = t.clients.pop().unwrap();
+    toplevel.destroy();
+    xdg.destroy();
+    surface.destroy();
+    t.s.roundtrip();
+    t.step(1001);
+    assert_eq!(t.s.manager.window_lifecycle().ghosts().count(), 1);
+    let drawn = snapshots_drawn(&mut t);
+    assert!(
+        drawn.iter().all(|r| r.loc.x + r.size.w <= 1280),
+        "{drawn:?}"
+    );
+}
+
+/// ADR 0019 slice 2: a strip window's size-change snapshot is cut to the
+/// strip's output.
+#[cfg(feature = "drm")]
+#[test]
+fn a_strip_size_change_snapshot_is_cut_to_the_strips_output() {
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::Offscreen;
+    let Some(mut t) = overflowing_strip() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    let third = t.clients[2].0;
+    // An old frame straddling the primary's right edge.
+    let from = Rectangle::new((1180, 100).into(), (200, 100).into());
+    let texture = t
+        .renderer
+        .create_buffer(Fourcc::Abgr8888, (200, 100).into())
+        .unwrap();
+    t.s.manager.size_changes_mut().begin(
+        third,
+        from,
+        from,
+        from.size,
+        crate::size_change::Snapshot {
+            texture,
+            id: Id::new(),
+        },
+        Duration::from_millis(1000),
+    );
+    assert_eq!(
+        snapshots_drawn(&mut t),
+        [Rectangle::new((1180, 100).into(), (100, 100).into())]
+    );
 }

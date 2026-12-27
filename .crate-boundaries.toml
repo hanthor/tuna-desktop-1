@@ -36,7 +36,8 @@ x11 = ["x11", "x11-*", "x11rb", "x11rb-*", "xcb", "xcb-*", "as-raw-xcb-connectio
 workspace = ["tuna-*"]
 # Binaries other crates must not link: they run as their own processes.
 processes = ["tuna-compositor", "tuna-shell-gtk", "tuna-greeter", "tuna-x11-frames", "tuna-wallpaper-svg",
-             "tuna-identityd"]
+             "tuna-identityd", "tuna-mcp", "tuna-crash-agent", "tuna-portal-accounts",
+             "tuna-clouddrive", "tuna-assist-app"]
 
 # --- Domain records --------------------------------------------------------
 
@@ -71,6 +72,52 @@ features = "default"
 forbid = ["@glib"]
 reason = """GSettings reading is the opt-in `gio` feature for the GTK frontends; the compositor
 reads the session file without GIO."""
+
+[[rule]]
+name = "portal-accounts"
+crates = ["tuna-portal-accounts"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@wire", "@media", "@kms", "@x11"]
+reason = """The Accounts portal answers Flatpak apps over D-Bus (#1548); consent UI and the
+permission store sit behind traits, so the core links no toolkit, compositor or wire protocol."""
+
+[[rule]]
+name = "cloud-drive"
+crates = ["tuna-clouddrive"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@wire", "@media", "@kms", "@x11"]
+reason = """The cloud drive service (#1977, ADR 0020) speaks to the shell and apps only over D-Bus and
+to a storage service only through its Engine trait, so it links no toolkit, compositor, wire protocol
+or other workspace crate."""
+
+[[rule]]
+name = "remote-assist"
+crates = ["tuna-assist"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+reason = """The attended-help library (#1825, ADR 0022, ADR 0023) only keeps an invitation's life
+cycle and runs its pairing handshake over byte messages: transport stays with a later service, consent and capture stay with the portal and the compositor, and a later split into its own
+repository must stay a file move, so it links no toolkit, IPC, media or other workspace crate."""
+
+[[rule]]
+name = "remote-assist-transport"
+crates = ["tuna-assisted"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+allow = ["tuna-assist", "postcard", "zbus", "zbus_*", "zvariant", "zvariant_*",
+         "glib", "glib-sys", "glib-macros", "gobject-sys", "gio-sys"]
+reason = """The attended-help LAN transport and service (#1825, ADR 0023 steps 3a to 3b-ii) runs
+tuna-assist's handshake over QUIC, serves org.tunaos.Assist1 and asks tuna-identityd for the
+identity signature, both through zbus. It encodes video with GStreamer, so it links GLib's core
+(ADR 0028 step 4b-i), but no other workspace crate, toolkit, the gio crate (glib itself links gio-sys) or PipeWire library, so consent
+and capture stay with the portal and the compositor.
+postcard is iroh's own encoding (iroh-relay), not the control protocol: tuna-shell-control stays
+forbidden."""
+
+[[rule]]
+name = "remote-assist-app"
+crates = ["tuna-assist-app"]
+forbid = ["@workspace", "@compositor-stack", "@wire", "@media", "@kms"]
+reason = """The host's app for attended help (#1825, ADR 0028 step 5a) is a GTK/libadwaita client
+of org.tunaos.Assist1 and nothing else: it links no other workspace crate, so it cannot reach the
+pairing, the session or the screen except through the service. It decodes the helper's video with
+GStreamer (ADR 0028 step 6b)."""
 
 # --- Wire protocol ----------------------------------------------------------
 
@@ -133,6 +180,13 @@ bridge and the GTK shell's panel (#751); it links GIO for the wire types and no 
 toolkit, shell or control protocol, so neither consumer reaches IBus through the legacy shell
 host."""
 
+[[rule]]
+name = "print-client"
+crates = ["tuna-ipp"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+reason = """The CUPS client (#1435) decodes IPP and HTTP from a peer $CUPS_SERVER can name, so the
+fuzzer links it: std and libc only, with the tile and menu left in the GTK shell."""
+
 # --- Decoders ----------------------------------------------------------------
 
 [[rule]]
@@ -161,6 +215,16 @@ forbid = ["@gtk", "@pixbuf", "tuna-shell-host", "tuna-auth-prompt", "tuna-osk", 
 reason = """The compositor stays authoritative while the shell is slow or gone (ADR 0003): shells,
 the greeter and the frames client are separate processes reached over the control protocol,
 and GTK, GdkPixbuf and Pango never load in it (ADR 0006)."""
+
+# --- Shell services -----------------------------------------------------------
+
+[[rule]]
+name = "shell-agents"
+crates = ["tuna-shell-agents"]
+forbid = ["@workspace", "@wayland", "@gtk", "rune", "rune-*", "@wire", "@media", "@kms", "@x11"]
+reason = """The service side of the requests a shell answers (ADR 0024) is shared by the GTK shell
+and Runa: GLib and GIO, never GTK, Rune or Wayland, and no other workspace crate, so each shell
+only draws."""
 
 # --- Extension API ------------------------------------------------------------
 
@@ -221,6 +285,43 @@ org.tunaos.Identity1) and the Matrix client-server API (HTTPS to the account's h
 no display server, toolkit, GLib, control protocol or other workspace crate, so a shell or compositor
 change never reaches the process that holds the keys."""
 
+[[rule]]
+name = "agent-tools"
+crates = ["tuna-mcp"]
+forbid = ["@workspace", "@wayland", "@gtk", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+allow = ["tuna-extension"]
+reason = """The coding-agent MCP server (#1914) changes the desktop only as a user would: GSettings
+through GIO and the extension manifests through the extension API's discovery. It links no display
+server, toolkit, control protocol or D-Bus stack, so an agent's tool call can never reach the
+compositor or the shell except through the settings they already watch."""
+
+[[rule]]
+name = "input-method-engine"
+crates = ["tuna-dictation"]
+forbid = ["@workspace", "@wayland", "@gtk", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11", "@processes"]
+allow = ["tuna-ibus"]
+reason = """The dictation engine (#1915) is an IBus engine process ibus-daemon starts: it speaks
+IBus's D-Bus through GIO (and the shared IBus wire values in tuna-ibus), records through a
+pw-record child rather than linking PipeWire, and sends audio over HTTP. It links no display
+server, toolkit, shell, control protocol or other workspace crate."""
+
+[[rule]]
+name = "agent-registry"
+crates = ["tuna-agent"]
+forbid = ["@workspace", "@wayland", "@gtk", "@glib", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+reason = """The default coding agent's registry, terminal resolution and launch argv (#1912) are
+shared by the shell and the crash service and must stay std-only: callers read GSettings and
+spawn, so neither drags the other's toolkit or IPC stack in."""
+
+[[rule]]
+name = "crash-agent-service"
+crates = ["tuna-crash-agent"]
+forbid = ["@workspace", "@wayland", "@gtk", "@pixbuf", "@dbus", "@wire", "@media", "@kms", "@x11"]
+allow = ["tuna-agent"]
+reason = """The crash-to-agent service (#1913) is a session process that reads GSettings, follows
+the journal and talks to org.freedesktop.Notifications through GIO; it links the agent registry
+and no display server, toolkit, zbus, control protocol or other workspace crate."""
+
 # --- Processes are leaves -----------------------------------------------------------
 
 [[rule]]
@@ -229,7 +330,10 @@ crates = ["tuna-output", "tuna-background", "tuna-magnifier", "tuna-shell-contro
           "tuna-auth-prompt", "tuna-backlight", "tuna-gdm", "tuna-ibus", "tuna-wallpaper",
           "tuna-wallpaper-svg", "tuna-compositor", "tuna-shell-host", "tuna-shell-gtk",
           "tuna-greeter", "tuna-osk", "tuna-x11-frames", "tuna-extension", "tuna-extension-ports",
-          "tuna-identityd"]
+          "tuna-identityd", "tuna-mcp", "tuna-dictation", "tuna-agent", "tuna-crash-agent",
+          "tuna-portal-accounts", "tuna-clouddrive", "tuna-assist", "tuna-assisted", "tuna-assist-app",
+          "tuna-ipp",
+          "tuna-shell-agents"]
 forbid = ["@processes"]
 reason = """The compositor, the shells, the greeter, the frames client and the SVG decoder run as
 their own processes (ADR 0003, ADR 0006); no crate links another's binary crate."""

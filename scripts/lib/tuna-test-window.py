@@ -10,8 +10,14 @@ TUNA_TEST_POPOVER=1 the popover opens by itself once the window shows
 (parity captures cannot rely on headless input). TUNA_TEST_SIZE=WxH
 replaces the 640x420 default size, and TUNA_TEST_APP_ID the app id
 (tuna-test-<lowercased TITLE>); TUNA_TEST_FIXED=1 makes that size
-fixed (not resizable). TUNA_TEST_SCROLL_LOG=FILE appends
-"scroll DX DY" for every scroll the window receives. With TUNA_TEST_DRAG=LOG
+fixed (not resizable). TUNA_TEST_SOLID_BACKGROUND=1 leaves the list out,
+so COLOR fills everything below the header bar; TUNA_TEST_NO_HEADER=1 leaves
+the header bar out too. TUNA_TEST_LIST_HEIGHT=N
+replaces the list's 150px minimum height, for a window that must shrink
+further than that allows. TUNA_TEST_SCROLL_LOG=FILE appends
+"scroll DX DY" for every scroll the window receives.
+TUNA_TEST_CLICK_LOG=FILE appends "click" for every button press it
+receives. With TUNA_TEST_DRAG=LOG
 the big label starts a real GTK drag of its text and takes a drop of it,
 each step (drag-begin, drag-end, drag-cancel, drop) appended to LOG.
 TUNA_TEST_REQUESTS=FILE polls FILE for {"generation": N, "request": R}
@@ -20,7 +26,9 @@ unfullscreen, maximize, unmaximize or present (gtk_window_present: a
 window already shown asks for focus through xdg-activation with a token
 GTK mints itself, from its focused surface if it has one). R is also
 alert (a modal "Save changes?" Gtk.AlertDialog) or chooser (a modal file
-chooser), each a separate toplevel transient for the window. Clipboard
+chooser), each a separate toplevel transient for the window, or
+report-fullscreen (whether GTK was told it is fullscreen, "true" or
+"false", written to the request's "out" file). Clipboard
 requests (G-CLIPBOARD-PERSIST) use the real Gdk.Clipboard: copy-text
 (field "value"), copy-image (a solid 37x23 texture), paste-text and
 paste-image (the result, "text:<value>" or "image:<w>x<h>" or "empty",
@@ -103,6 +111,10 @@ def run_request(win, loop, data, request_path):
     if kind in window_actions:
         window_actions[kind]()
         ack()
+    elif kind == "report-fullscreen":
+        Path(data["out"] + ".tmp").write_text("true" if win.is_fullscreen() else "false")
+        os.replace(data["out"] + ".tmp", data["out"])
+        ack()
     elif kind == "quit":
         ack()
         win.close()
@@ -160,6 +172,9 @@ def build(loop):
         win.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    solid = os.environ.get("TUNA_TEST_SOLID_BACKGROUND") == "1"
+    if solid:
+        box.add_css_class("tuna-test")
     header = Adw.HeaderBar()
     menu = Gtk.MenuButton(icon_name="open-menu-symbolic")
     menu.update_property([Gtk.AccessibleProperty.LABEL], ["Main Menu"])
@@ -167,7 +182,8 @@ def build(loop):
     pop.set_child(Gtk.Label(label="Popover content"))
     menu.set_popover(pop)
     header.pack_end(menu)
-    box.append(header)
+    if os.environ.get("TUNA_TEST_NO_HEADER") != "1":
+        box.append(header)
     label = Gtk.Label(label=TITLE)
     label.add_css_class("title-1")
     label.add_css_class("tuna-test")
@@ -187,12 +203,15 @@ def build(loop):
         target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
         target.connect("drop", lambda _t, value, _x, _y: note(f"drop {value}") or True)
         label.add_controller(target)
-    rows = Gtk.ListBox()
-    for i in range(60):
-        rows.append(Gtk.Label(label=f"Row {i}"))
-    scroller = Gtk.ScrolledWindow(min_content_height=150)
-    scroller.set_child(rows)
-    box.append(scroller)
+    if not solid:
+        # The list paints its own background over the window's color.
+        rows = Gtk.ListBox()
+        for i in range(60):
+            rows.append(Gtk.Label(label=f"Row {i}"))
+        scroller = Gtk.ScrolledWindow(
+            min_content_height=int(os.environ.get("TUNA_TEST_LIST_HEIGHT", "150")))
+        scroller.set_child(rows)
+        box.append(scroller)
     if os.environ.get("TUNA_TEST_BOUNDS_MARKER") == "1":
         # Actual bottom-edge pixels for the scale workarea proof, not a crop.
         marker = Gtk.Box()
@@ -218,6 +237,16 @@ def build(loop):
 
         scrolls.connect("scroll", scrolled)
         win.add_controller(scrolls)
+    if click_log := os.environ.get("TUNA_TEST_CLICK_LOG"):
+        clicks = Gtk.GestureClick(button=0)
+        clicks.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def clicked(*_):
+            with open(click_log, "a") as log:
+                log.write("click\n")
+
+        clicks.connect("pressed", clicked)
+        win.add_controller(clicks)
     win.present()
     if request_path := os.environ.get("TUNA_TEST_REQUESTS"):
         handled = [-1]

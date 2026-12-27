@@ -26,14 +26,7 @@ const LEVEL_HEIGHT: f64 = 6.0;
 /// `-barlevel-overdrive-separator-width`.
 const SEPARATOR_WIDTH: f64 = 3.0;
 
-/// One ShowOSD request, as GNOME's shellDBus.js unpacks it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct OsdRequest {
-    pub icon: Option<String>,
-    pub label: Option<String>,
-    pub level: Option<f64>,
-    pub max_level: Option<f64>,
-}
+pub use crate::shell_dbus::OsdRequest;
 
 /// Identity of one accepted OSD display; retained tokens cannot alias a later
 /// display or a different OSD instance, even after timers expire.
@@ -423,6 +416,8 @@ mod gtk_countdown_tests {
             drop_notice_actions: Rc::new(|_| {}),
             break_action: Rc::new(|_| {}),
             effect_hook: Rc::new(|_, _| false),
+            parental_lock: Rc::new(|_| false),
+            parental_shield: Rc::new(|_| {}),
         };
         let mut effect = EffectState::default();
         let mut countdown = None;

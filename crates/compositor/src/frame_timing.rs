@@ -18,6 +18,8 @@
 //!   cycle whose next presentation reaches its timestamp. A timestamp
 //!   with tv_nsec of a second or more is an invalid_timestamp error, as
 //!   the protocol and Mutter (meta-wayland-commit-timing.c) have it.
+//!   With variable refresh rate no refresh is waited for: the update is
+//!   applied at its timestamp ([`Varying`], #2659).
 //!
 //! Smithay 0.7 places the blockers (managed mode); this module releases
 //! them and lets the blocked transactions apply.
@@ -37,14 +39,15 @@ use smithay::{
             presentation_time::server::wp_presentation_feedback,
         },
         wayland_server::{
-            protocol::wl_surface::WlSurface, Client, DataInit, Dispatch, DisplayHandle, Resource,
-            Weak,
+            backend::ObjectId,
+            protocol::{wl_callback::WlCallback, wl_surface::WlSurface},
+            Client, DataInit, Dispatch, DisplayHandle, Resource, Weak,
         },
     },
     utils::{Clock, Monotonic, Time},
     wayland::{
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
-        compositor::{with_surface_tree_downward, CompositorHandler, TraversalAction},
+        compositor::{with_surface_tree_downward, CompositorHandler, SurfaceData, TraversalAction},
         fifo::{FifoBarrierCachedState, FifoManagerState},
         presentation::{PresentationState, Refresh},
         seat::WaylandFocus,
@@ -86,18 +89,86 @@ pub fn refresh_of(output: &Output) -> Duration {
         .unwrap_or(DEFAULT_REFRESH)
 }
 
+/// The refresh reported with a frame that flipped. `refresh` is the mode's
+/// interval; with variable refresh rate (`varies`, #2659) that is only the
+/// shortest one, which presentation-time reports as such (and as unknown to
+/// version 1 clients).
+pub fn flip_refresh(refresh: Duration, varies: bool) -> Refresh {
+    if varies {
+        Refresh::variable(refresh)
+    } else {
+        Refresh::fixed(refresh)
+    }
+}
+
+/// The outputs whose refresh interval varies now (#2659), as they pace commit
+/// timers. Such an output shows an update as soon as it is released, so it
+/// repeats no frame to wait for one: the timer is released at its own
+/// deadline ([`next_commit_timer`], [`State::release_due_timers`]).
+#[derive(Debug, Default)]
+pub struct Varying {
+    /// The primary output is one. No fixed refresh then paces the surfaces
+    /// it does not show either.
+    pub primary: bool,
+    /// The roots these outputs show.
+    pub shown: Vec<WlSurface>,
+}
+
+impl Varying {
+    /// Whether `root`'s commit timers wait for their deadline instead of
+    /// the primary output's next refresh.
+    pub fn waits(&self, root: &WlSurface) -> bool {
+        self.primary || self.shown.contains(root)
+    }
+}
+
+/// When a surface's next commit timer falls due, on the presentation clock.
+fn timer_deadline(states: &SurfaceData) -> Option<Duration> {
+    states
+        .data_map
+        .get::<CommitTimerBarrierStateUserData>()
+        .and_then(|timers| timers.lock().unwrap().next_deadline())
+        .map(|due| Duration::from(Time::<Monotonic>::from(due)))
+}
+
+/// When the earliest commit timer of `roots` that waits for its deadline
+/// falls due, on the presentation clock.
+pub fn next_commit_timer(roots: &[WlSurface], varying: &Varying) -> Option<Duration> {
+    let earliest = std::cell::Cell::new(None::<Duration>);
+    for root in roots.iter().filter(|root| varying.waits(root)) {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| {
+                let due = timer_deadline(states);
+                let first = earliest.get().into_iter().chain(due).min();
+                earliest.set(first);
+            },
+            |_, _, _| true,
+        );
+    }
+    earliest.get()
+}
+
 /// Mutter's KMS presentation flags (meta-onscreen-native.c page flip
 /// handler, meta-wayland-presentation-time.c): a page flip is vsync'd
 /// and its completion reported by the hardware; the time is the
 /// kernel's vblank timestamp (hardware clock) when it gave one on
 /// CLOCK_MONOTONIC, else the compositor's clock at completion,
 /// without claiming a hardware clock.
+///
+/// An async flip (`tearing`, #2660) is no vsync'd one. The kernel stamps its
+/// event with the last vblank, before the flip, so the time is the
+/// compositor's clock at completion.
 pub fn flip_presentation(
     kernel_time: Option<Duration>,
     now: Time<Monotonic>,
+    tearing: bool,
 ) -> (Time<Monotonic>, wp_presentation_feedback::Kind) {
     use wp_presentation_feedback::Kind;
     match kernel_time {
+        _ if tearing => (now, Kind::HwCompletion),
         Some(time) => (
             Time::from(time),
             Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
@@ -121,17 +192,107 @@ pub fn take_feedback(roots: &[WlSurface], output: &Output) -> OutputPresentation
     feedback
 }
 
+/// Frame callbacks (`wl_surface.frame`) drained when an output queues a
+/// frame and delivered only when that frame's page flip completes, right
+/// after its presentation feedback (#1843).
+#[derive(Debug, Default)]
+pub struct OutputFrameCallbacks {
+    callbacks: Vec<WlCallback>,
+    traced: Vec<(WlSurface, ObjectId)>,
+}
+
+impl OutputFrameCallbacks {
+    /// Deliver every queued callback's `done` event at `time` (on
+    /// `CLOCK_MONOTONIC`), optionally recording `grid_trace` drain events.
+    pub fn send(mut self, state: &State, time: Time<Monotonic>) {
+        let before_send_us = if self.traced.is_empty() {
+            0
+        } else {
+            state.presentation_now().as_micros()
+        };
+        let ms = Duration::from(time).as_millis() as u32;
+        for callback in self.callbacks.drain(..) {
+            callback.done(ms);
+        }
+        if !self.traced.is_empty() {
+            let after_send_us = state.presentation_now().as_micros();
+            let traced = std::mem::take(&mut self.traced);
+            crate::grid_trace::record_callbacks_sent(state, &traced, before_send_us, after_send_us);
+        }
+    }
+}
+
+impl Drop for OutputFrameCallbacks {
+    fn drop(&mut self) {
+        if self.callbacks.is_empty() {
+            return;
+        }
+        let ms = Duration::from(Clock::<Monotonic>::new().now()).as_millis() as u32;
+        for callback in self.callbacks.drain(..) {
+            callback.done(ms);
+        }
+    }
+}
+
+/// Presentation feedback and frame callbacks attached to one queued DRM
+/// frame (`ScanoutSurface`), both emitted when the page flip completes.
+#[derive(Debug)]
+pub struct QueuedFlip {
+    /// Presentation feedback of the surfaces the queued frame drew.
+    pub feedback: OutputPresentationFeedback,
+    /// Frame callbacks of those surfaces, sent after `feedback.presented`.
+    pub callbacks: OutputFrameCallbacks,
+    /// Flipped without waiting for a vblank (#2660).
+    pub tearing: bool,
+}
+
+impl QueuedFlip {
+    /// Discard presentation feedback for a frame that will not scan out;
+    /// pending frame callbacks still receive `done` on drop so waiting
+    /// clients do not stall.
+    pub fn discarded(mut self) {
+        self.feedback.discarded();
+    }
+}
+
+/// Take the pending `wl_surface.frame` callbacks of every surface tree in
+/// `roots` without sending `done` yet: the caller delivers them once the
+/// queued frame's page flip completes.
+pub fn take_frame_callbacks(roots: &[WlSurface]) -> OutputFrameCallbacks {
+    use smithay::wayland::compositor::SurfaceAttributes;
+    let trace = crate::grid_trace::enabled();
+    let mut out = OutputFrameCallbacks::default();
+    for root in roots {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                for callback in attrs.current().frame_callbacks.drain(..) {
+                    if trace {
+                        out.traced.push((surface.clone(), callback.id()));
+                    }
+                    out.callbacks.push(callback);
+                }
+            },
+            |_, _, _| true,
+        );
+    }
+    out
+}
+
 /// An identical image can still owe a client a real refresh/presentation.
 /// Include callbacks, presentation, FIFO barriers and deferred commit timers.
 #[doc(hidden)]
 pub fn pending_frame_work(roots: &[WlSurface]) -> bool {
-    pending_work(roots, true, true, true)
+    pending_work(roots, true, true, true, true)
 }
 
 /// Whether any surface tree in `roots` asked for presentation feedback,
 /// which only a real page flip can answer.
 pub(crate) fn pending_presentation(roots: &[WlSurface]) -> bool {
-    pending_work(roots, false, true, false)
+    pending_work(roots, false, true, false, false)
 }
 
 /// What clients are owed by the outputs' next refreshes, which an output
@@ -150,6 +311,9 @@ pub struct RefreshWork<'a> {
     /// unchanged output must not repaint at the display rate while one
     /// waits (#503).
     pub throttled: &'a [WlSurface],
+    /// The outputs with variable refresh rate: a commit timer they pace
+    /// is owed no frame, due or not.
+    pub varying: &'a Varying,
 }
 
 impl RefreshWork<'_> {
@@ -164,16 +328,20 @@ impl RefreshWork<'_> {
     /// drawn. The `primary` output also owes what its page flip
     /// releases ([`State::refresh_cycle`] runs there): every root's FIFO
     /// barrier and commit timers, and the callbacks of roots no output
-    /// draws.
+    /// draws. A timer that waits for its deadline ([`Varying::waits`]) is
+    /// released without a flip.
     pub fn owed_by(&self, mine: &[WlSurface], primary: bool) -> bool {
         let paid = |root: &WlSurface| !self.throttled.contains(root);
-        mine.iter()
-            .any(|root| pending_work(std::slice::from_ref(root), paid(root), true, primary))
-            || primary
-                && self.roots.iter().any(|root| {
-                    let callbacks = paid(root) && !self.drawn.contains(root);
-                    pending_work(std::slice::from_ref(root), callbacks, false, true)
-                })
+        let timers = |root: &WlSurface| primary && !self.varying.waits(root);
+        mine.iter().any(|root| {
+            let root_only = std::slice::from_ref(root);
+            pending_work(root_only, paid(root), true, primary, timers(root))
+        }) || primary
+            && self.roots.iter().any(|root| {
+                let callbacks = paid(root) && !self.drawn.contains(root);
+                let root_only = std::slice::from_ref(root);
+                pending_work(root_only, callbacks, false, true, timers(root))
+            })
     }
 }
 
@@ -207,12 +375,14 @@ pub(crate) fn pending_callbacks(roots: &[WlSurface]) -> bool {
 }
 
 /// Whether `roots` hold unsent frame callbacks, presentation requests or
-/// (`include_pacing`) FIFO barriers and commit timers a refresh releases.
+/// FIFO barriers (`include_barriers`) and commit timers (`include_timers`) a
+/// refresh releases.
 fn pending_work(
     roots: &[WlSurface],
     include_callbacks: bool,
     include_presentation: bool,
-    include_pacing: bool,
+    include_barriers: bool,
+    include_timers: bool,
 ) -> bool {
     use smithay::wayland::compositor::SurfaceAttributes;
     use smithay::wayland::presentation::PresentationFeedbackCachedState;
@@ -237,19 +407,14 @@ fn pending_work(
                             .current()
                             .callbacks
                             .is_empty())
-                    || include_pacing
-                        && (states
+                    || (include_barriers
+                        && states
                             .cached_state
                             .get::<FifoBarrierCachedState>()
                             .current()
                             .barrier
-                            .is_some()
-                            || states
-                                .data_map
-                                .get::<CommitTimerBarrierStateUserData>()
-                                .is_some_and(|timers| {
-                                    timers.lock().unwrap().next_deadline().is_some()
-                                }));
+                            .is_some())
+                    || (include_timers && timer_deadline(states).is_some());
             },
             |_, _, _| true,
         );
@@ -307,7 +472,7 @@ pub fn drawn_roots(
     }
     let mut roots = Vec::new();
     let mut parents = Vec::new();
-    for (window, geometry) in manager.visible_windows() {
+    for (window, geometry) in manager.scale_targets() {
         if let Some(surface) = window.wl_surface() {
             let center = smithay::utils::Point::from((
                 geometry.loc.x + geometry.size.w / 2,
@@ -332,7 +497,7 @@ pub fn drawn_roots(
         roots.push((surface, rect.loc));
     }
     if let Some(icon) = state.dnd_icon() {
-        roots.push((icon, manager.pointer_pos().to_i32_round()));
+        roots.push((icon, manager.client_dnd_pos(state).to_i32_round()));
     }
     roots
 }
@@ -343,32 +508,90 @@ impl State {
         self.frame_timing.clock.now()
     }
 
+    /// The timestamp of an input event the compositor makes itself: the
+    /// milliseconds of [`Self::presentation_now`], the clock the backends
+    /// stamp real input with, so a client's seat time never jumps (#3241).
+    pub fn input_time_ms(&self) -> u32 {
+        Duration::from(self.presentation_now()).as_millis() as u32
+    }
+
     /// One refresh cycle happened at `time`: release every fifo
     /// barrier in `roots` and every commit timer due by the next
     /// presentation (`time + refresh`), then apply the content updates
     /// they held back.
     pub fn refresh_cycle(&mut self, roots: &[WlSurface], time: Time<Monotonic>, refresh: Duration) {
-        let deadline: Time<Monotonic> = Time::from(Duration::from(time) + refresh);
+        self.output_refreshed(roots, &Varying::default(), true, &[], time, refresh);
+    }
+
+    /// An output refreshed at `time`, and does again `refresh` later at the
+    /// earliest. The `primary` one's refresh releases the FIFO barriers of
+    /// all `roots`, and the commit timers due by the next refresh of those
+    /// that do not wait for their deadline ([`Varying::waits`]). One with
+    /// variable refresh rate releases the due timers of what it `shows`.
+    pub fn output_refreshed(
+        &mut self,
+        roots: &[WlSurface],
+        varying: &Varying,
+        primary: bool,
+        shows: &[WlSurface],
+        time: Time<Monotonic>,
+        refresh: Duration,
+    ) {
+        let next = Time::from(Duration::from(time) + refresh);
+        self.release(roots, primary, next, |root| {
+            shows.contains(root) || primary && !varying.waits(root)
+        });
+    }
+
+    /// Release the commit timers of `roots` that wait for their deadline
+    /// ([`Varying::waits`]) and reached it by `now`. True if any did.
+    pub fn release_due_timers(
+        &mut self,
+        roots: &[WlSurface],
+        varying: &Varying,
+        now: Time<Monotonic>,
+    ) -> bool {
+        self.release(roots, false, now, |root| varying.waits(root))
+    }
+
+    /// Release the FIFO barriers (`barriers`) of `roots` and the commit
+    /// timers due by `deadline` of those `timed` picks, then apply the
+    /// content updates they held back. True if there were any.
+    fn release(
+        &mut self,
+        roots: &[WlSurface],
+        barriers: bool,
+        deadline: Time<Monotonic>,
+        timed: impl Fn(&WlSurface) -> bool,
+    ) -> bool {
         let mut released: Vec<Client> = Vec::new();
         for root in roots {
+            let timed = timed(root);
+            if !barriers && !timed {
+                continue;
+            }
             with_surface_tree_downward(
                 root,
                 (),
                 |_, _, _| TraversalAction::DoChildren(()),
                 |surface, states, _| {
                     let mut signaled = false;
-                    let barrier = states
-                        .cached_state
-                        .get::<FifoBarrierCachedState>()
-                        .current()
-                        .barrier
-                        .take();
-                    if let Some(barrier) = barrier {
-                        barrier.signal();
-                        signaled = true;
+                    if barriers {
+                        let barrier = states
+                            .cached_state
+                            .get::<FifoBarrierCachedState>()
+                            .current()
+                            .barrier
+                            .take();
+                        if let Some(barrier) = barrier {
+                            barrier.signal();
+                            signaled = true;
+                        }
                     }
-                    if let Some(timers) = states.data_map.get::<CommitTimerBarrierStateUserData>() {
-                        signaled |= timers.lock().unwrap().signal_until(deadline);
+                    if timed {
+                        let timers = states.data_map.get::<CommitTimerBarrierStateUserData>();
+                        signaled |= timers
+                            .is_some_and(|timers| timers.lock().unwrap().signal_until(deadline));
                     }
                     if signaled {
                         if let Some(client) = surface.client() {
@@ -382,10 +605,12 @@ impl State {
             );
         }
         let dh = self.dh.clone();
+        let any = !released.is_empty();
         for client in released {
             self.client_compositor_state(&client)
                 .blocker_cleared(self, &dh);
         }
+        any
     }
 }
 
@@ -487,6 +712,7 @@ impl Dispatch<WpCommitTimerV1, Weak<WlSurface>> for State {
 /// stays (paced frames no longer come early). Returns the finding and the
 /// earliest the next frame may start rendering: one refresh interval
 /// after this one started, so frames are presented at the display rate.
+/// [`pace_early_flip_interval`] using userspace `Instant` flip stamps.
 pub fn pace_early_flip(
     previous_flip: Option<std::time::Instant>,
     flipped: std::time::Instant,
@@ -494,9 +720,22 @@ pub fn pace_early_flip(
     refresh: Duration,
     flips_at_once: bool,
 ) -> (bool, Option<std::time::Instant>) {
-    let early = previous_flip
-        .and_then(|previous| flipped.checked_duration_since(previous))
-        .is_some_and(|interval| interval < refresh * 3 / 4);
+    let interval = previous_flip.and_then(|previous| flipped.checked_duration_since(previous));
+    pace_early_flip_interval(interval, flipped, render_started, refresh, flips_at_once)
+}
+
+/// [`pace_early_flip`] using a precomputed completion `interval` between
+/// consecutive flips (preferring the kernel's monotonic vblank timestamp
+/// when present so userspace dispatch jitter at high refresh rates does
+/// not falsely mark a vblank-paced display as flipping without waiting).
+pub fn pace_early_flip_interval(
+    interval: Option<Duration>,
+    flipped: std::time::Instant,
+    render_started: Option<std::time::Instant>,
+    refresh: Duration,
+    flips_at_once: bool,
+) -> (bool, Option<std::time::Instant>) {
+    let early = interval.is_some_and(|interval| interval < refresh * 3 / 4);
     let flips_at_once = flips_at_once || early;
     let due = render_started
         .filter(|_| flips_at_once)
@@ -505,8 +744,81 @@ pub fn pace_early_flip(
     (flips_at_once, due)
 }
 
+/// When an output's last page flip completed.
+#[derive(Debug, Default)]
+pub struct LastFlip {
+    at: Option<std::time::Instant>,
+    /// The kernel's vblank timestamp.
+    kernel: Option<Duration>,
+}
+
+impl LastFlip {
+    /// A flip completed at `flipped`, `kernel` by the kernel's clock: the
+    /// interval since the last one, for [`pace_early_flip_interval`]. An
+    /// async flip (`tearing`, #2660) has none, and neither has the flip
+    /// after it: it completes early by design, which says nothing of whether
+    /// the device waits for vblanks.
+    pub fn completed(
+        &mut self,
+        flipped: std::time::Instant,
+        kernel: Option<Duration>,
+        tearing: bool,
+    ) -> Option<Duration> {
+        if tearing {
+            *self = Self::default();
+            return None;
+        }
+        let last = std::mem::replace(
+            self,
+            Self {
+                at: Some(flipped),
+                kernel,
+            },
+        );
+        match (last.kernel, kernel) {
+            (Some(last), Some(now)) => now.checked_sub(last),
+            _ => last.at.and_then(|at| flipped.checked_duration_since(at)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn variable_refresh_reports_no_fixed_interval() {
+        let refresh = DEFAULT_REFRESH;
+        assert_eq!(flip_refresh(refresh, false), Refresh::Fixed(refresh));
+        assert_eq!(flip_refresh(refresh, true), Refresh::Variable(refresh));
+    }
+
+    #[test]
+    fn async_flips_are_not_taken_for_a_device_without_vblanks() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let kernel = |after: u64| Some(ms(5000 + after));
+        let mut last = LastFlip::default();
+        assert_eq!(last.completed(t0, kernel(0), false), None);
+        assert_eq!(
+            last.completed(t0 + ms(17), kernel(16), false),
+            Some(ms(16)),
+            "the kernel's clock"
+        );
+        // A game's async flips, then a vblank-paced one right behind.
+        for after in [18, 20, 22] {
+            let interval = last.completed(t0 + ms(after), kernel(16), true);
+            assert_eq!(interval, None);
+            assert_eq!(
+                pace_early_flip_interval(interval, t0, Some(t0), DEFAULT_REFRESH, false),
+                (false, None),
+                "never capped"
+            );
+        }
+        assert_eq!(last.completed(t0 + ms(33), kernel(32), false), None);
+        assert_eq!(last.completed(t0 + ms(49), None, false), Some(ms(16)));
+        assert_eq!(last.completed(t0 + ms(65), kernel(64), false), Some(ms(16)));
+    }
+
     #[test]
     fn early_flips_are_capped_at_the_refresh_rate() {
         use std::time::Instant;
@@ -581,6 +893,32 @@ mod tests {
         assert!((59..=61).contains(&frames), "{frames} frames in a second");
     }
 
+    #[test]
+    fn high_refresh_vblank_interval_ignores_userspace_dispatch_jitter() {
+        use std::time::Instant;
+        // 120 Hz: 8.333 ms refresh, 3/4 threshold is 6.25 ms.
+        let refresh = Duration::from_nanos(1_000_000_000_000 / 120_000);
+        let t0 = Instant::now();
+        // Kernel vblank interval is a full 120 Hz refresh even if userspace
+        // dispatched the previous flip late and the next flip on time.
+        assert_eq!(
+            pace_early_flip_interval(Some(refresh), t0 + refresh, Some(t0), refresh, false),
+            (false, None)
+        );
+        // Without a kernel timestamp or on an instant-flip device, < 3/4
+        // refresh still detects instant flips and caps at the refresh rate.
+        assert_eq!(
+            pace_early_flip_interval(
+                Some(Duration::from_millis(2)),
+                t0 + Duration::from_millis(2),
+                Some(t0),
+                refresh,
+                false
+            ),
+            (true, Some(t0 + refresh))
+        );
+    }
+
     use super::*;
     use smithay::output::{Mode, PhysicalProperties, Subpixel};
     use wp_presentation_feedback::Kind;
@@ -643,15 +981,25 @@ mod tests {
     fn a_kernel_vblank_time_is_reported_as_the_hardware_clock() {
         let now = Time::<Monotonic>::from(Duration::from_secs(500));
         let vblank = Duration::new(499, 999_000_000);
-        let (time, flags) = flip_presentation(Some(vblank), now);
+        let (time, flags) = flip_presentation(Some(vblank), now, false);
         assert_eq!(Duration::from(time), vblank, "the kernel's time, not ours");
         assert_eq!(flags, Kind::Vsync | Kind::HwClock | Kind::HwCompletion);
     }
 
     #[test]
+    fn an_async_flip_claims_neither_vsync_nor_the_vblanks_time() {
+        let now = Time::<Monotonic>::from(Duration::from_secs(500));
+        for vblank in [Some(Duration::new(499, 999_000_000)), None] {
+            let (time, flags) = flip_presentation(vblank, now, true);
+            assert_eq!(Duration::from(time), Duration::from_secs(500));
+            assert_eq!(flags, Kind::HwCompletion);
+        }
+    }
+
+    #[test]
     fn without_a_monotonic_vblank_time_no_hardware_clock_is_claimed() {
         let now = Time::<Monotonic>::from(Duration::from_secs(500));
-        let (time, flags) = flip_presentation(None, now);
+        let (time, flags) = flip_presentation(None, now, false);
         assert_eq!(Duration::from(time), Duration::from_secs(500));
         assert!(!flags.contains(Kind::HwClock));
         assert_eq!(flags, Kind::Vsync | Kind::HwCompletion);

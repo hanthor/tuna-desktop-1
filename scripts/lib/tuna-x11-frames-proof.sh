@@ -209,6 +209,12 @@ for x11f_tool in Xwayland xclock xeyes xev xprop xwininfo; do
 done
 cstate '.x11_display != null' "xwayland" 30 || fail G-X11-FRAME "XWayland never came up"
 X11F_DISPLAY="$(jq -r '.x11_display' "$CSTATE")"
+# The display may only be reserved: its first client starts Xwayland, and
+# the window manager holds the XSETTINGS selection for a moment while it
+# comes up. gsd-xsettings, started below, exits when it finds an owner, so
+# another client brings the display up first.
+DISPLAY="$X11F_DISPLAY" timeout 30 xprop -root >/dev/null 2>&1 || true
+cstate '.x11_ready' "X11 window manager" 30 || fail G-X11-FRAME "the X11 window manager never started"
 x11f_mark="$(wc -c <"$LOG")"
 # The header bars read button-layout and the title-bar click actions as
 # XSETTINGS (Gtk/DecorationLayout, Gtk/Titlebar*Click). Like Mutter, the
@@ -225,7 +231,7 @@ GSD_XSETTINGS_PID=$!
 # The header bar's buttons are GNOME's button-layout; the journey sets
 # it, whatever the host's default is.
 x11f_layout="$(gsettings get org.gnome.desktop.wm.preferences button-layout)"
-gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
 
 # G-X11-FRAME: a plain X11 window (xclock sets no Motif hints) asks the
 # window manager for its decoration. Mutter's handshake, read from the X
@@ -277,10 +283,10 @@ kill -0 "$GSD_XSETTINGS_PID" 2>/dev/null ||
     fail G-X11-FRAME "gsd-xsettings exited: $(tail -3 "$ARTIFACTS/gsd-xsettings-x11-frames.log")"
 x11f_a11y "$ARTIFACTS/a11y-x11-frame.json" 'frame("Tuna Frame Probe") | any(.[]; .role == "label" and .name == "Tuna Frame Probe" and .showing) and (buttons | map(.name) == ["Close"])' ||
     fail G-X11-FRAME "the frame's header bar does not show the window title and a lone Close button"
-gsettings set org.gnome.desktop.wm.preferences button-layout 'close:minimize,maximize'
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout 'close:minimize,maximize'
 x11f_a11y "$ARTIFACTS/a11y-x11-frame-layout.json" 'frame("Tuna Frame Probe") | buttons | sort_by(.bounds[0]) | map(.name) == ["Close", "Minimize", "Maximize"]' ||
     fail G-X11-FRAME "button-layout 'close:minimize,maximize' did not reach the header bar"
-gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
 x11f_a11y "$ARTIFACTS/a11y-x11-frame.json" 'frame("Tuna Frame Probe") | buttons | map(.name) == ["Close"]' ||
     fail G-X11-FRAME "button-layout 'appmenu:close' did not come back"
 x11f xprop -id "$x11f_client" -f _NET_WM_NAME 8u -set _NET_WM_NAME 'Tuna Frame Renamed'
@@ -428,7 +434,7 @@ sleep 1
     fail G-X11-FRAME-ACTIONS "a shown window's WM_STATE is '$(x11f_wm_state "$x11f_client")', not Normal"
 x11f_state_lacks "$x11f_client" _NET_WM_STATE_HIDDEN ||
     fail G-X11-FRAME-ACTIONS "a shown window is marked _NET_WM_STATE_HIDDEN"
-gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,close'
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,close'
 x11f_a11y "$ARTIFACTS/a11y-x11-frame-minimize.json" 'frame("Tuna Frame Renamed") | buttons | map(.name) | sort == ["Close", "Minimize"]' ||
     fail G-X11-FRAME-ACTIONS "button-layout 'appmenu:minimize,close' gave the header bar no Minimize button"
 read -r x11f_btn_x x11f_btn_y <<EOF
@@ -465,7 +471,7 @@ x11f_until 5 x11f_state_has "$x11f_frame" _NET_WM_STATE_FOCUSED ||
     fail G-X11-FRAME-ACTIONS "the restored window's frame is not marked _NET_WM_STATE_FOCUSED"
 cstate ".windows[] | select(.id == $x11f_probe) | .rect == [$x11f_x, $x11f_y, $x11f_w, $x11f_h]" "restored in place" 5 ||
     fail G-X11-FRAME-ACTIONS "the restored window is not where it was minimized"
-gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout 'appmenu:close'
 sleep 1
 # Close: the button the header bar draws, found where GTK reports it.
 x11f_a11y "$ARTIFACTS/a11y-x11-frame-close.json" 'frame("Tuna Frame Renamed") | buttons | map(.name) == ["Close"]' ||
@@ -705,11 +711,11 @@ RECT
     cstate '.focus_indicator == "paperwm" and .selection_rect == .focused_rect' "X11 selection" 5 || return 1
     sleep 0.5
     scrot -o "$x11f_ring_png" >/dev/null
-    gsettings set org.tuna.shell.strip focus-indicator none
+    tuna_gsettings_set org.tuna.shell.strip focus-indicator none
     cstate '.focus_indicator == "none"' "X11 no indicator" 5 || return 1
     sleep 0.5
     scrot -o "$x11f_none_png" >/dev/null
-    gsettings set org.tuna.shell.strip focus-indicator paperwm
+    tuna_gsettings_set org.tuna.shell.strip focus-indicator paperwm
     cstate '.focus_indicator == "paperwm"' "X11 selection back" 5 || return 1
     x11f_left="$(x11f_delta "$x11f_ring_png" "$x11f_none_png" $((x11f_rx - 5)) $((x11f_ry + x11f_rh / 2)))"
     x11f_top="$(x11f_delta "$x11f_ring_png" "$x11f_none_png" $((x11f_rx + x11f_rw / 2)) $((x11f_ry - 5)))"
@@ -734,6 +740,19 @@ xdotool mousemove --window "$WID" \
     "$(jq -r '.focused_rect | .[1] + .[3] / 2 | floor' "$CSTATE")"
 x11f_wait_ring ||
     fail G-SCROLL-X11 "no PaperWM selection around the framed X11 column (deltas $x11f_ring_px)"
+# Windowed fullscreen (#2029) reaches an X11 column as _NET_WM_STATE, on
+# the frame as well, without moving it.
+x11f_column="$(jq -c .focused_rect "$CSTATE")"
+xdotool key super+ctrl+shift+f
+x11f_until 5 x11f_state_has "$x11f_frame" _NET_WM_STATE_FULLSCREEN ||
+    fail G-SCROLL-X11 "Super+Ctrl+Shift+F did not mark the X11 column _NET_WM_STATE_FULLSCREEN"
+cstate ".focused_windowed_fullscreen and .focused_rect == $x11f_column" "X11 windowed fullscreen" 5 ||
+    fail G-SCROLL-X11 "windowed fullscreen moved the X11 column from $x11f_column to $(jq -c .focused_rect "$CSTATE")"
+xdotool key super+ctrl+shift+f
+x11f_until 5 x11f_state_lacks "$x11f_frame" _NET_WM_STATE_FULLSCREEN ||
+    fail G-SCROLL-X11 "a second Super+Ctrl+Shift+F left the X11 column _NET_WM_STATE_FULLSCREEN"
+cstate "(.focused_windowed_fullscreen | not) and .focused == $x11f_xev and .focused_rect == $x11f_column" "X11 windowed fullscreen off" 5 ||
+    fail G-SCROLL-X11 "leaving windowed fullscreen did not keep the X11 column at $x11f_column: $(jq -c '{focused_windowed_fullscreen, focused, focused_rect}' "$CSTATE")"
 xdotool key super+shift+t
 cstate ".session_mode == \"gnome\" and (.windows[] | select(.id == $x11f_xev) | .rect == [$x11f_xev_rect])" "X11 window floating again" 10 ||
     fail G-SCROLL-X11 "Super+Shift+T did not return the X11 window to its floating rectangle"
@@ -741,13 +760,13 @@ cstate ".session_mode == \"gnome\" and (.windows[] | select(.id == $x11f_xev) | 
 xdotool mousemove --window "$WID" "$x11f_click_x" "$x11f_click_y"
 x11f_wait_edges "$x11f_frame" 170 ||
     fail G-SCROLL-X11 "the floating window's frame kept _GTK_EDGE_CONSTRAINTS '$(x11f_edges "$x11f_frame")'"
-pass G-SCROLL-X11 "a framed X11 window in the strip keeps every edge free (_GTK_EDGE_CONSTRAINTS 170 on its frame, rounded with its shadow) and PaperWM's selection shows around it; floating again it is 170"
+pass G-SCROLL-X11 "a framed X11 window in the strip keeps every edge free (_GTK_EDGE_CONSTRAINTS 170 on its frame, rounded with its shadow) and PaperWM's selection shows around it; Super+Ctrl+Shift+F marks it _NET_WM_STATE_FULLSCREEN and back in place; floating again it is 170"
 
 # Leave the session as it was found.
 kill "$x11f_xev_pid" "$x11f_other_pid" 2>/dev/null || true
 cstate "all(.windows[]; .id != $x11f_xev and .id != $x11f_other)" "probes closed" 10 ||
     fail G-X11-FRAME-RECOVERY "the probes stayed after their clients exited"
-gsettings set org.gnome.desktop.wm.preferences button-layout "$x11f_layout"
+tuna_gsettings_set org.gnome.desktop.wm.preferences button-layout "$x11f_layout"
 kill "$GSD_XSETTINGS_PID" 2>/dev/null || true
 wait "$GSD_XSETTINGS_PID" 2>/dev/null || true
 GSD_XSETTINGS_PID=""

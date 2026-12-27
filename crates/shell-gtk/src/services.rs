@@ -15,7 +15,7 @@
 //! Night Light and Dark Style are plain GSettings keys and live with
 //! the grid in `main.rs`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -23,7 +23,9 @@ use gio::prelude::*;
 use gtk4 as gtk;
 use gtk4::prelude::*;
 
+pub use crate::bus_names::{bus_watch_name, watch_name, WatchBus};
 use crate::logic;
+use crate::privacy_enforcer::Enforcer;
 
 /// Bound on every D-Bus round trip (ms).
 const CALL_TIMEOUT_MS: i32 = 2000;
@@ -199,116 +201,42 @@ impl Remote {
     }
 }
 
-/// Call `f(true)` when `name` gains an owner and `f(false)` when it
-/// loses one, starting with the current state.
-pub fn watch_name(conn: &gio::DBusConnection, name: &str, f: impl Fn(bool) + 'static) {
-    let f = Rc::new(f);
-    let sub = {
-        let f = f.clone();
-        conn.subscribe_to_signal(
-            Some("org.freedesktop.DBus"),
-            Some("org.freedesktop.DBus"),
-            Some("NameOwnerChanged"),
-            Some("/org/freedesktop/DBus"),
-            Some(name),
-            gio::DBusSignalFlags::NONE,
-            move |signal| {
-                let new_owner = signal.parameters.try_child_value(2);
-                f(new_owner
-                    .as_ref()
-                    .and_then(|v| v.str())
-                    .is_some_and(|s| !s.is_empty()));
-            },
-        )
-    };
-    std::mem::forget(sub);
-    conn.call(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "NameHasOwner",
-        Some(&(name,).to_variant()),
-        Some(glib::VariantTy::new("(b)").expect("valid type")),
-        gio::DBusCallFlags::NONE,
-        CALL_TIMEOUT_MS,
-        None::<&gio::Cancellable>,
-        move |reply| {
-            let owned = reply
-                .ok()
-                .and_then(|v| v.child_value(0).get::<bool>())
-                .unwrap_or(false);
-            f(owned);
-        },
-    );
-}
-
-/// Where [`bus_watch_name`] watches: a bus GLib connects to, or a
-/// connection the caller made.
-pub enum WatchBus<'a> {
-    Type(gio::BusType),
-    Connection(&'a gio::DBusConnection),
-}
-
-/// A `g_bus_watch_name` watch. Dropping it keeps watching; only
-/// [`NameWatch::unwatch`] stops.
-pub struct NameWatch(u32);
-
-impl NameWatch {
-    pub fn unwatch(self) {
-        unsafe { gio::ffi::g_bus_unwatch_name(self.0) }
-    }
-}
-
-/// `g_bus_watch_name`: `appeared` when `name` gains an owner, `vanished`
-/// when it has none. GLib calls the vanished handler with a NULL
-/// connection once the bus connection closes (session end) or could not
-/// be made, which `gio::bus_watch_name` unwraps and panics on; these
-/// handlers take no connection.
-pub fn bus_watch_name(
-    bus: WatchBus,
-    name: &str,
-    flags: gio::BusNameWatcherFlags,
-    appeared: impl Fn() + 'static,
-    vanished: impl Fn() + 'static,
-) -> NameWatch {
-    use glib::translate::{IntoGlib, ToGlibPtr};
-    let appeared = glib::Closure::new_local(move |_| {
-        appeared();
-        None
-    });
-    let vanished = glib::Closure::new_local(move |_| {
-        vanished();
-        None
-    });
-    let id = unsafe {
-        match bus {
-            WatchBus::Type(bus_type) => gio::ffi::g_bus_watch_name_with_closures(
-                bus_type.into_glib(),
-                name.to_glib_none().0,
-                flags.into_glib(),
-                appeared.to_glib_none().0,
-                vanished.to_glib_none().0,
-            ),
-            WatchBus::Connection(connection) => {
-                gio::ffi::g_bus_watch_name_on_connection_with_closures(
-                    connection.to_glib_none().0,
-                    name.to_glib_none().0,
-                    flags.into_glib(),
-                    appeared.to_glib_none().0,
-                    vanished.to_glib_none().0,
-                )
-            }
-        }
-    };
-    NameWatch(id)
-}
-
 fn dict_bool(d: &glib::VariantDict, key: &str) -> Option<bool> {
     d.lookup_value(key, None).and_then(|v| v.get::<bool>())
 }
 
 fn dict_string(d: &glib::VariantDict, key: &str) -> Option<String> {
     d.lookup_value(key, None).and_then(|v| v.get::<String>())
+}
+
+type OnPowerSaver = Rc<dyn Fn(bool)>;
+
+/// Whether the power profile is power-saver, for what saves power with it
+/// (blur.rs): [`power_profiles`] sets it, one listener follows it.
+#[derive(Default)]
+pub struct PowerSaver {
+    on: Cell<bool>,
+    listener: RefCell<Option<OnPowerSaver>>,
+}
+
+impl PowerSaver {
+    /// Call `f` with the current value, then with each change.
+    pub fn follow(&self, f: impl Fn(bool) + 'static) {
+        let f: OnPowerSaver = Rc::new(f);
+        *self.listener.borrow_mut() = Some(f.clone());
+        f(self.on.get());
+    }
+
+    /// The daemon's active profile, or `None` when the daemon is gone.
+    fn set_profile(&self, active: Option<&str>) {
+        let on = active == Some("power-saver");
+        if self.on.replace(on) != on {
+            let listener = self.listener.borrow().clone();
+            if let Some(f) = listener {
+                f(on);
+            }
+        }
+    }
 }
 
 /// The tiles and sliders this module drives.
@@ -324,11 +252,12 @@ pub struct Widgets {
     pub bluetooth: Tile,
     /// The mobile-broadband tile and its modem menu.
     pub wwan: Tile,
-    pub wwan_menu: Rc<crate::wwan::WwanMenu>,
+    pub wwan_menu: Rc<crate::wwan_menu::WwanMenu>,
     /// The location agent: the GeoClue2 agent behind the panel's
     /// in-use indicator (the switch lives in Settings).
-    pub location_agent: Rc<crate::location::LocationAgent>,
+    pub location_agent: Rc<tuna_shell_agents::location::LocationAgent>,
     pub power_mode: Tile,
+    pub power_saver: Rc<PowerSaver>,
     /// The Power Mode menu: its header icon and one item per profile
     /// (profile name, button, check ornament).
     pub power_header: gtk::Image,
@@ -363,6 +292,9 @@ pub struct Widgets {
     /// The sound output menu's rows and the slider's arrow opening it.
     pub sound_list: gtk::Box,
     pub sound_arrow: gtk::ToggleButton,
+    /// The microphone slider's input menu rows and the arrow opening it.
+    pub input_list: gtk::Box,
+    pub input_arrow: gtk::ToggleButton,
     pub brightness: gtk::Scale,
     pub brightness_controller: Rc<crate::brightness_service::Controller>,
 }
@@ -373,24 +305,45 @@ pub fn attach(w: &Rc<Widgets>) {
     for tile in [&w.wifi, &w.wired, &w.bluetooth, &w.wwan, &w.power_mode] {
         tile.present(false);
     }
-    // The system bus connection itself is asynchronous too.
     let w2 = w.clone();
-    gio::bus_get(
-        gio::BusType::System,
-        None::<&gio::Cancellable>,
-        move |conn| match conn {
-            Ok(conn) => {
-                network(&conn, &w2);
-                bluetooth(&conn, &w2);
-                location(&conn, &w2);
-                power_profiles(&conn, &w2, 0);
-                brightness(&conn, &w2);
-                battery(&conn, &w2);
-            }
-            Err(e) => eprintln!("tuna-shell-gtk: no system bus, service tiles hidden: {e}"),
+    connect_system_bus(
+        &w.brightness_row,
+        &w.brightness,
+        &w.brightness_controller,
+        move |conn| {
+            network(conn, &w2);
+            bluetooth(conn, &w2);
+            location(conn, &w2);
+            power_profiles(conn, &w2, 0);
+            battery(conn, &w2);
         },
     );
     audio(w);
+}
+
+/// Connect to the system bus, asynchronously, and hand the connection to
+/// `services`; without a bus `services` never runs. The brightness row
+/// stays hidden until the attempt ends, then follows the backlight either
+/// way: its level is read from sysfs, not from the bus.
+fn connect_system_bus(
+    row: &gtk::Box,
+    scale: &gtk::Scale,
+    controller: &Rc<crate::brightness_service::Controller>,
+    services: impl FnOnce(&gio::DBusConnection) + 'static,
+) {
+    row.set_visible(false);
+    let (row, scale, controller) = (row.clone(), scale.clone(), controller.clone());
+    gio::bus_get(
+        gio::BusType::System,
+        None::<&gio::Cancellable>,
+        move |conn| {
+            brightness(conn.as_ref().ok(), &row, &scale, &controller);
+            match conn {
+                Ok(conn) => services(&conn),
+                Err(e) => eprintln!("tuna-shell-gtk: no system bus, service tiles hidden: {e}"),
+            }
+        },
+    );
 }
 
 fn network(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
@@ -634,6 +587,7 @@ fn power_profiles(conn: &gio::DBusConnection, w: &Rc<Widgets>, which: usize) {
                 let Some(active) = props.and_then(|p| dict_string(&p, "ActiveProfile")) else {
                     return;
                 };
+                w.power_saver.set_profile(Some(&active));
                 w.power_mode.present(true);
                 w.power_mode.show_state(
                     logic::power_mode_checked(&active),
@@ -675,6 +629,7 @@ fn power_profiles(conn: &gio::DBusConnection, w: &Rc<Widgets>, which: usize) {
                 refresh();
             } else {
                 if owned_once.get() {
+                    w.power_saver.set_profile(None);
                     w.power_mode.present(false);
                 }
                 // Fall back to the older name once if this one is absent.
@@ -892,28 +847,34 @@ fn read_u32(path: &std::path::Path) -> Option<u32> {
     tuna_backlight::scalar(path).ok()
 }
 
-fn brightness(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
+/// The brightness row: shown while a backlight is readable, and following
+/// it. Without the system bus (`conn` is `None`) the slider cannot write.
+fn brightness(
+    conn: Option<&gio::DBusConnection>,
+    row: &gtk::Box,
+    scale: &gtk::Scale,
+    controller: &Rc<crate::brightness_service::Controller>,
+) {
     use std::os::unix::fs::MetadataExt;
     let legacy = backlight()
         .and_then(|(name, dir)| read_u32(&dir.join("max_brightness")).map(|max| (name, dir, max)));
     let syncing = Rc::new(Cell::new(false));
     let read: Rc<dyn Fn()> = {
-        let (w, legacy, syncing) = (w.clone(), legacy.clone(), syncing.clone());
+        let (row, scale, controller) = (row.clone(), scale.clone(), controller.clone());
+        let (legacy, syncing) = (legacy.clone(), syncing.clone());
         Rc::new(move || {
-            let level = if w.brightness_controller.has_output(None) {
-                w.brightness_controller
-                    .level(None)
-                    .map(|level| 100.0 * level)
+            let level = if controller.has_output(None) {
+                controller.level(None).map(|level| 100.0 * level)
             } else {
                 legacy.as_ref().and_then(|(_, dir, max)| {
                     read_u32(&dir.join("brightness"))
                         .map(|value| logic::brightness_percent(value, *max))
                 })
             };
-            w.brightness_row.set_visible(level.is_some());
+            row.set_visible(level.is_some());
             if let Some(level) = level {
                 syncing.set(true);
-                w.brightness.set_value(level);
+                scale.set_value(level);
                 syncing.set(false);
             }
         })
@@ -921,10 +882,7 @@ fn brightness(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
     read();
     // The slider follows the backlight only while quick settings show it
     // (#1542): its row's container is mapped. Hidden, nothing reads.
-    let anchor: gtk::Widget = w
-        .brightness_row
-        .parent()
-        .unwrap_or_else(|| w.brightness_row.clone().upcast());
+    let anchor: gtk::Widget = row.parent().unwrap_or_else(|| row.clone().upcast());
     let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
     {
         let (read, timer) = (read.clone(), timer.clone());
@@ -948,9 +906,9 @@ fn brightness(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
             id.remove();
         }
     });
-    let conn = conn.clone();
-    let controller = w.brightness_controller.clone();
-    w.brightness.connect_value_changed(move |s| {
+    let conn = conn.cloned();
+    let controller = controller.clone();
+    scale.connect_value_changed(move |s| {
         if syncing.get() {
             return;
         }
@@ -965,6 +923,10 @@ fn brightness(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
                 }),
             );
         } else if let Some((name, dir, max)) = legacy.as_ref() {
+            let Some(conn) = conn.as_ref() else {
+                eprintln!("tuna-shell-gtk: legacy brightness slider: no system bus");
+                return;
+            };
             let kind = match crate::brightness::BacklightKind::read(&dir.join("type")) {
                 Ok(kind) => kind,
                 Err(error) => {
@@ -1045,6 +1007,23 @@ fn wpctl(args: &[&str], done: impl FnOnce(Option<String>) + 'static) {
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 
+/// A quick-settings volume slider and the default node it drives
+/// (volume.js `OutputStreamSlider`, `InputStreamSlider`).
+#[derive(Clone, Copy, PartialEq)]
+enum VolumeSlider {
+    Output,
+    Microphone,
+}
+
+impl VolumeSlider {
+    fn node(self) -> &'static str {
+        match self {
+            Self::Output => SINK,
+            Self::Microphone => SOURCE,
+        }
+    }
+}
+
 /// pw-dump --monitor delivers node, metadata and device-route events on
 /// the GLib loop. Widget changes happen in that callback, before the next
 /// frame, without a status/volume subprocess round trip or polling timer.
@@ -1060,13 +1039,10 @@ struct AudioUi {
     sound: Option<gio::Settings>,
     /// Hidden and renamed outputs (`org.tuna.shell.audio-devices`).
     devices: Option<gio::Settings>,
-    privacy: Option<gio::Settings>,
-    enforcer: RefCell<crate::privacy::Tracker>,
-    last_actions: RefCell<Vec<crate::privacy::Action>>,
-    last_unclassified_video_sources: RefCell<Vec<u64>>,
-    queue: RefCell<crate::privacy::ActionQueue>,
-    drain_pending: Cell<bool>,
-    feedback: RefCell<logic::VolumeFeedback>,
+    /// Set once this exists, as it reads `state`.
+    privacy: OnceCell<Rc<Enforcer>>,
+    output_feedback: RefCell<logic::VolumeFeedback>,
+    mic_feedback: RefCell<logic::VolumeFeedback>,
 }
 
 /// Where pw-dump finds PipeWire, as libpipewire resolves it:
@@ -1130,45 +1106,6 @@ fn when_created(
     Some(monitor)
 }
 
-/// Dispatch budget per enforcement tick. Graphs are small; on a
-/// pathological one the remainder stays queued and drains on later
-/// ticks instead of being dropped.
-const MAX_PRIVACY_ACTIONS: usize = 64;
-
-/// The privacy kill-switches, when the schema is installed. Missing
-/// schemas (or keys) read as no settings object, and enforcement
-/// then plans nothing — like an unreachable service.
-fn privacy_settings() -> Option<gio::Settings> {
-    let source = gio::SettingsSchemaSource::default()?;
-    source.lookup("org.gnome.desktop.privacy", true)?;
-    Some(gio::Settings::new("org.gnome.desktop.privacy"))
-}
-
-/// One kill-switch without a critical log when an older schema
-/// lacks the key.
-fn privacy_bool(settings: &gio::Settings, key: &str) -> bool {
-    if settings
-        .settings_schema()
-        .is_none_or(|schema| !schema.has_key(key))
-    {
-        return false;
-    }
-    settings.boolean(key)
-}
-
-/// Current kill-switch policy (all-allowed without settings).
-fn privacy_policy(settings: Option<&gio::Settings>) -> tuna_shell_host::settings::PrivacyPolicy {
-    use tuna_shell_host::settings::PrivacyPolicy;
-    let Some(settings) = settings else {
-        return PrivacyPolicy::default();
-    };
-    PrivacyPolicy {
-        camera_disabled: privacy_bool(settings, "disable-camera"),
-        microphone_disabled: privacy_bool(settings, "disable-microphone"),
-        sound_output_disabled: privacy_bool(settings, "disable-sound-output"),
-    }
-}
-
 impl AudioUi {
     fn refresh_volume_limit(&self) {
         let limit = crate::media_keys::output_limit(self.sound.as_ref());
@@ -1188,26 +1125,61 @@ impl AudioUi {
         self.syncing.set(false);
     }
 
-    /// The output slider's drag ended: GNOME's `_notifyVolumeChange`.
-    fn volume_drag_end(&self) {
-        if self.feedback.borrow_mut().drag_end() {
-            if let Some((_, muted)) = self.last.borrow().sink {
-                crate::sound_feedback::volume(false, true, muted);
+    fn feedback(&self, slider: VolumeSlider) -> &RefCell<logic::VolumeFeedback> {
+        match slider {
+            VolumeSlider::Output => &self.output_feedback,
+            VolumeSlider::Microphone => &self.mic_feedback,
+        }
+    }
+
+    /// The last known level and mute of the slider's own stream.
+    fn level(&self, slider: VolumeSlider) -> Option<(f64, bool)> {
+        let last = self.last.borrow();
+        match slider {
+            VolumeSlider::Output => last.sink,
+            VolumeSlider::Microphone => last.source,
+        }
+    }
+
+    /// GNOME's `_notifyVolumeChange` for a slider's stream.
+    fn sound_slider(slider: VolumeSlider, muted: bool) {
+        let stream = match slider {
+            VolumeSlider::Output => crate::sound_feedback::Stream::Sink { muted },
+            VolumeSlider::Microphone => crate::sound_feedback::Stream::Source,
+        };
+        crate::sound_feedback::volume(stream, false, true);
+    }
+
+    /// A slider's drag ended.
+    fn slider_drag_end(&self, slider: VolumeSlider) {
+        if self.feedback(slider).borrow_mut().drag_end() {
+            if let Some((_, muted)) = self.level(slider) {
+                Self::sound_slider(slider, muted);
             }
         }
     }
 
-    /// One slider write to the sink landed (`muted`: the sink's state read
-    /// back, None when a step failed).
-    fn sink_write_landed(&self, in_drag: bool, changed: bool, muted: Option<bool>) {
-        let play = self.feedback.borrow_mut().write_finished(in_drag, changed);
+    /// One slider write landed (`muted`: its node's state read back, None
+    /// when a step failed).
+    fn slider_write_landed(
+        &self,
+        slider: VolumeSlider,
+        in_drag: bool,
+        changed: bool,
+        muted: Option<bool>,
+    ) {
+        let play = self
+            .feedback(slider)
+            .borrow_mut()
+            .write_finished(in_drag, changed);
         if let (true, Some(muted)) = (play, muted) {
-            crate::sound_feedback::volume(false, true, muted);
+            Self::sound_slider(slider, muted);
         }
     }
 
     fn update(self: &Rc<Self>, snapshot: crate::audio_state::Snapshot) {
         crate::sound_feedback::set_sink_running(snapshot.sink_running);
+        crate::sound_feedback::set_source_running(snapshot.source_running);
         crate::sound_feedback::set_own_playing(
             crate::sound_feedback::feedback_process_id()
                 .is_some_and(|pid| self.state.borrow().default_sink_has_running_process(pid)),
@@ -1273,7 +1245,70 @@ impl AudioUi {
             self.rebuild_outputs(&snapshot.outputs);
             self.publish_available_outputs(&snapshot.outputs);
         }
+        if snapshot.inputs != self.last.borrow().inputs {
+            self.rebuild_inputs(&snapshot.inputs);
+        }
         *self.last.borrow_mut() = snapshot;
+    }
+
+    /// Fill the sound input menu (the microphone slider's), as the output
+    /// menu is filled. The menu is offered with more than one input.
+    fn rebuild_inputs(self: &Rc<Self>, inputs: &[crate::audio_state::Output]) {
+        let w = &self.widgets;
+        while let Some(child) = w.input_list.first_child() {
+            w.input_list.remove(&child);
+        }
+        for input in inputs {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&gtk::Image::from_icon_name(
+                "audio-input-microphone-symbolic",
+            ));
+            let label = gtk::Label::new(Some(&input.name));
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            row.append(&label);
+            let check = gtk::Image::from_icon_name("ornament-check-symbolic");
+            check.set_visible(input.selected);
+            row.append(&check);
+            let button = gtk::Button::builder().child(&row).build();
+            button.add_css_class("qs-menu-item");
+            button.update_property(&[gtk::accessible::Property::Label(&input.name)]);
+            let input = input.clone();
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |b| {
+                if let Some(popover) = b
+                    .ancestor(gtk::Popover::static_type())
+                    .and_downcast::<gtk::Popover>()
+                {
+                    popover.popdown();
+                }
+                // A source that vanished since the menu was built is a no-op.
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if !crate::audio_state::still_listed(&ui.last.borrow().inputs, &input) {
+                    return;
+                }
+                let source = input.sink.to_string();
+                if let (Some(device), Some((index, profile_device))) = (input.device, input.route) {
+                    let params =
+                        format!("{{ index: {index}, device: {profile_device}, save: true }}");
+                    audio_command(
+                        &["pw-cli", "set-param", &device.to_string(), "Route", &params],
+                        move |ok| {
+                            if ok {
+                                wpctl(&["set-default", &source], |_| {});
+                            }
+                        },
+                    );
+                } else {
+                    wpctl(&["set-default", &source], |_| {});
+                }
+            });
+            w.input_list.append(&button);
+        }
+        w.input_arrow.set_visible(inputs.len() > 1);
     }
 
     /// Fill the sound output menu: the outputs the user has not hidden
@@ -1355,96 +1390,6 @@ impl AudioUi {
         if stored != names {
             let _ = devices.set_strv("available-output-names", names);
         }
-    }
-
-    /// Enforce the privacy kill-switches against the latest graph:
-    /// mute what the policy requires, destroy camera nodes, and
-    /// unmute on explicit restore. Runs on every graph event and on
-    /// every settings change, so a bypass attempt (or a respawning
-    /// node) is answered within one event. Each tick dispatches at
-    /// most [`MAX_PRIVACY_ACTIONS`] steps through the bounded async
-    /// helpers; the rest stays queued and drains on later ticks, and
-    /// failed steps schedule a retry — the tracker retains restore
-    /// ownership until the graph observes the unmute, so deferred or
-    /// failed work is never forgotten. Only a changed step set is
-    /// logged, so a steady state stays silent.
-    fn enforce_privacy(self: &Rc<Self>) {
-        let policy = privacy_policy(self.privacy.as_ref());
-        let scan = self.state.borrow().privacy_scan(&policy);
-        if !scan.authoritative || scan.cookie.is_none() {
-            // A retry cleared the cache or its initial dump is incomplete.
-            // Preserve both restore ownership and queued intent until the
-            // restarted monitor publishes a complete graph baseline.
-            return;
-        }
-        if scan.unclassified_video_sources != *self.last_unclassified_video_sources.borrow() {
-            if !scan.unclassified_video_sources.is_empty() {
-                eprintln!("tuna-shell-gtk: camera policy left unclassified video sources intact: {:?}; provider provenance unavailable", scan.unclassified_video_sources);
-            }
-            *self.last_unclassified_video_sources.borrow_mut() =
-                scan.unclassified_video_sources.clone();
-        }
-        let planned = self.enforcer.borrow_mut().plan(&scan);
-        if planned != *self.last_actions.borrow() {
-            if !planned.is_empty() {
-                eprintln!("tuna-shell-gtk: privacy enforcement {planned:?}");
-            }
-            *self.last_actions.borrow_mut() = planned.clone();
-        }
-        let batch = {
-            let mut queue = self.queue.borrow_mut();
-            queue.offer(planned);
-            queue.take(MAX_PRIVACY_ACTIONS)
-        };
-        let cookie = scan.cookie.expect("validated Core cookie");
-        for action in batch {
-            self.enforcer.borrow_mut().dispatched(&action);
-            let Some(serial) = scan.serials.get(&action.node()).copied() else {
-                self.queue.borrow_mut().report(&action, false);
-                continue;
-            };
-            let weak = Rc::downgrade(self);
-            crate::privacy::run_async(action, cookie, serial, move |ok| {
-                if let Some(ui) = weak.upgrade() {
-                    ui.enforcer
-                        .borrow_mut()
-                        .completed_for(&action, Some(cookie), serial, ok);
-                    let current = ui
-                        .state
-                        .borrow()
-                        .privacy_scan(&privacy_policy(ui.privacy.as_ref()));
-                    let replaced = crate::privacy::completion_needs_replan(
-                        &current,
-                        action.node(),
-                        cookie,
-                        serial,
-                    );
-                    if ui.queue.borrow_mut().report(&action, ok) || replaced {
-                        ui.schedule_drain();
-                    }
-                }
-            });
-        }
-        if !self.queue.borrow().is_empty() {
-            self.schedule_drain();
-        }
-    }
-
-    /// Run enforcement again shortly, coalesced: at most one drain
-    /// tick is ever pending, and it re-plans from the live graph, so
-    /// queued work drains without depending on future graph events.
-    fn schedule_drain(self: &Rc<Self>) {
-        if self.drain_pending.get() {
-            return;
-        }
-        self.drain_pending.set(true);
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.drain_pending.set(false);
-                ui.enforce_privacy();
-            }
-        });
     }
 
     fn retry(self: &Rc<Self>) {
@@ -1542,7 +1487,9 @@ impl AudioUi {
                     Ok(true) => {
                         let snapshot = ui.state.borrow().snapshot();
                         ui.update(snapshot);
-                        ui.enforce_privacy();
+                        if let Some(privacy) = ui.privacy.get() {
+                            privacy.enforce();
+                        }
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -1579,6 +1526,96 @@ fn audio_command(args: &[&str], done: impl FnOnce(bool) + 'static) {
     });
 }
 
+/// `StreamSlider`: writes the level, mutes at zero and unmutes above it
+/// (`_sliderChanged`), and sounds the feedback.
+fn connect_volume_slider(ui: &Rc<AudioUi>, scale: &gtk::Scale, slider: VolumeSlider) {
+    let node = slider.node();
+    {
+        let ui = ui.clone();
+        scale.connect_value_changed(move |s| {
+            if ui.syncing.get() {
+                return;
+            }
+            let value = s.value();
+            let changed = ui
+                .level(slider)
+                .is_some_and(|(old, _)| (old - value).abs() > 0.01);
+            let mute = if value <= 0.0 { "1" } else { "0" };
+            let (output, limit) = match slider {
+                VolumeSlider::Output => (true, crate::media_keys::output_limit(ui.sound.as_ref())),
+                VolumeSlider::Microphone => (false, 100.0),
+            };
+            // A balance set in Settings needs a write per channel.
+            let balanced = ui
+                .state
+                .borrow()
+                .balanced_volume_write(output, value.clamp(0.0, limit));
+            let in_drag = ui.feedback(slider).borrow_mut().write_started();
+            let ui = ui.clone();
+            let landed = move |muted: Option<bool>| {
+                ui.slider_write_landed(slider, in_drag, changed, muted);
+            };
+            let written = move |result: Option<String>| {
+                if result.is_none() {
+                    landed(None);
+                    return;
+                }
+                crate::media_keys::wpctl(&["set-mute", node, mute], move |result| {
+                    if result.is_none() {
+                        landed(None);
+                        return;
+                    }
+                    crate::media_keys::wpctl(&["get-volume", node], move |result| {
+                        landed(
+                            result
+                                .as_deref()
+                                .and_then(crate::media_keys::parse_volume)
+                                .map(|(_, muted)| muted),
+                        );
+                    });
+                });
+            };
+            if let Some(args) = balanced {
+                let args = args.each_ref().map(String::as_str);
+                crate::media_keys::audio_command("pw-cli", &args, written);
+            } else {
+                let level = logic::wpctl_volume_arg_with_limit(value, limit);
+                crate::media_keys::wpctl(&["set-volume", node, &level], written);
+            }
+        });
+    }
+    // GNOME's slider emits drag-begin when the press is recognised, before
+    // the handle moves (js/ui/slider.js `_onPanBegin`); GtkRange moves the
+    // value from its own click gesture first, so the press is seen here in
+    // the capture phase.
+    let drag = gtk::EventControllerLegacy::new();
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(ui);
+    drag.connect_event(move |_, event| {
+        if let Some(ui) = weak.upgrade() {
+            match event.event_type() {
+                gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => {
+                    ui.feedback(slider).borrow_mut().drag_begin();
+                }
+                gtk::gdk::EventType::ButtonRelease
+                | gtk::gdk::EventType::TouchEnd
+                | gtk::gdk::EventType::TouchCancel => ui.slider_drag_end(slider),
+                _ => {}
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    scale.add_controller(drag);
+    // A drag the menu's closing cuts short still ends (slider.js ends its
+    // pan on a broken grab too).
+    let weak = Rc::downgrade(ui);
+    scale.connect_unmap(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            ui.slider_drag_end(slider);
+        }
+    });
+}
+
 fn audio(w: &Rc<Widgets>) {
     // Hide initial default actors until the first complete graph arrives.
     if let Some(row) = w.volume.parent() {
@@ -1589,6 +1626,7 @@ fn audio(w: &Rc<Widgets>) {
     w.panel_mic.set_visible(false);
     w.panel_camera.set_visible(false);
     w.sound_arrow.set_visible(false);
+    w.input_arrow.set_visible(false);
     let ui = Rc::new(AudioUi {
         widgets: w.clone(),
         state: RefCell::default(),
@@ -1607,20 +1645,17 @@ fn audio(w: &Rc<Widgets>) {
                 "migrated",
             ],
         ),
-        privacy: privacy_settings(),
-        enforcer: RefCell::default(),
-        last_actions: RefCell::default(),
-        last_unclassified_video_sources: RefCell::default(),
-        queue: RefCell::default(),
-        drain_pending: Cell::new(false),
-        feedback: RefCell::default(),
+        privacy: OnceCell::new(),
+        output_feedback: RefCell::default(),
+        mic_feedback: RefCell::default(),
     });
-    if let Some(privacy) = ui.privacy.as_ref() {
+    {
         let weak = Rc::downgrade(&ui);
-        privacy.connect_changed(None::<&str>, move |_, _| {
-            if let Some(ui) = weak.upgrade() {
-                ui.enforce_privacy();
-            }
+        ui.privacy.get_or_init(|| {
+            Enforcer::start(None, move |policy| match weak.upgrade() {
+                Some(ui) => ui.state.borrow().privacy_scan(policy),
+                None => Default::default(),
+            })
         });
     }
     if let Some(devices) = ui.devices.as_ref() {
@@ -1645,97 +1680,8 @@ fn audio(w: &Rc<Widgets>) {
             }
         });
     }
-    for (slider, node) in [(&w.volume, SINK), (&w.mic, SOURCE)] {
-        let ui = ui.clone();
-        slider.connect_value_changed(move |s| {
-            if !ui.syncing.get() {
-                let value = s.value();
-                let changed = ui
-                    .last
-                    .borrow()
-                    .sink
-                    .is_some_and(|(old, _)| (old - value).abs() > 0.01);
-                let muted = value <= 0.0;
-                let in_drag = (node == SINK).then(|| ui.feedback.borrow_mut().write_started());
-                let ui = ui.clone();
-                crate::media_keys::wpctl(
-                    &[
-                        "set-volume",
-                        node,
-                        &if node == SINK {
-                            logic::wpctl_volume_arg_with_limit(
-                                s.value(),
-                                crate::media_keys::output_limit(ui.sound.as_ref()),
-                            )
-                        } else {
-                            logic::wpctl_volume_arg(s.value())
-                        },
-                    ],
-                    move |result| {
-                        let Some(in_drag) = in_drag else {
-                            return;
-                        };
-                        let landed = move |muted: Option<bool>| {
-                            ui.sink_write_landed(in_drag, changed, muted);
-                        };
-                        if result.is_none() {
-                            landed(None);
-                            return;
-                        }
-                        crate::media_keys::wpctl(
-                            &["set-mute", SINK, if muted { "1" } else { "0" }],
-                            move |result| {
-                                if result.is_none() {
-                                    landed(None);
-                                    return;
-                                }
-                                crate::media_keys::wpctl(&["get-volume", SINK], move |result| {
-                                    landed(
-                                        result
-                                            .as_deref()
-                                            .and_then(crate::media_keys::parse_volume)
-                                            .map(|(_, muted)| muted),
-                                    );
-                                });
-                            },
-                        );
-                    },
-                );
-            }
-        });
-    }
-    // GNOME's slider emits drag-begin when the press is recognised, before
-    // the handle moves (js/ui/slider.js `_onPanBegin`); GtkRange moves the
-    // value from its own click gesture first, so the press is seen here in
-    // the capture phase.
-    {
-        let drag = gtk::EventControllerLegacy::new();
-        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(&ui);
-        drag.connect_event(move |_, event| {
-            if let Some(ui) = weak.upgrade() {
-                match event.event_type() {
-                    gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => {
-                        ui.feedback.borrow_mut().drag_begin();
-                    }
-                    gtk::gdk::EventType::ButtonRelease
-                    | gtk::gdk::EventType::TouchEnd
-                    | gtk::gdk::EventType::TouchCancel => ui.volume_drag_end(),
-                    _ => {}
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        w.volume.add_controller(drag);
-        // A drag the menu's closing cuts short still ends (slider.js ends
-        // its pan on a broken grab too).
-        let weak = Rc::downgrade(&ui);
-        w.volume.connect_unmap(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                ui.volume_drag_end();
-            }
-        });
-    }
+    connect_volume_slider(&ui, &w.volume, VolumeSlider::Output);
+    connect_volume_slider(&ui, &w.mic, VolumeSlider::Microphone);
     w.mute
         .connect_clicked(|_| wpctl(&["set-mute", SINK, "toggle"], |_| {}));
     {
@@ -1762,6 +1708,31 @@ fn audio(w: &Rc<Widgets>) {
         });
     }
     ui.start();
+}
+
+#[cfg(test)]
+mod power_saver_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_power_saver_profile_of_a_present_daemon_counts() {
+        let power_saver = PowerSaver::default();
+        // The daemon may answer before anything follows.
+        power_saver.set_profile(Some("power-saver"));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        power_saver.follow(move |on| log.borrow_mut().push(on));
+        assert_eq!(*seen.borrow(), [true]);
+        power_saver.set_profile(Some("power-saver"));
+        assert_eq!(*seen.borrow(), [true]);
+        power_saver.set_profile(Some("balanced"));
+        power_saver.set_profile(Some("performance"));
+        assert_eq!(*seen.borrow(), [true, false]);
+        power_saver.set_profile(Some("power-saver"));
+        // The daemon went away.
+        power_saver.set_profile(None);
+        assert_eq!(*seen.borrow(), [true, false, true, false]);
+    }
 }
 
 #[cfg(test)]
@@ -1892,6 +1863,19 @@ fn battery(conn: &gio::DBusConnection, w: &Rc<Widgets>) {
         let refresh = refresh.clone();
         gauge_settings.connect_changed(Some(crate::battery_gauge::KEY), move |_, _| refresh());
         std::mem::forget(gauge_settings);
+    }
+    if let Some(a11y) = crate::settings(crate::battery_gauge::A11Y_SCHEMA) {
+        if a11y
+            .settings_schema()
+            .is_some_and(|s| s.has_key(crate::battery_gauge::HIGH_CONTRAST_KEY))
+        {
+            let refresh = refresh.clone();
+            a11y.connect_changed(
+                Some(crate::battery_gauge::HIGH_CONTRAST_KEY),
+                move |_, _| refresh(),
+            );
+            std::mem::forget(a11y);
+        }
     }
     // UPower gone answers no properties: no battery, the power icon.
     watch_name(conn, NAME, move |_| refresh());
@@ -2056,5 +2040,101 @@ mod bus_watch_tests {
                 watch.unwatch();
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod brightness_row_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn run_until(done: &dyn Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            if !glib::MainContext::default().iteration(false) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        true
+    }
+
+    /// #2247: the system bus is unreachable. The row hides without a
+    /// backlight; with one it shows and follows it.
+    // gtk::init() takes the default main context for good, so in the plain
+    // suite this returns before it. ci.yml runs it alone under xvfb with
+    // TUNA_BRIGHTNESS_ROW_TEST set; a missing display then fails it.
+    #[test]
+    fn without_a_system_bus_the_brightness_row_shows_only_with_a_backlight() {
+        if std::env::var_os("TUNA_BRIGHTNESS_ROW_TEST").is_none() {
+            eprintln!("brightness row test: TUNA_BRIGHTNESS_ROW_TEST is not set, skipped");
+            return;
+        }
+        gtk::init().expect("actual GTK display required");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("backlight");
+        std::fs::create_dir(&root).unwrap();
+        std::env::set_var("TUNA_BACKLIGHT_ROOT", &root);
+        std::env::remove_var("TUNA_BACKLIGHT_TEST_CONNECTORS");
+        std::env::set_var(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}", temp.path().join("no-bus").display()),
+        );
+
+        // The bus attempt ends in `bus_get`'s own `Err`. Before that the row
+        // is put in the wrong state, so only that arm can correct it.
+        let connect = |expect_visible: bool| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+            row.append(&scale);
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            column.append(&row);
+            let controller = crate::brightness_service::start(Rc::new(Vec::new), 0.3);
+            assert!(row.is_visible());
+            connect_system_bus(&row, &scale, &controller, |_| {
+                panic!("the test needs an unreachable system bus")
+            });
+            assert!(!row.is_visible(), "the row shows before the bus answers");
+            row.set_visible(!expect_visible);
+            assert!(
+                run_until(&|| row.is_visible() == expect_visible),
+                "without a system bus the row's visibility stayed {}",
+                !expect_visible
+            );
+            let window = gtk::Window::builder().child(&column).build();
+            window.present();
+            assert!(run_until(&|| column.is_mapped()), "window never mapped");
+            assert_eq!(row.is_visible(), expect_visible, "after opening");
+            (window, scale)
+        };
+
+        let (window, _) = connect(false);
+        window.destroy();
+
+        let device = root.join("tuna-bl");
+        std::fs::create_dir(&device).unwrap();
+        std::fs::write(device.join("type"), "platform\n").unwrap();
+        std::fs::write(device.join("max_brightness"), "1000\n").unwrap();
+        std::fs::write(device.join("brightness"), "500\n").unwrap();
+        let (window, scale) = connect(true);
+        assert_eq!(scale.value(), logic::brightness_percent(500, 1000));
+        let follows = |level: f64| {
+            assert!(
+                run_until(&|| scale.value() == level),
+                "the slider stayed at {} instead of following to {level}",
+                scale.value()
+            );
+        };
+        std::fs::write(device.join("brightness"), "800\n").unwrap();
+        follows(logic::brightness_percent(800, 1000));
+        // Writes need logind: moving the slider changes nothing, and it
+        // returns to the backlight's level.
+        scale.set_value(10.0);
+        follows(logic::brightness_percent(800, 1000));
+        let level = std::fs::read_to_string(device.join("brightness")).unwrap();
+        assert_eq!(level, "800\n");
+        window.destroy();
     }
 }

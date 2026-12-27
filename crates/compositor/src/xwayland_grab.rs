@@ -21,10 +21,19 @@
 //! the grab (`shortcuts_restored_cb`); destroying the grab or its
 //! surface releases it. A denied grab changes nothing.
 //!
-//! Not implemented: Mutter's focus lock for override-redirect windows
-//! (`meta_xwayland_grab_should_lock_focus`, gated on
-//! `xwayland-allow-grabs`). Tuna Desktop does not present
-//! override-redirect X11 windows, so there is nothing to lock onto.
+//!
+//! Focus lock (`meta_xwayland_grab_should_lock_focus`): a granted grab
+//! on an override-redirect window, which otherwise never takes keyboard
+//! focus, locks it there while `org.gnome.mutter.wayland
+//! xwayland-allow-grabs` is true (default false; read when the grab is
+//! decided). As Mutter's event handler does, only the keyboard moves:
+//! the focused window stays the focused window, and gets the keyboard
+//! back when the grab is destroyed, its window goes away or Super+Escape
+//! is pressed. Whatever takes the keyboard above it (the lock screen,
+//! the overview, a shell dialog or menu, an application popup grab, the
+//! close dialog) ends the grab, as Mutter's handler does when the focus
+//! it is given is not its own surface. The window manager applies it
+//! ([`crate::windows`], `reconcile_x11_grab_lock`).
 
 use smithay::{
     delegate_xwayland_keyboard_grab,
@@ -154,6 +163,8 @@ struct Grab {
     /// `window-associated`); then whether it inhibits shortcuts. A
     /// restore-shortcuts ends it for good.
     granted: Option<bool>,
+    /// A granted grab that locks keyboard focus on its surface.
+    lock: bool,
 }
 
 impl Grab {
@@ -166,6 +177,8 @@ impl Grab {
 pub(crate) struct XwaylandGrabs {
     _global: XWaylandKeyboardGrabState,
     rules: AccessRules,
+    /// `xwayland-allow-grabs`.
+    allow_grabs: bool,
     grabs: Vec<Grab>,
 }
 
@@ -174,6 +187,7 @@ impl XwaylandGrabs {
         Self {
             _global: XWaylandKeyboardGrabState::new::<State>(dh),
             rules: AccessRules::default(),
+            allow_grabs: false,
             grabs: Vec::new(),
         }
     }
@@ -185,6 +199,16 @@ impl XwaylandGrabs {
             .any(|grab| grab.granted == Some(true) && &grab.surface == surface && grab.live())
     }
 
+    /// The latest live grab's decision for `surface`.
+    #[cfg(test)]
+    pub(crate) fn decision(&self, surface: &WlSurface) -> Option<bool> {
+        self.grabs
+            .iter()
+            .rev()
+            .find(|grab| &grab.surface == surface && grab.live())
+            .and_then(|grab| grab.granted)
+    }
+
     /// restore-shortcuts on `surface`: its granted grabs end. Returns
     /// whether one was granted.
     pub(crate) fn restore(&mut self, surface: &WlSurface) -> bool {
@@ -192,6 +216,7 @@ impl XwaylandGrabs {
         for grab in &mut self.grabs {
             if grab.granted == Some(true) && &grab.surface == surface && grab.live() {
                 grab.granted = Some(false);
+                grab.lock = false;
                 restored = true;
             }
         }
@@ -204,7 +229,34 @@ impl XwaylandGrabs {
         self.rules = rules;
     }
 
-    fn decide(&self, window: &X11Surface) -> bool {
+    /// The surface the latest live locking grab holds keyboard focus on.
+    pub(crate) fn lock_surface(&self) -> Option<WlSurface> {
+        self.grabs
+            .iter()
+            .rev()
+            .find(|grab| grab.lock && grab.live())
+            .map(|grab| grab.surface.clone())
+    }
+
+    /// Something above the grabs took the keyboard: the locking grabs
+    /// end (`meta_xwayland_keyboard_grab_end`, shortcuts included).
+    pub(crate) fn end_locks(&mut self) {
+        for grab in &mut self.grabs {
+            if grab.lock {
+                grab.granted = Some(false);
+                grab.lock = false;
+            }
+        }
+    }
+
+    /// `xwayland-allow-grabs`, for grabs decided from now on.
+    pub(crate) fn set_allow_grabs(&mut self, allow: bool) {
+        self.allow_grabs = allow;
+    }
+
+    /// Whether the grab is granted, and whether it locks focus
+    /// (`meta_xwayland_grab_should_lock_focus`).
+    fn decide(&self, window: &X11Surface) -> (bool, bool) {
         let (class, instance) = (window.class(), window.instance());
         let granted = self
             .rules
@@ -214,7 +266,8 @@ impl XwaylandGrabs {
             if granted { "granted" } else { "denied" },
             window.window_id(),
         );
-        granted
+        let lock = granted && self.allow_grabs && window.is_override_redirect();
+        (granted, lock)
     }
 }
 
@@ -252,10 +305,11 @@ impl State {
             .iter()
             .any(|grab| grab.granted.is_none() && &grab.surface == surface);
         if pending {
-            let granted = grabs.decide(window);
+            let (granted, lock) = grabs.decide(window);
             for grab in &mut grabs.grabs {
                 if grab.granted.is_none() && &grab.surface == surface {
                     grab.granted = Some(granted);
+                    grab.lock = lock;
                 }
             }
         }
@@ -264,6 +318,11 @@ impl State {
     /// Replace the user's `xwayland-grab-access-rules` entries.
     pub(crate) fn set_xwayland_grab_access_rules(&mut self, rules: AccessRules) {
         self.protocols.xwayland_grabs.set_rules(rules);
+    }
+
+    /// Follow `xwayland-allow-grabs`.
+    pub(crate) fn set_xwayland_allow_grabs(&mut self, allow: bool) {
+        self.protocols.xwayland_grabs.set_allow_grabs(allow);
     }
 }
 
@@ -280,18 +339,22 @@ impl XWaylandKeyboardGrabHandler for State {
     fn grab(&mut self, surface: WlSurface, _seat: Seat<Self>, grab: XWaylandKeyboardGrab<Self>) {
         let grabs = &mut self.protocols.xwayland_grabs;
         grabs.grabs.retain(Grab::live);
-        let granted = match x11_window(&surface) {
-            Some(window) => Some(grabs.decide(&window)),
-            None if get_role(&surface).is_some() => None,
+        let (granted, lock) = match x11_window(&surface) {
+            Some(window) => {
+                let (granted, lock) = grabs.decide(&window);
+                (Some(granted), lock)
+            }
+            None if get_role(&surface).is_some() => (None, false),
             None => {
                 eprintln!("tuna-compositor: xwayland: cannot grant a keyboard grab to a surface without a role");
-                Some(false)
+                (Some(false), false)
             }
         };
         grabs.grabs.push(Grab {
             resource: grab.grab().clone(),
             surface,
             granted,
+            lock,
         });
     }
 }
@@ -378,13 +441,13 @@ mod tests {
 /// The real path: a spawned Xwayland, Smithay's X11 window manager on
 /// this crate's handlers, and an X11 client issuing `XGrabKeyboard`.
 #[cfg(test)]
-mod xwayland_tests {
+pub(crate) mod xwayland_tests {
     use super::*;
     use smithay::{
         input::keyboard::XkbConfig,
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
-            calloop::EventLoop,
+            calloop::{EventLoop, RegistrationToken},
             wayland_server::{backend::GlobalId, Display},
         },
         utils::SERIAL_COUNTER,
@@ -404,21 +467,49 @@ mod xwayland_tests {
 
     use crate::xwayland::X11ManagerEvent;
 
-    const LIMIT: Duration = Duration::from_secs(30);
+    pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
-    struct Session {
-        // Dropped first: XWayland's drop disconnects (and so ends) the server.
-        event_loop: EventLoop<'static, State>,
-        display: Display<State>,
-        state: State,
-        x: RustConnection,
-        root: u32,
+    pub(crate) struct Session {
+        /// The event source that owns the server and its display number.
+        xwayland: Option<RegistrationToken>,
+        pub(crate) event_loop: EventLoop<'static, State>,
+        pub(crate) display: Display<State>,
+        pub(crate) state: State,
+        pub(crate) x: RustConnection,
+        pub(crate) root: u32,
         may_grab: u32,
         _output: GlobalId,
+        /// `:N`, for a test's own X11 clients.
+        pub(crate) display_name: String,
+        pub(crate) server_pid: Option<u32>,
+    }
+
+    /// The window manager's sources hold the loop they are in, so dropping
+    /// the loop alone frees neither: the server would run on and keep one of
+    /// the 33 displays Smithay tries until the test process ends, and its
+    /// lock file after that.
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.state.xwm = None;
+            if let Some(xwayland) = self.xwayland.take() {
+                self.event_loop.handle().remove(xwayland);
+            }
+        }
+    }
+
+    /// The first X server of a boot makes the socket directory; in a
+    /// container that is these tests.
+    fn make_socket_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = "/tmp/.X11-unix";
+        if std::fs::create_dir(path).is_ok() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        }
     }
 
     impl Session {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
+            make_socket_directory();
             let display = Display::<State>::new().unwrap();
             let dh = display.handle();
             let mut state = State::new(&dh);
@@ -454,11 +545,14 @@ mod xwayland_tests {
                 |_| {},
             )
             .expect("Xwayland must be installed for the real grab path");
+            let server_pid = client
+                .get_data::<smithay::xwayland::XWaylandClientData>()
+                .and_then(|data| data.process_id());
             let handle = event_loop.handle();
             let wm_handle = handle.clone();
             let started = std::rc::Rc::new(std::cell::Cell::new(None));
             let ready = started.clone();
-            handle
+            let xwayland = handle
                 .insert_source(xwayland, move |event, _, state: &mut State| match event {
                     XWaylandEvent::Ready {
                         x11_socket,
@@ -491,6 +585,7 @@ mod xwayland_tests {
                 .unwrap()
                 .atom;
             Self {
+                xwayland: Some(xwayland),
                 event_loop,
                 display,
                 state,
@@ -498,15 +593,17 @@ mod xwayland_tests {
                 root,
                 may_grab,
                 _output: output_global,
+                display_name,
+                server_pid,
             }
         }
 
-        fn pump(&mut self) {
+        pub(crate) fn pump(&mut self) {
             pump(&mut self.event_loop, &mut self.display, &mut self.state);
             while self.x.poll_for_event().unwrap().is_some() {}
         }
 
-        fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        pub(crate) fn until(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
             let deadline = Instant::now() + LIMIT;
             while !done(self) {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -634,7 +731,22 @@ mod xwayland_tests {
             .dispatch(Some(Duration::from_millis(5)), state)
             .unwrap();
         display.dispatch_clients(state).unwrap();
+        state.retain_clipboard();
+        state.start_x11_transfers(&event_loop.handle());
         display.flush_clients().unwrap();
+    }
+
+    /// A held file has no links once its path is removed, whoever takes the
+    /// display next.
+    #[test]
+    fn a_finished_session_gives_its_display_back() {
+        use std::os::unix::fs::MetadataExt;
+        let session = Session::start();
+        let number = &session.display_name[1..];
+        let lock = std::fs::File::open(format!("/tmp/.X{number}-lock")).unwrap();
+        assert_eq!(lock.metadata().unwrap().nlink(), 1);
+        drop(session);
+        assert_eq!(lock.metadata().unwrap().nlink(), 0, "the display leaked");
     }
 
     #[test]

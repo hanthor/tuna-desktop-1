@@ -18,45 +18,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use tuna_shell_control::gsettings::KEYBOARD_A11Y_SCHEMA;
 use tuna_shell_control::KeyboardAid;
 
-/// The setting an aid lives in.
-pub fn key_of(aid: KeyboardAid) -> &'static str {
-    match aid {
-        KeyboardAid::StickyKeys => "stickykeys-enable",
-        KeyboardAid::SlowKeys => "slowkeys-enable",
-    }
-}
-
-/// GNOME's dialog wording: title, description, and the labels of the
-/// keep-on and keep-off buttons.
-pub fn dialog_text(
-    aid: KeyboardAid,
-    enabled: bool,
-) -> (&'static str, &'static str, &'static str, &'static str) {
-    let (on, off) = if enabled {
-        ("Leave On", "Turn Off")
-    } else {
-        ("Turn On", "Leave Off")
-    };
-    let (title, description) = match (aid, enabled) {
-        (KeyboardAid::SlowKeys, true) => (
-            "Slow Keys Turned On",
-            "You just held down the Shift key for 8 seconds. This is the shortcut for the Slow Keys feature, which affects the way your keyboard works.",
-        ),
-        (KeyboardAid::SlowKeys, false) => (
-            "Slow Keys Turned Off",
-            "You just held down the Shift key for 8 seconds. This is the shortcut for the Slow Keys feature, which affects the way your keyboard works.",
-        ),
-        (KeyboardAid::StickyKeys, true) => (
-            "Sticky Keys Turned On",
-            "You just pressed the Shift key 5 times in a row. This is the shortcut for the Sticky Keys feature, which affects the way your keyboard works.",
-        ),
-        (KeyboardAid::StickyKeys, false) => (
-            "Sticky Keys Turned Off",
-            "You just pressed two keys at once, or pressed the Shift key 5 times in a row. This turns off the Sticky Keys feature, which affects the way your keyboard works.",
-        ),
-    };
-    (title, description, on, off)
-}
+use crate::input_aid_rules::{dialog_text, key_of};
 
 /// The confirmation dialog: GNOME's ModalDialog with a message and two
 /// buttons. Escape picks the button that undoes nothing new: "Turn Off"
@@ -64,6 +26,8 @@ pub fn dialog_text(
 pub struct KbdA11yDialog {
     settings: Option<gio::Settings>,
     window: gtk::Window,
+    /// The modal fade in and out (`ModalDialog`, 100 ms).
+    fade: crate::transient::ModalFade,
     title: gtk::Label,
     body: gtk::Label,
     on: gtk::Button,
@@ -117,6 +81,7 @@ impl KbdA11yDialog {
         window.set_child(Some(&card));
         let ui = Rc::new(Self {
             settings: crate::settings(KEYBOARD_A11Y_SCHEMA),
+            fade: crate::transient::ModalFade::new(&window),
             window,
             title,
             body,
@@ -157,13 +122,18 @@ impl KbdA11yDialog {
             self.dismiss();
             return;
         }
+        self.ask(aid, enabled);
+    }
+
+    /// Put the confirmation of `aid`'s switch on screen.
+    pub(crate) fn ask(&self, aid: KeyboardAid, enabled: bool) {
         let (title, body, on, off) = dialog_text(aid, enabled);
         self.title.set_text(title);
         self.body.set_text(body);
         self.on.set_label(on);
         self.off.set_label(off);
         self.pending.set(Some((aid, enabled)));
-        self.window.present();
+        self.fade.present();
         // The default button holds the focus: keep the new state.
         if enabled {
             self.on.grab_focus();
@@ -174,7 +144,7 @@ impl KbdA11yDialog {
 
     pub fn dismiss(&self) {
         self.pending.set(None);
-        self.window.set_visible(false);
+        self.fade.hide();
     }
 
     fn save(&self, aid: KeyboardAid, enabled: bool) {
@@ -189,7 +159,7 @@ impl KbdA11yDialog {
         if let Some((aid, _)) = self.pending.take() {
             self.save(aid, enabled);
         }
-        self.window.set_visible(false);
+        self.fade.hide();
     }
 }
 

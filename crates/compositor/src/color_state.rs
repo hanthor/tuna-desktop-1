@@ -41,7 +41,7 @@
 //! `clutter-color-pipeline-shader.c`, `clutter-color-utils.c`,
 //! `src/backends/meta-color-device.c` (`update_color_state`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::icc;
@@ -330,12 +330,57 @@ pub enum IccModel {
     Lut3d(Arc<Vec<[f32; 3]>>),
 }
 
+impl IccModel {
+    /// The heap bytes of the sampled curves or grid.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            IccModel::MatrixShaper { trc: None, .. } => 0,
+            IccModel::MatrixShaper { trc: Some(trc), .. } => {
+                trc.iter().map(|c| std::mem::size_of_val(&c[..])).sum()
+            }
+            IccModel::Lut3d(grid) => std::mem::size_of_val(&grid[..]),
+        }
+    }
+}
+
+/// Bytes charged to a client's budget; given back when the last colour
+/// state (or clone) holding it drops.
+#[derive(Debug)]
+pub(crate) struct IccCharge {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl IccCharge {
+    /// Charge `bytes` to `used`, or `None` when that would pass `budget`.
+    /// Only the dispatch thread charges; a drop elsewhere can only make room.
+    pub(crate) fn new(used: &Arc<AtomicUsize>, bytes: usize, budget: usize) -> Option<Self> {
+        let total = used.load(Ordering::Acquire).checked_add(bytes)?;
+        if total > budget {
+            return None;
+        }
+        used.fetch_add(bytes, Ordering::AcqRel);
+        Some(Self {
+            used: used.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for IccCharge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// An ICC colour state (`ClutterColorStateIcc`).
 #[derive(Debug, Clone)]
 pub struct Icc {
-    bytes: Arc<[u8]>,
     checksum: [u8; 16],
     model: IccModel,
+    /// What a client's profile costs that client, for as long as any
+    /// surface or image description holds this state.
+    charge: Option<Arc<IccCharge>>,
 }
 
 impl Icc {
@@ -356,14 +401,20 @@ impl Icc {
             None => IccModel::Lut3d(Arc::new(lut3d_model(profile.bytes())?)),
         };
         Ok(Self {
-            bytes: Arc::from(profile.bytes()),
             checksum,
             model,
+            charge: None,
         })
     }
 
-    pub fn bytes(&self) -> &Arc<[u8]> {
-        &self.bytes
+    /// The bytes this state itself keeps: its derived model and the state.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<ColorState>() + self.model.heap_bytes()
+    }
+
+    pub(crate) fn charged(mut self, charge: IccCharge) -> Self {
+        self.charge = Some(Arc::new(charge));
+        self
     }
 
     pub fn model(&self) -> &IccModel {
@@ -827,6 +878,25 @@ impl Transform {
         };
         [c[0] * a, c[1] * a, c[2] * a, a]
     }
+
+    /// Scale the linear source channels ahead of the colour-space matrix.
+    ///
+    /// Used to apply Night Light in linear light during the final HDR
+    /// output transform rather than in gamma-2.2 blending or via CRTC
+    /// `GAMMA_LUT`/`CTM`.
+    pub fn with_linear_gains(&self, gains: [f32; 3]) -> Self {
+        let mut matrix = self.matrix;
+        for row in &mut matrix {
+            for (col, gain) in row.iter_mut().zip(gains) {
+                *col *= gain;
+            }
+        }
+        Self {
+            decode: self.decode.clone(),
+            matrix,
+            encode: self.encode,
+        }
+    }
 }
 
 /// The colour state of every output: `update_color_state` for
@@ -1107,5 +1177,50 @@ mod tests {
             transform(&default, &blending).is_none(),
             "storage range is not a pixel conversion"
         );
+    }
+
+    #[test]
+    fn linear_gains_scale_in_linear_light_before_pq_encode() {
+        let params = hdr_output_params();
+        let hdr = ColorState::params(params);
+        let blending = ColorState::params(blending_params(&params));
+        let to_blending = transform(&hdr, &blending).unwrap();
+        let to_output = transform(&blending, &hdr).unwrap();
+        let gains = crate::night_light::gains_f32(crate::night_light::temperature_to_gains(2700));
+        let tinted = to_output.with_linear_gains(gains);
+
+        // SDR white [1, 1, 1] and an HDR highlight (> 1.0 in extended sRGB).
+        let highlight = to_blending.apply([0.75, 0.75, 0.75, 1.0]);
+        for sample in [[1.0, 1.0, 1.0, 1.0], highlight] {
+            let got = tinted.apply(sample);
+            // Reference: decode gamma 2.2 -> linear sRGB, scale by gains,
+            // convert linear sRGB -> BT.2020, then encode PQ.
+            let lin_scaled = [
+                power(sample[0], 2.2) * gains[0],
+                power(sample[1], 2.2) * gains[1],
+                power(sample[2], 2.2) * gains[2],
+            ];
+            let m = &to_output.matrix;
+            let bt = [
+                m[0][0] * lin_scaled[0] + m[0][1] * lin_scaled[1] + m[0][2] * lin_scaled[2],
+                m[1][0] * lin_scaled[0] + m[1][1] * lin_scaled[1] + m[1][2] * lin_scaled[2],
+                m[2][0] * lin_scaled[0] + m[2][1] * lin_scaled[1] + m[2][2] * lin_scaled[2],
+            ];
+            let want = [pq_inv_eotf(bt[0]), pq_inv_eotf(bt[1]), pq_inv_eotf(bt[2])];
+            for ch in 0..3 {
+                assert!(near(got[ch], want[ch], 1e-5), "{got:?} != {want:?}");
+            }
+            // Gamma-space tinting over-dims green and blue substantially.
+            let gamma_tinted = to_output.apply([
+                sample[0] * gains[0],
+                sample[1] * gains[1],
+                sample[2] * gains[2],
+                1.0,
+            ]);
+            assert!(
+                (got[2] - gamma_tinted[2]).abs() > 0.05,
+                "linear-light {got:?} should differ clearly from gamma-space {gamma_tinted:?}"
+            );
+        }
     }
 }

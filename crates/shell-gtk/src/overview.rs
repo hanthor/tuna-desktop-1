@@ -19,7 +19,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use tuna_shell_host::apps::AppEntry;
 
 use crate::app_favorites::AppFavorites;
-use crate::app_menu::{AppMenus, Subject};
+use crate::app_menu::{AppMenus, Subject, WindowApp};
 use crate::live_apps::LiveApps;
 use crate::switcheroo::Switcheroo;
 
@@ -70,6 +70,17 @@ pub trait OverviewActions {
     fn mru(&self) -> Vec<u64> {
         Vec::new()
     }
+    /// Whether raising window `id` stays on the active workspace.
+    fn on_this_workspace(&self, _id: u64) -> bool {
+        true
+    }
+    /// `windows` in the order an app's are raised in: those on this
+    /// workspace first, each group most recently used first.
+    fn raise_order(&self, mut windows: Vec<u64>) -> Vec<u64> {
+        let mru = self.mru();
+        windows.sort_by_key(|id| mru.iter().position(|m| m == id).unwrap_or(usize::MAX));
+        windows
+    }
     /// Minimize a window (Dash to Dock's minimize actions).
     fn minimize_window(&self, _id: u64) {}
     /// Switch `step` workspaces down (positive) or up.
@@ -89,6 +100,8 @@ struct MirrorItem {
     icon: Option<String>,
     entry: Option<AppEntry>,
     windows: Vec<u64>,
+    /// The window-backed app it is without an entry.
+    window: Option<WindowApp>,
     uri: Option<String>,
 }
 
@@ -136,9 +149,10 @@ impl Activation {
     }
 }
 
-/// The running window `entry` raises: the dash's first match after
-/// sorting by window ID. The app ID selects a route; the compositor
-/// validates the window token.
+/// The running window `entry` raises: the lowest window ID among those
+/// on this workspace, else among all, as activating one elsewhere
+/// switches there. The app ID selects a route; the compositor validates
+/// the window token.
 fn running_window(actions: &dyn OverviewActions, entry: &AppEntry) -> Option<u64> {
     let app_id = entry
         .app_id
@@ -149,7 +163,7 @@ fn running_window(actions: &dyn OverviewActions, entry: &AppEntry) -> Option<u64
         .into_iter()
         .filter(|(_, app)| !app_id.is_empty() && app.as_deref() == Some(app_id))
         .map(|(id, _)| id)
-        .min()
+        .min_by_key(|id| (!actions.on_this_workspace(*id), *id))
 }
 
 /// `AppIcon.activate`: launch a stopped app, open another window of a
@@ -266,6 +280,18 @@ fn connect_live_app_activation(
     tile.add_controller(middle);
 }
 
+/// The dash's background around `row`, its items. The background's
+/// padding is the row's margin (style.css `.dash-content`), as GTK 4.22
+/// leaves a parent's padding out of accessible bounds.
+fn dash_background(row: &gtk::Box) -> gtk::Box {
+    row.add_css_class("dash-content");
+    let background = gtk::Box::new(row.orientation(), 0);
+    background.add_css_class("overview-dash");
+    background.set_halign(gtk::Align::Center);
+    background.append(row);
+    background
+}
+
 /// One dash item (`#dash .overview-tile`): the 64px icon in a 76px
 /// rounded tile, with GNOME's running dot under it while it runs, and
 /// the app's launcher-entry badge and progress on the icon.
@@ -287,7 +313,7 @@ fn dash_tile(
     image.set_halign(gtk::Align::Center);
     image.set_valign(gtk::Align::Center);
     let (decorated, decor) = crate::launcher_entry::Decor::wrap(&image);
-    frame.append(&decorated);
+    frame.append(&crate::dash_motion::IconScale::new(&decorated, &image));
     tile.set_child(Some(&frame));
     let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     dot.add_css_class("app-grid-running-dot");
@@ -339,6 +365,8 @@ struct DashWant {
     icon: Option<String>,
     entry: Option<AppEntry>,
     windows: Vec<u64>,
+    /// The window-backed app it is without an entry.
+    window: Option<WindowApp>,
     /// A place (Dash to Dock's trash or a mount) the item opens.
     uri: Option<String>,
 }
@@ -549,11 +577,8 @@ impl DashDnd {
         }
         let space = gtk::Box::new(gtk::Orientation::Vertical, 0);
         space.add_css_class("dash-placeholder");
-        if self.vertical.get() {
-            space.set_size_request(32, 64);
-        } else {
-            space.set_size_request(64, 32);
-        }
+        let (width, height) = crate::dash_motion::placeholder_size(self.vertical.get());
+        space.set_size_request(width, height);
         let item = crate::dash_motion::DashItem::new("placeholder", &space, "");
         let before = self
             .shown_items()
@@ -650,9 +675,25 @@ impl DashDnd {
     /// The row takes drops of apps dragged over it.
     fn accept_drops_on_row(self: &Rc<Self>) {
         let target = gtk::DropTarget::new(gtk::glib::Type::STRING, gtk::gdk::DragAction::MOVE);
+        // The target is the dash's background, so that a drop on its edge
+        // still lands; the places are the row's.
+        let row = self.row.clone();
+        let on = row.parent().unwrap_or_else(|| row.clone().upcast());
+        let in_row = {
+            let (row, on) = (row.downgrade(), on.downgrade());
+            move |x: f64, y: f64| {
+                row.upgrade()
+                    .zip(on.upgrade())
+                    .and_then(|(row, on)| {
+                        on.compute_point(&row, &gtk::graphene::Point::new(x as f32, y as f32))
+                    })
+                    .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())))
+            }
+        };
         {
-            let dnd = self.clone();
+            let (dnd, in_row) = (self.clone(), in_row.clone());
             target.connect_motion(move |_, x, y| {
+                let (x, y) = in_row(x, y);
                 if dnd.over(x, y) {
                     gtk::gdk::DragAction::MOVE
                 } else {
@@ -666,9 +707,12 @@ impl DashDnd {
         }
         {
             let dnd = self.clone();
-            target.connect_drop(move |_, _, x, y| dnd.accept(x, y));
+            target.connect_drop(move |_, _, x, y| {
+                let (x, y) = in_row(x, y);
+                dnd.accept(x, y)
+            });
         }
-        self.row.add_controller(target);
+        on.add_controller(target);
     }
 
     /// Show Apps takes a dragged favorite to unpin it.
@@ -723,14 +767,15 @@ fn dash_drag_source(button: &gtk::Button, image: &gtk::Image, app_id: String, dn
     button.add_controller(source);
 }
 
-/// The windows a dash item stands for, most recently used first: its
-/// app's, or the one window of a window-backed item.
+/// The windows a dash item stands for, in
+/// [`OverviewActions::raise_order`]: its app's, or those of a
+/// window-backed app.
 fn item_windows(
     actions: &dyn OverviewActions,
     entry: Option<&Rc<RefCell<AppEntry>>>,
-    window: Option<u64>,
+    window: Option<&WindowApp>,
 ) -> Vec<u64> {
-    let mut windows: Vec<u64> = match entry {
+    let windows: Vec<u64> = match entry {
         Some(entry) => {
             let app_id = entry.borrow().app_id.clone();
             let app_id = app_id
@@ -744,11 +789,9 @@ fn item_windows(
                 .map(|(id, _)| id)
                 .collect()
         }
-        None => window.into_iter().collect(),
+        None => window.map_or_else(Vec::new, |app| app.windows(&actions.running())),
     };
-    let mru = actions.mru();
-    windows.sort_by_key(|id| mru.iter().position(|m| m == id).unwrap_or(usize::MAX));
-    windows
+    actions.raise_order(windows)
 }
 
 /// Dash to Dock's click and scroll actions on a dock item: in capture,
@@ -758,8 +801,9 @@ fn dock_actions(
     button: &gtk::Button,
     dock: &Rc<crate::dock::Dock>,
     actions: &Rc<dyn OverviewActions>,
+    previews: &Rc<crate::dock_previews::DockPreviews>,
     entry: Option<Rc<RefCell<AppEntry>>>,
-    window: Option<u64>,
+    window: Option<WindowApp>,
 ) {
     use crate::dock::Plan;
     let click = gtk::GestureClick::new();
@@ -767,6 +811,7 @@ fn dock_actions(
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let (dock, actions, entry) = (dock.clone(), actions.clone(), entry.clone());
+        let (previews, window) = (previews.clone(), window.clone());
         let tile = button.downgrade();
         click.connect_released(move |gesture, _, x, y| {
             let prefs = dock.prefs();
@@ -777,9 +822,8 @@ fn dock_actions(
             if !tile.contains(x, y) {
                 return;
             }
-            let shift = gesture
-                .current_event_state()
-                .contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            let state = gesture.current_event_state();
+            let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             let action = match (gesture.current_button(), shift) {
                 (gtk::gdk::BUTTON_PRIMARY, false) => prefs.click_action,
                 (gtk::gdk::BUTTON_PRIMARY, true) => prefs.shift_click_action,
@@ -787,9 +831,17 @@ fn dock_actions(
                 (gtk::gdk::BUTTON_MIDDLE, true) => prefs.shift_middle_click_action,
                 _ => return,
             };
-            let windows = item_windows(actions.as_ref(), entry.as_ref(), window);
-            let plan =
-                crate::dock::plan_click(action, &windows, dock.focused(actions.focused_window()));
+            let windows = item_windows(actions.as_ref(), entry.as_ref(), window.as_ref());
+            let how = crate::dock::Click {
+                plain: gesture.current_button() == gtk::gdk::BUTTON_PRIMARY
+                    && !state.intersects(
+                        gtk::gdk::ModifierType::SHIFT_MASK | gtk::gdk::ModifierType::CONTROL_MASK,
+                    ),
+                overview: dock.in_overview(),
+                urgent: previews.urgent(&windows),
+            };
+            let focused = dock.focused(actions.focused_window());
+            let plan = crate::dock::plan_click(action, &windows, focused, how);
             crate::dock::trace(format_args!(
                 "click {action:?} windows={windows:?} -> {plan:?}"
             ));
@@ -816,6 +868,22 @@ fn dock_actions(
                 }
                 Plan::Close(ids) => ids.into_iter().for_each(|id| actions.close_window(id)),
                 Plan::Overview => actions.open_overview(),
+                Plan::Previews => {
+                    let key = match (&entry, &window) {
+                        (Some(entry), _) => format!("app:{}", entry.borrow().app_id),
+                        (None, window) => window.as_ref().map(WindowApp::key).unwrap_or_default(),
+                    };
+                    let (actions, entry) = (actions.clone(), entry.clone());
+                    let window = window.clone();
+                    previews.toggle(
+                        &dock,
+                        &tile,
+                        key,
+                        Rc::new(move || {
+                            item_windows(actions.as_ref(), entry.as_ref(), window.as_ref())
+                        }),
+                    );
+                }
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
         });
@@ -830,7 +898,7 @@ fn dock_actions(
         if !prefs.enabled || prefs.scroll_action != crate::dock::ScrollAction::CycleWindows {
             return glib::Propagation::Proceed;
         }
-        let windows = item_windows(actions.as_ref(), entry.as_ref(), window);
+        let windows = item_windows(actions.as_ref(), entry.as_ref(), window.as_ref());
         let focused = dock.focused(actions.focused_window());
         match crate::dock::plan_scroll(prefs.scroll_action, &windows, focused, dy) {
             crate::dock::ScrollPlan::Activate(id) => {
@@ -910,9 +978,32 @@ fn layer_window(app: &gtk::Application, namespace: &str, css: &str) -> gtk::Appl
 }
 
 /// The overview's shell surfaces.
+/// What a swipe's phase does to the search entry and dash while the
+/// overview is not yet open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SwipeChrome {
+    Show,
+    /// Once the release has eased back over this many milliseconds.
+    Hide(f64),
+    Keep,
+}
+
+fn swipe_chrome(state: f64, settle_ms: Option<f64>) -> SwipeChrome {
+    match settle_ms {
+        None if state > 0.0 => SwipeChrome::Show,
+        Some(ms) if state < 1.0 => SwipeChrome::Hide(ms),
+        _ => SwipeChrome::Keep,
+    }
+}
+
 pub struct OverviewUi {
     search: gtk::ApplicationWindow,
     entry: gtk::SearchEntry,
+    /// The results and the provider sections, which fade as one.
+    results_area: gtk::Box,
+    results_fade: Rc<crate::search_fade::SearchFade>,
+    /// The app grid's fade under search.
+    grid_search_fade: Rc<crate::search_fade::SearchFade>,
     results: gtk::Box,
     /// One section per search provider with hits, in provider order.
     provider_box: gtk::Box,
@@ -921,6 +1012,8 @@ pub struct OverviewUi {
     /// `org.gnome.desktop.search-providers`, kept so its `changed`
     /// reloads the providers.
     _provider_settings: Option<gio::Settings>,
+    /// Extensions' results, once their host exists.
+    extension_search: RefCell<Option<Rc<crate::extension_search::ExtensionSearch>>>,
     /// Cancels the in-flight provider search on the next keystroke.
     search_cancel: RefCell<Option<gio::Cancellable>>,
     /// Whether the compositor was last told search is active.
@@ -946,6 +1039,8 @@ pub struct OverviewUi {
     dash_labels: Rc<crate::dash_motion::Labels>,
     /// Dash to Dock: the dash kept on screen outside the overview.
     dock: Rc<crate::dock::Dock>,
+    /// The docks' window-preview menu.
+    dock_previews: Rc<crate::dock_previews::DockPreviews>,
     /// Show Apps' icon, sized with the dock's icons.
     show_apps_image: Option<gtk::Image>,
     /// The dash's dim while a window preview is dragged (wire 0.67).
@@ -970,6 +1065,10 @@ pub struct OverviewUi {
     want_apps: std::cell::Cell<bool>,
     /// The session's first overview has played GNOME's startup animation.
     startup_played: std::cell::Cell<bool>,
+    /// A swipe mapped the search entry and dash before the overview opened.
+    swipe_revealed: Cell<bool>,
+    /// Outdates the pending hide of an earlier swipe's release.
+    swipe_generation: Cell<u64>,
     /// The startup animation's frame callback while it runs.
     startup_tick: Rc<RefCell<Option<gtk::TickCallbackId>>>,
     /// GNOME's app folder dialog.
@@ -986,6 +1085,12 @@ pub struct OverviewUi {
     apps_shown: Cell<bool>,
     /// The grid's fade in and out (animateSwitch).
     grid_fade: Rc<crate::grid_animation::Slot>,
+    /// Show Apps' slide of the grid, apart from its fades so that a search
+    /// typed or cleared mid-slide leaves it running.
+    grid_slide: Rc<crate::grid_slide::GridSlide>,
+    /// Whether the running slide also draws the opacity (a reversal from a
+    /// part-faded grid); a search fade takes it over.
+    slide_fades: Rc<Cell<bool>>,
     /// The next Show Apps toggle is a swipe's release: the grid eases
     /// over this many milliseconds instead of fading.
     swipe_settle: Cell<Option<f64>>,
@@ -1124,9 +1229,12 @@ impl OverviewUi {
         provider_box.add_css_class("overview-providers");
         provider_box.set_halign(gtk::Align::Center);
         provider_box.set_visible(false);
+        let results_area = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        results_area.set_visible(false);
+        results_area.append(&results);
+        results_area.append(&provider_box);
         column.append(&entry);
-        column.append(&results);
-        column.append(&provider_box);
+        column.append(&results_area);
         search.set_child(Some(&column));
 
         // Search providers: bound when the bus is up, and loaded again
@@ -1198,12 +1306,11 @@ impl OverviewUi {
         dash.set_keyboard_mode(KeyboardMode::None);
         dash.set_title(Some("Dash"));
         let dash_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        dash_row.add_css_class("overview-dash");
-        dash_row.set_halign(gtk::Align::Center);
+        let dash_background = dash_background(&dash_row);
         let dash_scroll = gtk::ScrolledWindow::new();
         dash_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
         dash_scroll.set_propagate_natural_width(true);
-        dash_scroll.set_child(Some(&dash_row));
+        dash_scroll.set_child(Some(&dash_background));
         dash.set_child(Some(&dash_scroll));
         let dock = crate::dock::Dock::new(&dash);
 
@@ -1221,7 +1328,20 @@ impl OverviewUi {
         // workspace thumbnails and above the dash. The top follows the
         // monitor's height with the compositor's strip (`app_grid_margin`).
         grid.set_margin(Edge::Top, app_grid_margin(primary_monitor_size().1));
-        grid.set_margin(Edge::Bottom, 127);
+        // The surface reaches the monitor's bottom, so the grid can slide
+        // in from below it, behind the dash (the compositor stacks the dash
+        // above it); the content keeps `GRID_BOTTOM` clear and only
+        // the area above takes input, leaving the dash its clicks.
+        grid.connect_realize(|grid| {
+            if let Some(surface) = grid.surface() {
+                surface.connect_layout(|surface, width, height| {
+                    let height = crate::grid_slide::input_height(height);
+                    surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(
+                        &gtk::cairo::RectangleInt::new(0, 0, width, height),
+                    )));
+                });
+            }
+        });
         grid.set_keyboard_mode(KeyboardMode::None);
         grid.set_title(Some("App Grid"));
 
@@ -1243,14 +1363,19 @@ impl OverviewUi {
         let selection = Rc::new(crate::search_nav::Selection::new(
             vec![results.clone().upcast(), provider_box.clone().upcast()],
             search.clone().upcast(),
+            entry.clone(),
         ));
         let ui = Rc::new(RefCell::new(Self {
             search,
             entry,
+            results_area,
+            results_fade: crate::search_fade::SearchFade::new("search-results"),
+            grid_search_fade: crate::search_fade::SearchFade::new("search-grid"),
             results,
             provider_box,
             remotes,
             _provider_settings: provider_settings,
+            extension_search: RefCell::new(None),
             search_cancel: RefCell::new(None),
             search_active: std::cell::Cell::new(false),
             public_diagnostic: RefCell::new(crate::public_search_diagnostic::Capture::new()),
@@ -1265,6 +1390,7 @@ impl OverviewUi {
             show_apps: None,
             dash_labels: Rc::default(),
             dock,
+            dock_previews: crate::dock_previews::DockPreviews::new(actions.clone()),
             show_apps_image: None,
             dash_drag_fade: Rc::default(),
             dash_icons: Vec::new(),
@@ -1286,6 +1412,8 @@ impl OverviewUi {
             // animation belongs to the startup overview alone, not to the
             // first overview opened by hand.
             startup_played: std::cell::Cell::new(!crate::startup_animation::session_startup()),
+            swipe_revealed: Cell::new(false),
+            swipe_generation: Cell::new(0),
             startup_tick: Rc::default(),
             mirrors: RefCell::new(Vec::new()),
             dock_outputs: RefCell::new(Vec::new()),
@@ -1297,6 +1425,8 @@ impl OverviewUi {
             ),
             apps_shown: Cell::new(false),
             grid_fade: Rc::new(crate::grid_animation::Slot::default()),
+            grid_slide: Rc::default(),
+            slide_fades: Rc::default(),
             swipe_settle: Cell::new(None),
             keynav: Cell::new(Keynav::Search),
             previews: RefCell::new(None),
@@ -1588,7 +1718,7 @@ impl OverviewUi {
     /// The dash's background box (GNOME's `.dash-background`), which the
     /// opt-in shell blur makes translucent.
     pub fn dash_background(&self) -> gtk::Widget {
-        self.dash_row.clone().upcast()
+        self.dash_row.parent().expect("the dash's background")
     }
 
     /// Hand the window picker's keyboard navigation the preview chrome;
@@ -1855,10 +1985,176 @@ impl OverviewUi {
         glib::Propagation::Proceed
     }
 
+    /// Clear an active search query without holding a borrow on `ui`.
+    fn clear_search(ui: &Rc<RefCell<Self>>) {
+        let entry = {
+            let me = ui.borrow();
+            me.search_active.get().then(|| me.entry.clone())
+        };
+        if let Some(entry) = entry {
+            entry.set_text("");
+        }
+    }
+
+    /// Fade the app grid out without dropping Show Apps state, so search
+    /// results sit cleanly on the overview background and clearing search
+    /// restores the grid. It takes no input while it fades, and is hidden
+    /// once gone.
+    fn suspend_grid_for_search(&self) {
+        self.folder_dialog.close_now();
+        self.menus.close();
+        if self.keynav.get() == Keynav::Grid {
+            self.reset_keynav();
+        }
+        // Another keystroke leaves a running fade alone.
+        if !self.grid.is_visible() || self.grid_search_fade.leaving() {
+            return;
+        }
+        self.grid_fade.stop();
+        let Some(content) = self.grid.child() else {
+            self.grid.set_visible(false);
+            return;
+        };
+        content.set_can_target(false);
+        content.set_can_focus(false);
+        self.slide_fades.set(false);
+        let grid = self.grid.downgrade();
+        let slide = self.grid_slide.clone();
+        self.grid_search_fade.start(
+            &self.grid,
+            content.opacity(),
+            false,
+            grid_opacity(&self.grid),
+            move || {
+                slide.finish();
+                if let Some(grid) = grid.upgrade() {
+                    grid.set_visible(false);
+                    reset_grid_content(&grid);
+                }
+            },
+        );
+    }
+
+    /// Search cleared with Show Apps still on: the grid fades back from
+    /// where it is drawn.
+    fn restore_grid_after_search(&self) {
+        let Some(content) = self.grid.child() else {
+            self.grid.set_visible(true);
+            return;
+        };
+        let from = if self.grid.is_visible() {
+            content.opacity()
+        } else {
+            0.0
+        };
+        self.grid_fade.stop();
+        content.set_opacity(from);
+        content.set_can_target(true);
+        content.set_can_focus(true);
+        self.slide_fades.set(false);
+        if !self.grid_slide.running() {
+            set_grid_slide(&content, 0.0);
+        }
+        self.grid.set_visible(true);
+        self.grid_search_fade
+            .start(&self.grid, from, true, grid_opacity(&self.grid), || {});
+    }
+
+    /// Search started: the results fade in, from where a fade-out they
+    /// interrupt left them.
+    fn show_results_area(&self) {
+        let from = if self.results_area.is_visible() {
+            self.results_fade.drawn()
+        } else {
+            0.0
+        };
+        self.selection.resume();
+        self.results_area.set_can_target(true);
+        self.results_area.set_can_focus(true);
+        self.results_area.set_opacity(from);
+        self.results_area.set_visible(true);
+        let area = self.results_area.downgrade();
+        self.results_fade.start(
+            &self.results_area,
+            from,
+            true,
+            move |opacity| {
+                if let Some(area) = area.upgrade() {
+                    area.set_opacity(opacity);
+                }
+            },
+            || {},
+        );
+    }
+
+    /// Search cleared: the old results stay drawn while they fade out,
+    /// taking no input, and are dropped once gone.
+    fn fade_out_results(&self) {
+        if let Some(search) = self.search_cancel.borrow_mut().take() {
+            search.cancel();
+        }
+        *self.first_remote_hit.borrow_mut() = None;
+        if let Some(diagnostic) = self.public_diagnostic.borrow_mut().as_mut() {
+            diagnostic.withhold();
+        }
+        self.menus.close();
+        self.selection.search("");
+        if self.selection.focused_result().is_some() {
+            self.entry.grab_focus();
+        }
+        self.selection.suspend();
+        self.results_area.set_can_target(false);
+        self.results_area.set_can_focus(false);
+        let from = self.results_fade.drawn();
+        let area = self.results_area.downgrade();
+        let apply = move |opacity| {
+            if let Some(area) = area.upgrade() {
+                area.set_opacity(opacity);
+            }
+        };
+        let area = self.results_area.clone();
+        let lists = [self.results.clone(), self.provider_box.clone()];
+        let extensions = self.extension_search.borrow().clone();
+        let selection = self.selection.clone();
+        self.results_fade
+            .start(&self.results_area, from, false, apply, move || {
+                if let Some(extensions) = extensions {
+                    extensions.query("");
+                }
+                drop_results(&area, &lists);
+                selection.resume();
+                selection.refresh();
+            });
+    }
+
     fn show_results(&self, query: &str) {
         let active = !query.trim().is_empty();
-        if self.search_active.replace(active) != active {
+        let was_active = self.search_active.replace(active);
+        if was_active != active {
             self.actions.set_search(active);
+        }
+        let grid_action = grid_action_for_search(
+            self.open,
+            self.apps_shown.get(),
+            self.grid.is_visible(),
+            was_active,
+            active,
+        );
+        if grid_action == GridSearchAction::Hide {
+            self.suspend_grid_for_search();
+        }
+        // A cleared search keeps its tiles until they have faded out.
+        if !active && (was_active || self.results_fade.leaving()) {
+            if was_active {
+                self.fade_out_results();
+            }
+            if grid_action == GridSearchAction::Restore {
+                self.restore_grid_after_search();
+            }
+            return;
+        }
+        if active && !was_active {
+            self.show_results_area();
         }
         while let Some(child) = self.results.first_child() {
             self.results.remove(&child);
@@ -1892,8 +2188,37 @@ impl OverviewUi {
                 || self.actions.public_navigation_unlocked(),
             );
         }
+        self.selection.search(query);
         self.search_providers(query);
         self.selection.refresh();
+        if grid_action == GridSearchAction::Restore {
+            self.restore_grid_after_search();
+        }
+    }
+
+    /// List the results of `host`'s extensions beside the providers'.
+    pub fn attach_extension_search(&self, host: Rc<crate::extensions::Host>) {
+        let actions = self.actions.clone();
+        *self.extension_search.borrow_mut() = Some(crate::extension_search::ExtensionSearch::new(
+            host,
+            self.provider_box.clone(),
+            self.selection.clone(),
+            Rc::new(move || actions.close_overview()),
+        ));
+    }
+
+    /// Tell the extensions the query addresses; `""` ends their search.
+    /// GNOME's `disable-external` turns them off with every other
+    /// provider.
+    fn search_extensions(&self, query: &str) {
+        let off = self
+            ._provider_settings
+            .as_ref()
+            .is_some_and(|s| s.boolean("disable-external"));
+        let search = self.extension_search.borrow().clone();
+        if let Some(search) = search {
+            search.query(if off { "" } else { query });
+        }
     }
 
     /// Ask every provider, in order; each fills its own section when it
@@ -1906,6 +2231,8 @@ impl OverviewUi {
             self.provider_box.remove(&child);
         }
         *self.first_remote_hit.borrow_mut() = None;
+        // First: the query names the extension it is for.
+        self.search_extensions(query);
         let terms = providers::terms(query);
         if terms.is_empty() {
             self.provider_box.set_visible(false);
@@ -2084,9 +2411,9 @@ impl OverviewUi {
         }
         let favorites = shown.len();
         // Running windows no installed app claims become window-backed
-        // apps, as GNOME's WindowTracker makes them: one per window,
-        // with the window icon.
-        let mut orphans: Vec<(u64, String)> = Vec::new();
+        // apps with the window icon: one per app id, where GNOME's
+        // WindowTracker makes one per window.
+        let mut orphans: Vec<WindowApp> = Vec::new();
         let others = if dock.enabled && !dock.show_running {
             &[][..]
         } else {
@@ -2095,7 +2422,7 @@ impl OverviewUi {
         for (window, app) in others {
             match app
                 .as_deref()
-                .and_then(|app| providers::provider_app(&apps, app))
+                .and_then(|app| providers::window_entry(&apps, app))
             {
                 Some(entry) => {
                     if !shown.iter().any(|e| e.app_id == entry.app_id) {
@@ -2103,8 +2430,10 @@ impl OverviewUi {
                     }
                 }
                 None => {
-                    let key = app.clone().unwrap_or_else(|| format!("window:{window}"));
-                    orphans.push((*window, key));
+                    let orphan = WindowApp::of(*window, app.as_deref());
+                    if !orphans.contains(&orphan) {
+                        orphans.push(orphan);
+                    }
                 }
             }
         }
@@ -2116,18 +2445,24 @@ impl OverviewUi {
                 icon: entry.icon.clone(),
                 windows: windows_of(&entry),
                 entry: Some(entry),
+                window: None,
                 uri: None,
             })
-            .chain(orphans.into_iter().map(|(window, name)| {
+            .chain(orphans.into_iter().map(|orphan| {
+                let windows = orphan.windows(&running);
                 DashWant {
-                    key: format!("window:{window}"),
-                    icon: me
-                        .actions
-                        .window_icon(window)
+                    key: orphan.key(),
+                    icon: windows
+                        .iter()
+                        .find_map(|window| me.actions.window_icon(*window))
                         .or_else(|| Some("application-x-executable".to_owned())),
-                    name,
+                    name: match &orphan {
+                        WindowApp::Named(app_id) => app_id.clone(),
+                        WindowApp::Window(_) => orphan.key(),
+                    },
                     entry: None,
-                    windows: vec![window],
+                    windows,
+                    window: Some(orphan),
                     uri: None,
                 }
             }))
@@ -2145,6 +2480,7 @@ impl OverviewUi {
                     icon: place.icon,
                     entry: None,
                     windows: Vec::new(),
+                    window: None,
                     uri: Some(place.uri),
                 }),
             )
@@ -2158,6 +2494,7 @@ impl OverviewUi {
                 icon: want.icon.clone(),
                 entry: want.entry.clone(),
                 windows: want.windows.clone(),
+                window: want.window.clone(),
                 uri: want.uri.clone(),
             })
             .collect();
@@ -2366,6 +2703,7 @@ impl OverviewUi {
     fn dash_slot(me: &Self, want: &DashWant) -> DashSlot {
         let (button, image, dot, decor) = dash_tile(&want.name, want.icon.as_deref());
         let item = crate::dash_motion::DashItem::new(&want.key, &button, &want.name);
+        item.follow_icon(&image);
         me.dash_labels.hook(&item, &button);
         // A place opens in its handler (the file manager); it has no app
         // menu and is never pinned.
@@ -2386,7 +2724,7 @@ impl OverviewUi {
             };
         }
         let entry = want.entry.clone().map(|entry| Rc::new(RefCell::new(entry)));
-        match (&entry, want.windows.first()) {
+        match (&entry, &want.window) {
             // DashIcon inherits AppIcon.activate (dash.js:22).
             (Some(entry), _) => {
                 let entry = entry.clone();
@@ -2397,11 +2735,15 @@ impl OverviewUi {
                     || {},
                 );
             }
-            // A window-backed app is always running: activate raises it.
-            (None, Some(&window)) => {
-                let actions = me.actions.clone();
+            // A window-backed app is always running: activate raises its
+            // most recent window.
+            (None, Some(window)) => {
+                let (actions, window) = (me.actions.clone(), window.clone());
                 button.connect_clicked(move |_| {
-                    actions.activate_window(window);
+                    let windows = item_windows(actions.as_ref(), None, Some(&window));
+                    if let Some(id) = windows.first() {
+                        actions.activate_window(*id);
+                    }
                     actions.close_overview();
                 });
             }
@@ -2411,21 +2753,24 @@ impl OverviewUi {
         // `popupMenuSide: BOTTOM`: the menu opens above the dash), and a
         // desktop app can be dragged to reorder or unpin it. A
         // window-backed app is neither pinned nor dragged.
-        let window = if entry.is_none() {
-            want.windows.first().copied()
-        } else {
-            None
-        };
-        let subject = entry.clone();
+        let window = want.window.clone();
+        let (subject, subject_window) = (entry.clone(), window.clone());
         me.menus
             .attach(&button, gtk::PositionType::Top, move || Subject {
                 entry: subject.as_ref().map(|entry| entry.borrow().clone()),
-                window,
+                window: subject_window.clone(),
             });
         if let Some(entry) = &entry {
             dash_drag_source(&button, &image, entry.borrow().app_id.clone(), &me.dash_dnd);
         }
-        dock_actions(&button, &me.dock, &me.actions, entry.clone(), window);
+        dock_actions(
+            &button,
+            &me.dock,
+            &me.actions,
+            &me.dock_previews,
+            entry.clone(),
+            window,
+        );
         DashSlot {
             item,
             button,
@@ -2485,14 +2830,20 @@ impl OverviewUi {
                 // process edit too. Before the fade, which eases the
                 // grid's content.
                 if active {
+                    Self::clear_search(&ui);
                     Self::rebuild_grid(&ui);
                 }
-                let me = ui.borrow();
-                match me.swipe_settle.take() {
-                    Some(settle_ms) => me.settle_grid(active, settle_ms),
-                    None => me.fade_grid(active),
+                {
+                    let me = ui.borrow();
+                    match me.swipe_settle.take() {
+                        Some(settle_ms) => me.settle_grid(active, settle_ms),
+                        None => me.fade_grid(active),
+                    }
+                    me.actions.set_app_grid(active);
                 }
-                me.actions.set_app_grid(active);
+                if !active {
+                    Self::clear_search(&ui);
+                }
             })
         };
         let item = crate::dash_motion::DashItem::new("show-apps", &show_apps, "Show Apps");
@@ -2523,7 +2874,14 @@ impl OverviewUi {
             } else {
                 (gtk::Orientation::Horizontal, gtk::Orientation::Vertical)
             };
-            me.dash_row.set_orientation(along);
+            // The items' box and the background around it, together.
+            let dash: Vec<gtk::Widget> = [Some(me.dash_row.clone().upcast()), me.dash_row.parent()]
+                .into_iter()
+                .flatten()
+                .collect();
+            for part in dash.iter().filter_map(|w| w.downcast_ref::<gtk::Box>()) {
+                part.set_orientation(along);
+            }
             me.dash_separator.set_orientation(across);
             me.dash_dnd.vertical.set(vertical);
             if vertical {
@@ -2535,18 +2893,20 @@ impl OverviewUi {
             }
             // An extended dock fills its edge, its icons from the start.
             let extended = active && prefs.extend_height;
-            me.dash_row.set_halign(if extended && !vertical {
-                gtk::Align::Fill
-            } else {
-                gtk::Align::Center
-            });
-            me.dash_row.set_valign(if extended && vertical {
-                gtk::Align::Fill
-            } else {
-                gtk::Align::Center
-            });
-            me.dash_row.set_hexpand(extended && !vertical);
-            me.dash_row.set_vexpand(extended && vertical);
+            for part in &dash {
+                part.set_halign(if extended && !vertical {
+                    gtk::Align::Fill
+                } else {
+                    gtk::Align::Center
+                });
+                part.set_valign(if extended && vertical {
+                    gtk::Align::Fill
+                } else {
+                    gtk::Align::Center
+                });
+                part.set_hexpand(extended && !vertical);
+                part.set_vexpand(extended && vertical);
+            }
             (active, me.open)
         };
         if open || active {
@@ -2576,12 +2936,17 @@ impl OverviewUi {
         }
     }
 
-    /// The pressure threshold the docks ask of the compositor.
+    /// The docks' window-preview menu.
+    pub fn dock_previews(&self) -> Rc<crate::dock_previews::DockPreviews> {
+        self.dock_previews.clone()
+    }
+
     /// Run `f` whenever the dock's preferences change.
     pub fn watch_dock_prefs(&self, f: Rc<dyn Fn()>) {
         self.dock.watch_prefs(f);
     }
 
+    /// The pressure threshold the docks ask of the compositor.
     pub fn dock_pressure_threshold(&self) -> u32 {
         crate::dock::pressure_threshold(self.dock.prefs())
     }
@@ -2678,6 +3043,13 @@ impl OverviewUi {
         for mirror in mirrors.iter() {
             mirror.dock.place();
             let vertical = prefs.position.vertical();
+            if let Some(background) = mirror.row.parent().and_downcast::<gtk::Box>() {
+                background.set_orientation(if vertical {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+            }
             mirror.row.set_orientation(if vertical {
                 gtk::Orientation::Vertical
             } else {
@@ -2714,16 +3086,20 @@ impl OverviewUi {
                     });
                 } else {
                     let entry = item.entry.clone().map(|e| Rc::new(RefCell::new(e)));
-                    let window = if entry.is_none() {
-                        item.windows.first().copied()
-                    } else {
-                        None
-                    };
-                    dock_actions(&button, &mirror.dock, &self.actions, entry.clone(), window);
+                    let window = item.window.clone();
+                    dock_actions(
+                        &button,
+                        &mirror.dock,
+                        &self.actions,
+                        &self.dock_previews,
+                        entry.clone(),
+                        window.clone(),
+                    );
                     // GNOME's activation for whatever the actions leave.
                     let actions = self.actions.clone();
                     button.connect_clicked(move |_| {
-                        let windows = item_windows(actions.as_ref(), entry.as_ref(), window);
+                        let windows =
+                            item_windows(actions.as_ref(), entry.as_ref(), window.as_ref());
                         if let Some(id) = windows.first() {
                             actions.activate_window(*id);
                             actions.close_overview();
@@ -2815,10 +3191,9 @@ impl OverviewUi {
         window.set_keyboard_mode(KeyboardMode::None);
         window.set_title(Some("Dock"));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        row.add_css_class("overview-dash");
-        row.set_halign(gtk::Align::Center);
-        row.set_valign(gtk::Align::Center);
-        window.set_child(Some(&row));
+        let background = dash_background(&row);
+        background.set_valign(gtk::Align::Center);
+        window.set_child(Some(&background));
         let dock = crate::dock::Dock::new(&window);
         dock.set_monitor(Some(monitor));
         Mirror {
@@ -2866,7 +3241,7 @@ impl OverviewUi {
         // so a smaller icon size shrinks the surface (a layer surface
         // keeps its size until its minimum changes).
         let thickness = |orientation| {
-            let (_, natural, _, _) = self.dash_row.measure(orientation, -1);
+            let (_, natural, _, _) = self.dash_background().measure(orientation, -1);
             natural
         };
         if prefs.enabled {
@@ -2892,7 +3267,9 @@ impl OverviewUi {
         }
         if vertical {
             let length = monitor.1 - tuna_shell_control::PANEL_HEIGHT as i32;
-            let (_, natural, _, _) = self.dash_row.measure(gtk::Orientation::Vertical, -1);
+            let (_, natural, _, _) = self
+                .dash_background()
+                .measure(gtk::Orientation::Vertical, -1);
             set_height(dash_fit_width(
                 natural,
                 crate::dock::max_length(prefs, length),
@@ -2903,7 +3280,9 @@ impl OverviewUi {
             } else {
                 monitor.0
             };
-            let (_, natural, _, _) = self.dash_row.measure(gtk::Orientation::Horizontal, -1);
+            let (_, natural, _, _) = self
+                .dash_background()
+                .measure(gtk::Orientation::Horizontal, -1);
             set_width(dash_fit_width(natural, limit));
         }
     }
@@ -3205,14 +3584,19 @@ impl OverviewUi {
                 }
             }
         }
-        let content = paged_grid(
+        let content = crate::grid_animation::Zoom::new(&paged_grid(
             pages,
             reflow,
             me.grid_dragging.clone(),
             me.grid_external_dragging.clone(),
-        );
-        // A rebuild during the grid's fade keeps the fade's opacity.
+        ));
+        content.set_margin_bottom(crate::grid_slide::GRID_BOTTOM);
+        // A rebuild during the grid's fade keeps the fade's opacity and
+        // a swipe's slide.
         if let Some(old) = me.grid.child() {
+            if let Some(old) = old.downcast_ref::<crate::grid_animation::Zoom>() {
+                content.set_shift(old.shift());
+            }
             content.set_opacity(old.opacity());
             content.set_can_target(old.can_target());
         }
@@ -3239,8 +3623,10 @@ impl OverviewUi {
     pub fn show_apps(ui: &Rc<RefCell<Self>>) {
         let me = ui.borrow();
         if me.open {
-            if let Some(toggle) = me.show_apps.as_ref().map(|(toggle, _)| toggle.clone()) {
-                drop(me);
+            let toggle = me.show_apps.as_ref().map(|(toggle, _)| toggle.clone());
+            drop(me);
+            Self::clear_search(ui);
+            if let Some(toggle) = toggle {
                 toggle.set_active(true);
             }
         } else {
@@ -3249,12 +3635,18 @@ impl OverviewUi {
         }
     }
 
+    /// Whether the open overview shows the app grid.
+    pub fn shows_apps(ui: &Rc<RefCell<Self>>) -> bool {
+        let me = ui.borrow();
+        me.open && me.apps_shown.get()
+    }
+
     /// GNOME's toggle-application-view: the app grid, or out of the
     /// overview when the grid already shows.
     pub fn toggle_apps(ui: &Rc<RefCell<Self>>) {
         let showing = {
             let me = ui.borrow();
-            me.open && me.apps_shown.get()
+            me.open && me.apps_shown.get() && !me.search_active.get()
         };
         if showing {
             ui.borrow().actions.close_overview();
@@ -3313,10 +3705,16 @@ impl OverviewUi {
             Group::Apps | Group::OverviewWindows => {
                 let apps = group == Group::Apps;
                 let toggle = ui.borrow().show_apps.as_ref().map(|(t, _)| t.clone());
+                if apps {
+                    Self::clear_search(ui);
+                }
                 if let Some(toggle) = toggle {
                     if toggle.is_active() != apps {
                         toggle.set_active(apps);
                     }
+                }
+                if !apps {
+                    Self::clear_search(ui);
                 }
                 ui.borrow().reset_keynav();
                 ui.borrow().entry.grab_focus();
@@ -3348,16 +3746,22 @@ impl OverviewUi {
     /// GNOME's overview swipe across the app grid at controls `state` (0
     /// desktop, 1 window picker, 2 app grid; overviewControls.js:757-797):
     /// while the fingers hold it above the window picker the grid shows
-    /// that far along (`_updateAppDisplayVisibility`, :576-586; drawn
-    /// with the grid's own fade). The release (`settle_ms`) sets Show Apps
+    /// that far along (`_updateAppDisplayVisibility`, :576-586; sliding
+    /// with the fingers under every motion policy, at full opacity under
+    /// full motion and fading in without it). The release (`settle_ms`) sets Show Apps
     /// for the app grid (`gestureEnd`, :781-786) and eases the grid there
     /// out-cubic over the compositor's settle time.
     pub fn follow_swipe(ui: &Rc<RefCell<Self>>, state: f64, settle_ms: Option<f64>) {
         let mut me = ui.borrow();
         if !me.open {
+            drop(me);
+            Self::follow_swipe_chrome(ui, state, settle_ms);
             return;
         }
         let Some(settle_ms) = settle_ms else {
+            if me.search_active.get() {
+                return;
+            }
             let shown = (state - 1.0).clamp(0.0, 1.0);
             // The fingers bring the grid in before Show Apps is set.
             if shown > 0.0 && me.grid.child().is_none() {
@@ -3377,7 +3781,9 @@ impl OverviewUi {
             return;
         };
         if toggle.is_active() == grid {
-            me.settle_grid(grid, settle_ms);
+            if !me.search_active.get() {
+                me.settle_grid(grid, settle_ms);
+            }
             return;
         }
         me.swipe_settle.set(Some(settle_ms));
@@ -3385,19 +3791,114 @@ impl OverviewUi {
         toggle.set_active(grid);
     }
 
+    /// The search entry and dash while a swipe holds a not yet open
+    /// overview: GNOME 51 shows the overview from the first non-zero
+    /// progress (overview.js `_gestureUpdate`) with both at their places
+    /// in every state (overviewControls.js `vfunc_allocate`). Neither
+    /// takes the keyboard until the overview opens.
+    fn follow_swipe_chrome(ui: &Rc<RefCell<Self>>, state: f64, settle_ms: Option<f64>) {
+        match swipe_chrome(state, settle_ms) {
+            SwipeChrome::Show => {
+                {
+                    let me = ui.borrow();
+                    me.swipe_generation.set(me.swipe_generation.get() + 1);
+                    if me.swipe_revealed.replace(true) {
+                        return;
+                    }
+                }
+                let docked = ui.borrow().dock.active();
+                if !docked {
+                    Self::rebuild_dash(ui, false);
+                }
+                let me = ui.borrow();
+                // The chrome is on screen: no startup fall over it later.
+                me.startup_played.set(true);
+                me.entry.set_text("");
+                me.results.set_visible(false);
+                me.search.set_keyboard_mode(KeyboardMode::None);
+                me.search.set_default_size(1, 1);
+                me.search.present();
+                if !docked {
+                    me.dash.present();
+                }
+            }
+            SwipeChrome::Hide(settle_ms) => {
+                let me = ui.borrow();
+                if !me.swipe_revealed.get() {
+                    return;
+                }
+                let generation = me.swipe_generation.get() + 1;
+                me.swipe_generation.set(generation);
+                let weak = Rc::downgrade(ui);
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_secs_f64(settle_ms.max(0.0) / 1000.0),
+                    move || {
+                        let Some(ui) = weak.upgrade() else {
+                            return;
+                        };
+                        let me = ui.borrow();
+                        if me.open
+                            || me.swipe_generation.get() != generation
+                            || !me.swipe_revealed.replace(false)
+                        {
+                            return;
+                        }
+                        me.search.set_visible(false);
+                        if !me.dock.active() {
+                            me.dash.set_visible(false);
+                        }
+                    },
+                );
+            }
+            SwipeChrome::Keep => {}
+        }
+    }
+
+    /// The grid surface's height, down to the monitor's bottom: how far
+    /// below its resting place a swipe or Show Apps starts the grid.
+    fn grid_height(&self) -> f64 {
+        let height = f64::from(self.grid.height());
+        if height > 0.0 {
+            height
+        } else {
+            crate::grid_slide::travel(primary_monitor_size().1, self.grid.margin(Edge::Top))
+        }
+    }
+
     /// Fingers hold the grid `shown` of the way in (0 hidden, 1 shown).
     fn hold_grid(&self, shown: f64) {
+        if self.search_active.get() {
+            return;
+        }
         let Some(content) = self.grid.child() else {
             return;
         };
-        if shown > 0.0 && !self.grid.is_visible() {
-            content.set_opacity(0.0);
+        let hold = crate::grid_slide::swipe_hold(
+            shown,
+            self.grid_height(),
+            crate::grid_animation::motion(),
+        );
+        if hold.visible && !self.grid.is_visible() {
+            content.set_opacity(hold.opacity);
             content.set_can_target(false);
             self.grid.set_visible(true);
         }
         if self.grid.is_visible() {
             self.grid_fade.stop();
-            content.set_opacity(shown);
+            self.grid_slide.stop();
+            self.grid_search_fade.stop();
+            content.set_can_focus(true);
+            content.set_opacity(hold.opacity);
+            set_grid_slide(&content, hold.dy);
+            crate::grid_animation::trace(
+                "grid-swipe-held",
+                format_args!(
+                    "opacity={:.3} dy={:.1} height={:.1}",
+                    content.opacity(),
+                    hold.dy,
+                    self.grid_height()
+                ),
+            );
         }
     }
 
@@ -3482,6 +3983,12 @@ impl OverviewUi {
         }
         ui.borrow_mut().dash_signature = signature;
         ui.borrow_mut().open = open;
+        {
+            // Opening or closing takes the chrome over from a swipe.
+            let me = ui.borrow();
+            me.swipe_revealed.set(false);
+            me.swipe_generation.set(me.swipe_generation.get() + 1);
+        }
         if open {
             // The initial fill does not animate (dash.js:784-798); a dock
             // already on screen does.
@@ -3491,7 +3998,15 @@ impl OverviewUi {
             me.search_active.set(false);
             me.entry.set_text("");
             me.results.set_visible(false);
+            me.results_area.set_visible(false);
             me.search.set_keyboard_mode(KeyboardMode::Exclusive);
+            // Ask for the content's size on every open: a layer surface
+            // keeps the 200x200 size gtk4-layer-shell first asks for
+            // until it is asked for its natural one, so without this the
+            // search bar's surface stays 200x200 and the startup
+            // animation's fall starts from the wrong place (the proof's
+            // `search not above monitor`).
+            me.search.set_default_size(1, 1);
             me.search.present();
             me.dash.present();
             me.entry.grab_focus();
@@ -3507,6 +4022,7 @@ impl OverviewUi {
             me.folder_dialog.close_now();
             me.menus.close();
             me.reset_keynav();
+            me.selection.search("");
             // The overview's `hiding`: no label waits or stays.
             let show_apps = me
                 .show_apps
@@ -3538,10 +4054,16 @@ impl OverviewUi {
                 me = ui.borrow();
             } else {
                 me.dash.set_visible(false);
+                me.dash_drag_fade.set(&me.dash, false);
             }
             me.grid_fade.stop();
+            me.grid_slide.stop();
+            me.grid_search_fade.stop();
+            me.results_fade.stop();
             me.apps_shown.set(false);
+            me.search_active.set(false);
             me.grid.set_visible(false);
+            reset_grid_content(&me.grid);
             // A tile per installed app (button, icon, label, drag and
             // hover controllers) is rebuilt whenever the grid shows, so
             // none outlives the overview. A drag keeps its source tree
@@ -3557,12 +4079,12 @@ impl OverviewUi {
             if let Some(search) = me.search_cancel.borrow_mut().take() {
                 search.cancel();
             }
-            for list in [&me.results, &me.provider_box] {
-                while let Some(child) = list.first_child() {
-                    list.remove(&child);
-                }
-                list.set_visible(false);
-            }
+            me.search_extensions("");
+            drop_results(
+                &me.results_area,
+                &[me.results.clone(), me.provider_box.clone()],
+            );
+            me.selection.resume();
             *me.first_remote_hit.borrow_mut() = None;
         }
     }
@@ -3576,6 +4098,12 @@ impl OverviewUi {
     fn play_startup(&self, docked: bool) {
         use crate::startup_animation as startup;
         self.stop_startup();
+        if docked {
+            // The dock's show-fade started on the desktop before this
+            // overview opened; stop it writing the dash opacity now
+            // that the startup animation owns it.
+            self.dock.cancel_fade();
+        }
         let natural = |window: &gtk::ApplicationWindow| {
             window
                 .child()
@@ -3598,7 +4126,7 @@ impl OverviewUi {
             if let Some(search) = search.upgrade() {
                 search.set_margin(Edge::Top, SEARCH_TOP_MARGIN + frame.search_y.round() as i32);
                 if let Some(child) = search.child() {
-                    child.set_opacity(frame.opacity);
+                    child.set_opacity(mapped_opacity(frame.opacity));
                 }
             }
             if let Some(dash) = dash.upgrade() {
@@ -3609,7 +4137,7 @@ impl OverviewUi {
                     );
                 }
                 if let Some(child) = dash.child() {
-                    child.set_opacity(frame.opacity);
+                    child.set_opacity(mapped_opacity(frame.opacity));
                 }
             }
         };
@@ -3691,12 +4219,28 @@ impl OverviewUi {
         }
     }
 
-    /// GNOME's AppDisplay animateSwitch: the grid fades in over 400 ms,
-    /// ease-out-quad, 100 ms after the switch starts, and out over 400 ms
-    /// before it hides. A fade, so Reduced Motion keeps it.
+    /// Show Apps and back: GNOME slides the app display (`slide_grid`).
+    /// Without motion (Reduced Motion) the grid fades instead, AppDisplay
+    /// animateSwitch's way: in over 400 ms, ease-out-quad, 100 ms after the
+    /// switch starts, and out over 400 ms before it hides.
     fn fade_grid(&self, shown: bool) {
         use crate::grid_animation as anim;
         let policy = anim::motion();
+        let drawn = self
+            .grid
+            .child()
+            .filter(|_| self.grid.is_visible())
+            .map(|content| (content.opacity(), grid_slide(&content)));
+        if let Some(slide) = crate::grid_slide::plan(
+            shown,
+            policy,
+            self.grid.is_mapped(),
+            drawn,
+            self.grid_height(),
+        ) {
+            self.slide_grid(shown, slide);
+            return;
+        }
         let timing = if shown {
             anim::GRID_FADE_IN
         } else {
@@ -3717,6 +4261,62 @@ impl OverviewUi {
         });
     }
 
+    /// The grid rises from below the monitor to its place, or goes back,
+    /// at full opacity, from wherever it is drawn
+    /// ([`crate::grid_slide::plan`]).
+    fn slide_grid(&self, shown: bool, slide: crate::grid_slide::Slide) {
+        self.apps_shown.set(shown);
+        self.reset_keynav();
+        let Some(content) = self.grid.child() else {
+            self.grid.set_visible(shown);
+            return;
+        };
+        self.grid_fade.stop();
+        self.grid_slide.stop();
+        self.grid_search_fade.stop();
+        self.slide_fades.set(slide.fades());
+        content.set_opacity(slide.from_opacity);
+        set_grid_slide(&content, slide.from_dy);
+        content.set_can_focus(true);
+        content.set_can_target(shown);
+        if shown {
+            // Visible first: the slide needs frames to run on.
+            self.grid.set_visible(true);
+        }
+        // The grid's content, not this one: a rebuild mid-slide swaps it.
+        let grid = self.grid.downgrade();
+        let fades = self.slide_fades.clone();
+        let apply = move |dy, t| {
+            if let Some(content) = grid.upgrade().and_then(|grid| grid.child()) {
+                set_grid_slide(&content, dy);
+                if fades.get() {
+                    content.set_opacity(slide.opacity(t));
+                }
+            }
+        };
+        let grid = self.grid.downgrade();
+        self.grid_slide
+            .start(&self.grid, slide.from_dy, slide.to_dy, apply, move || {
+                let Some(grid) = grid.upgrade() else {
+                    return;
+                };
+                if !shown {
+                    grid.set_visible(false);
+                    reset_grid_content(&grid);
+                }
+                if let Some(content) = grid.child() {
+                    crate::grid_animation::trace(
+                        "grid-slide-rest",
+                        format_args!(
+                            "shown={shown} opacity={:.3} dy={:.1}",
+                            content.opacity(),
+                            grid_slide(&content)
+                        ),
+                    );
+                }
+            });
+    }
+
     /// A swipe's release: the grid eases out-cubic from where the fingers
     /// left it over the compositor's `settle_ms` (already scaled by the
     /// motion policy, 0 with animations off).
@@ -3732,7 +4332,25 @@ impl OverviewUi {
         } else {
             "grid-swipe-out"
         };
-        self.ease_grid(shown, name, total, move |elapsed| {
+        let drawn = self
+            .grid
+            .child()
+            .filter(|_| self.grid.is_visible())
+            .map(|content| (content.opacity(), grid_slide(&content)));
+        let settle =
+            crate::grid_slide::swipe_settle(shown, anim::motion(), drawn, self.grid_height());
+        anim::trace(
+            "grid-swipe-release",
+            format_args!(
+                "shown={shown} from_opacity={:.3} to_opacity={:.3} from_dy={:.1} to_dy={:.1} height={:.1}",
+                settle.from_opacity,
+                settle.to_opacity,
+                settle.from_dy,
+                settle.to_dy,
+                self.grid_height()
+            ),
+        );
+        self.ease_grid_slide(shown, name, total, settle, true, move |elapsed| {
             if settle_ms > 0.0 {
                 anim::Curve::OutCubic.at(elapsed / settle_ms)
             } else {
@@ -3750,6 +4368,33 @@ impl OverviewUi {
         total: f64,
         at: impl Fn(f64) -> f64 + 'static,
     ) {
+        let from_opacity = self
+            .grid
+            .child()
+            .filter(|_| self.grid.is_visible())
+            .map_or(0.0, |content| content.opacity());
+        let settle = crate::grid_slide::SwipeSettle {
+            slide: false,
+            from_opacity,
+            to_opacity: if shown { 1.0 } else { 0.0 },
+            from_dy: 0.0,
+            to_dy: 0.0,
+        };
+        self.ease_grid_slide(shown, name, total, settle, false, at);
+    }
+
+    /// `ease_grid`; with `settle.slide` (a swipe's release) the curve
+    /// also takes the grid from where the fingers left it to below the
+    /// monitor (hidden) or its place.
+    fn ease_grid_slide(
+        &self,
+        shown: bool,
+        name: &'static str,
+        total: f64,
+        settle: crate::grid_slide::SwipeSettle,
+        trace_rest: bool,
+        at: impl Fn(f64) -> f64 + 'static,
+    ) {
         self.apps_shown.set(shown);
         // Switching between the window picker and the grid starts again
         // from the search entry.
@@ -3758,22 +4403,28 @@ impl OverviewUi {
             self.grid.set_visible(shown);
             return;
         };
-        let from = if self.grid.is_visible() {
-            content.opacity()
-        } else {
-            0.0
-        };
-        let to = if shown { 1.0 } else { 0.0 };
+        self.grid_slide.stop();
+        // A fade does not slide: whatever a slide left drawn goes home at
+        // once.
+        if !settle.slide {
+            set_grid_slide(&content, 0.0);
+        }
         if shown {
             self.grid.set_visible(true);
         }
+        self.grid_search_fade.stop();
+        content.set_can_focus(true);
         content.set_can_target(shown);
         // The grid's content, not this one: a rebuild mid-fade swaps it.
         let step = {
             let grid = self.grid.downgrade();
             move |elapsed: f64| {
                 if let Some(content) = grid.upgrade().and_then(|grid| grid.child()) {
-                    content.set_opacity(crate::grid_animation::lerp(from, to, at(elapsed)));
+                    let (opacity, dy) = settle.at(at(elapsed));
+                    content.set_opacity(opacity);
+                    if settle.slide {
+                        set_grid_slide(&content, dy);
+                    }
                 }
             }
         };
@@ -3785,9 +4436,69 @@ impl OverviewUi {
                     if let Some(content) = grid.child() {
                         content.set_opacity(1.0);
                         content.set_can_target(true);
+                        set_grid_slide(&content, 0.0);
                     }
                 }
+                let content = grid.upgrade().and_then(|grid| grid.child());
+                if let (true, Some(content)) = (trace_rest, content) {
+                    crate::grid_animation::trace(
+                        "grid-swipe-rest",
+                        format_args!(
+                            "shown={shown} opacity={:.3} dy={:.1}",
+                            content.opacity(),
+                            grid_slide(&content)
+                        ),
+                    );
+                }
             });
+    }
+}
+
+/// Draws a fade's opacity on the grid's content, whichever it is by then
+/// (a rebuild mid-fade swaps it, and the new one takes no input either).
+fn grid_opacity(grid: &gtk::ApplicationWindow) -> impl Fn(f64) + 'static {
+    let weak = grid.downgrade();
+    move |opacity| {
+        if let Some(content) = weak.upgrade().and_then(|grid| grid.child()) {
+            content.set_opacity(opacity);
+        }
+    }
+}
+
+/// The grid's content as it is when nothing fades or slides it.
+fn reset_grid_content(grid: &gtk::ApplicationWindow) {
+    if let Some(content) = grid.child() {
+        content.set_opacity(1.0);
+        content.set_can_target(true);
+        content.set_can_focus(true);
+        set_grid_slide(&content, 0.0);
+    }
+}
+
+/// Empty and hide the search results.
+fn drop_results(area: &gtk::Box, lists: &[gtk::Box]) {
+    for list in lists {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        list.set_visible(false);
+    }
+    area.set_visible(false);
+    area.set_opacity(1.0);
+    area.set_can_target(true);
+    area.set_can_focus(true);
+}
+
+/// How far down the grid's content is drawn (a swipe's slide).
+fn grid_slide(content: &gtk::Widget) -> f64 {
+    content
+        .downcast_ref::<crate::grid_animation::Zoom>()
+        .map_or(0.0, |zoom| zoom.shift().1)
+}
+
+fn set_grid_slide(content: &gtk::Widget, dy: f64) {
+    if let Some(zoom) = content.downcast_ref::<crate::grid_animation::Zoom>() {
+        zoom.set_shift((0.0, dy));
     }
 }
 
@@ -3820,30 +4531,11 @@ fn fill_section(
     section.append(&provider);
     let rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
     for meta in metas {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let icon = match &meta.icon {
             Some(icon) => gtk::Image::from_gicon(icon),
             None => gtk::Image::from_icon_name("text-x-generic"),
         };
-        icon.set_pixel_size(32);
-        row.append(&icon);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let title = gtk::Label::new(Some(&meta.name));
-        title.set_halign(gtk::Align::Start);
-        title.add_css_class("provider-result-name");
-        text.append(&title);
-        if let Some(desc) = &meta.description {
-            let d = gtk::Label::new(Some(desc));
-            d.set_halign(gtk::Align::Start);
-            d.add_css_class("caption");
-            d.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            d.set_max_width_chars(48);
-            text.append(&d);
-        }
-        row.append(&text);
-        let button = gtk::Button::builder().child(&row).build();
-        button.add_css_class("provider-result");
-        button.update_property(&[gtk::accessible::Property::Label(&meta.name)]);
+        let button = result_row(&icon, &meta.name, meta.description.as_deref());
         let (remote, terms, actions, id) = (
             remote.clone(),
             terms.to_vec(),
@@ -3857,6 +4549,31 @@ fn fill_section(
         rows.append(&button);
     }
     section.append(&rows);
+}
+
+/// One result: its icon, its name, and a line about it.
+pub fn result_row(icon: &gtk::Image, name: &str, description: Option<&str>) -> gtk::Button {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    icon.set_pixel_size(32);
+    row.append(icon);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let title = gtk::Label::new(Some(name));
+    title.set_halign(gtk::Align::Start);
+    title.add_css_class("provider-result-name");
+    text.append(&title);
+    if let Some(description) = description {
+        let d = gtk::Label::new(Some(description));
+        d.set_halign(gtk::Align::Start);
+        d.add_css_class("caption");
+        d.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        d.set_max_width_chars(48);
+        text.append(&d);
+    }
+    row.append(&text);
+    let button = gtk::Button::builder().child(&row).build();
+    button.add_css_class("provider-result");
+    button.update_property(&[gtk::accessible::Property::Label(name)]);
+    button
 }
 
 struct GridReflow {
@@ -5033,6 +5750,37 @@ fn fuzzy_app_search() -> bool {
     SETTINGS.with(|s| s.as_ref().is_some_and(|s| s.boolean("fuzzy-app-search")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridSearchAction {
+    None,
+    Hide,
+    Restore,
+}
+
+/// Whether search suspends a visible app grid or clearing search restores it.
+/// Any active query fades the grid out (from wherever an in-flight fade left
+/// it); clearing the query while Show Apps stays active fades it back in,
+/// also part way through the fade-out.
+fn grid_action_for_search(
+    open: bool,
+    apps_shown: bool,
+    grid_visible: bool,
+    was_searching: bool,
+    search_active: bool,
+) -> GridSearchAction {
+    if search_active {
+        if grid_visible || apps_shown {
+            GridSearchAction::Hide
+        } else {
+            GridSearchAction::None
+        }
+    } else if open && apps_shown && (was_searching || !grid_visible) {
+        GridSearchAction::Restore
+    } else {
+        GridSearchAction::None
+    }
+}
+
 #[cfg(test)]
 mod dash_fit_tests {
     use super::{app_grid_margin, dash_fit_width, dash_icon_origin};
@@ -5069,6 +5817,50 @@ mod dash_fit_tests {
             dash_icon_origin((0, 0, 1280, 800), (1280, 76), (640.0, 8.0)),
             (640, 720)
         );
+    }
+}
+
+#[cfg(test)]
+mod search_surface_tests {
+    use super::*;
+
+    /// The startup animation sizes the search fall from the search
+    /// column's natural height (`play_startup`), while the layer
+    /// surface takes its minimum height (`set_default_size(1, 1)` on
+    /// open). The two agree only if the column's minimum height is
+    /// its natural height: a single-line entry's height is fixed, so
+    /// it is, but a theme or widget change that made them differ would
+    /// put the 0 ms frame back below the monitor (the proof's
+    /// `search not above monitor`).
+    #[test]
+    fn the_search_columns_minimum_height_is_its_natural_height() {
+        if !crate::grid_animation::gtk_zoom_tests::grid_zoom_admitted() {
+            return;
+        }
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        gtk::init().expect("actual GTK display required");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let entry = gtk::SearchEntry::new();
+        entry.set_placeholder_text(Some("Type to search"));
+        entry.set_width_request(370);
+        entry.set_halign(gtk::Align::Center);
+        let results = gtk::Box::new(gtk::Orientation::Horizontal, 30);
+        results.set_halign(gtk::Align::Center);
+        results.set_visible(false);
+        let provider_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        provider_box.set_halign(gtk::Align::Center);
+        provider_box.set_visible(false);
+        column.append(&entry);
+        column.append(&results);
+        column.append(&provider_box);
+        let (min_h, nat_h, _, _) = column.measure(gtk::Orientation::Vertical, -1);
+        assert_eq!(
+            min_h, nat_h,
+            "search column height: minimum must be natural"
+        );
+        assert!(nat_h > 0, "search column has a height");
+        let (min_w, _, _, _) = column.measure(gtk::Orientation::Horizontal, -1);
+        assert_eq!(min_w, 370, "search column width follows the entry request");
     }
 }
 
@@ -5112,6 +5904,25 @@ mod gtk_page_dot_tests {
 }
 
 #[cfg(test)]
+mod swipe_chrome_tests {
+    use super::{swipe_chrome, SwipeChrome};
+
+    /// GNOME shows the overview, its search entry and dash at full from
+    /// the first non-zero progress (overview.js `_gestureUpdate`), and
+    /// hides it when a release has eased back to the desktop.
+    #[test]
+    fn a_held_swipe_shows_the_search_entry_and_dash() {
+        for state in [0.001, 0.2, 0.4, 1.0] {
+            assert_eq!(swipe_chrome(state, None), SwipeChrome::Show, "{state}");
+        }
+        assert_eq!(swipe_chrome(0.0, None), SwipeChrome::Keep);
+        assert_eq!(swipe_chrome(0.0, Some(250.0)), SwipeChrome::Hide(250.0));
+        // Released into the overview: opening it takes over.
+        assert_eq!(swipe_chrome(1.0, Some(250.0)), SwipeChrome::Keep);
+    }
+}
+
+#[cfg(test)]
 mod drag_edge_tests {
     use super::drag_edge_transition;
 
@@ -5138,8 +5949,9 @@ mod drag_edge_tests {
 
 #[cfg(test)]
 mod app_activation_tests {
-    use super::{activate_app, Activation, AppEntry, OverviewActions};
+    use super::{activate_app, item_windows, Activation, AppEntry, OverviewActions, WindowApp};
     use std::cell::RefCell;
+    use tuna_shell_host::model::{ShellModel, WindowEntry};
 
     #[derive(Default)]
     struct Actions {
@@ -5147,8 +5959,19 @@ mod app_activation_tests {
         events: RefCell<Vec<String>>,
         /// `launch_started` calls: the event before each, and the app id.
         started: RefCell<Vec<(Option<String>, String)>>,
+        /// The workspaces and focus history, for the tests that use them.
+        model: RefCell<ShellModel>,
     }
     impl OverviewActions for Actions {
+        fn on_this_workspace(&self, id: u64) -> bool {
+            self.model.borrow().is_here(id)
+        }
+        fn raise_order(&self, windows: Vec<u64>) -> Vec<u64> {
+            self.model.borrow().raise_order(windows)
+        }
+        fn mru(&self) -> Vec<u64> {
+            self.model.borrow().mru_order().to_vec()
+        }
         fn running(&self) -> Vec<(u64, Option<String>)> {
             self.windows.borrow().clone()
         }
@@ -5191,6 +6014,7 @@ mod app_activation_tests {
             categories: Vec::new(),
             new_window: Default::default(),
             terminal: false,
+            startup_wm_class: None,
         }
     }
     /// Activate with a spawn that records what it was asked for and a
@@ -5351,6 +6175,69 @@ mod app_activation_tests {
         assert_eq!(actions.take(), ["activate:1", "close"]);
     }
 
+    /// Files has window 3 on workspace 1, used last, and window 5 on the
+    /// active workspace 0.
+    fn split_across_workspaces() -> Actions {
+        let actions = Actions::default();
+        let app = Some("org.gnome.DiskUtility".to_owned());
+        *actions.windows.borrow_mut() = vec![(3, app.clone()), (5, app)];
+        actions.model.borrow_mut().apply_window_list(
+            vec![
+                WindowEntry::new(3, "away", false).with_workspace(1),
+                WindowEntry::new(5, "here", false),
+            ],
+            vec![0, 1],
+        );
+        assert_eq!(actions.mru(), [3, 5]);
+        actions
+    }
+
+    #[test]
+    fn a_tile_raises_the_window_on_the_active_workspace() {
+        let actions = split_across_workspaces();
+        activate(&actions, &entry(DISKS), false).unwrap();
+        assert_eq!(actions.take(), ["activate:5", "close"]);
+        // With none here, activating goes to the window.
+        actions.model.borrow_mut().set_active_workspace(2);
+        activate(&actions, &entry(DISKS), false).unwrap();
+        assert_eq!(actions.take(), ["activate:3", "close"]);
+    }
+
+    #[test]
+    fn a_dash_item_lists_the_active_workspace_windows_first() {
+        let actions = split_across_workspaces();
+        let app = WindowApp::of(3, Some("org.gnome.DiskUtility"));
+        assert_eq!(item_windows(&actions, None, Some(&app)), [5, 3]);
+        actions.model.borrow_mut().set_active_workspace(2);
+        assert_eq!(item_windows(&actions, None, Some(&app)), [3, 5]);
+    }
+
+    #[test]
+    fn windows_without_an_app_share_an_item_by_app_id() {
+        let actions = Actions::default();
+        *actions.windows.borrow_mut() = vec![
+            (1, Some("tool".into())),
+            (2, None),
+            (3, Some("tool".into())),
+            (4, Some(String::new())),
+            (5, Some("other".into())),
+        ];
+        let items = |window, app_id| {
+            let app = WindowApp::of(window, app_id);
+            (app.key(), item_windows(&actions, None, Some(&app)))
+        };
+        let tool = ("windows:tool".to_owned(), vec![1, 3]);
+        assert_eq!(items(1, Some("tool")), tool);
+        assert_eq!(items(3, Some("tool")), tool);
+        // Nothing says that windows without an app id belong together.
+        assert_eq!(items(2, None), ("window:2".to_owned(), vec![2]));
+        assert_eq!(items(4, Some("")), ("window:4".to_owned(), vec![4]));
+        // The item follows its windows as they come and go.
+        let tool = WindowApp::of(1, Some("tool"));
+        actions.windows.borrow_mut().remove(0);
+        assert_eq!(item_windows(&actions, None, Some(&tool)), [3]);
+    }
+
     #[test]
     fn empty_or_repeated_desktop_suffix_does_not_activate_an_unrelated_window() {
         let actions = Actions::default();
@@ -5477,3 +6364,68 @@ mod keynav_tests {
         assert_eq!(typed_text(Key::a, ModifierType::ALT_MASK), None);
     }
 }
+
+#[cfg(test)]
+mod grid_search_tests {
+    use super::{grid_action_for_search, GridSearchAction};
+
+    #[test]
+    fn typing_in_app_grid_hides_grid_and_clearing_restores_it() {
+        assert_eq!(
+            grid_action_for_search(true, true, true, false, true),
+            GridSearchAction::Hide
+        );
+        assert_eq!(
+            grid_action_for_search(true, true, false, false, true),
+            GridSearchAction::Hide
+        );
+        assert_eq!(
+            grid_action_for_search(true, true, false, false, false),
+            GridSearchAction::Restore
+        );
+        assert_eq!(
+            grid_action_for_search(true, true, true, false, false),
+            GridSearchAction::None
+        );
+    }
+
+    #[test]
+    fn clearing_mid_fade_brings_the_still_visible_grid_back() {
+        assert_eq!(
+            grid_action_for_search(true, true, true, true, false),
+            GridSearchAction::Restore
+        );
+    }
+
+    #[test]
+    fn mid_fade_out_grid_hides_on_search_and_stays_hidden_without_show_apps() {
+        assert_eq!(
+            grid_action_for_search(true, false, true, false, true),
+            GridSearchAction::Hide
+        );
+        assert_eq!(
+            grid_action_for_search(true, false, false, false, false),
+            GridSearchAction::None
+        );
+        assert_eq!(
+            grid_action_for_search(false, true, false, false, false),
+            GridSearchAction::None
+        );
+    }
+}
+
+/// The opacity the startup animation gives the search and dash content.
+/// GTK keeps a widget's opacity as an 8-bit alpha and draws nothing for a
+/// child whose alpha rounds to 0, so a window holding only that child
+/// produces no render node and never attaches a buffer: its layer surface
+/// stays unmapped at gtk4-layer-shell's 200x200 request and the startup
+/// animation never shows (the proof's `search not above monitor at 0 ms:
+/// [540, -40, 200, 200]`). Clutter still maps a transparent actor. The
+/// floor is one alpha step, reached only before the fade starts, while
+/// both surfaces are still off the monitor.
+fn mapped_opacity(opacity: f64) -> f64 {
+    opacity.max(MIN_MAPPED_OPACITY)
+}
+
+/// One 8-bit alpha step: the least opacity GTK still draws.
+const MIN_MAPPED_OPACITY: f64 = 1.0 / 255.0;

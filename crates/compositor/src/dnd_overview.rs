@@ -65,7 +65,7 @@ impl Hover {
             thumbnail: layout
                 .thumbnails
                 .iter()
-                .find(|t| t.rect.to_f64().contains(pos))
+                .find(|t| t.targetable() && t.rect.to_f64().contains(pos))
                 .map(|t| t.workspace),
             window: layout
                 .previews
@@ -75,6 +75,35 @@ impl Hover {
                 .find(|p| p.rect.to_f64().contains(pos))
                 .map(|p| p.id),
         }
+    }
+}
+
+/// Select what a client drag hovers, after the runtime has found its
+/// covered-surface and mode state. The runtime and protocol proof share
+/// this selection so scroll-mode window activation cannot drift apart.
+pub fn client_dnd_hover(
+    activities: bool,
+    overview_open: bool,
+    covered: bool,
+    scroll_mode: bool,
+    overview_hover: impl FnOnce() -> Hover,
+    window_at: impl FnOnce() -> Option<u64>,
+) -> Hover {
+    if covered {
+        return Hover {
+            activities,
+            ..Hover::default()
+        };
+    }
+    if overview_open {
+        let mut hover = overview_hover();
+        hover.activities = activities;
+        return hover;
+    }
+    Hover {
+        activities,
+        window: if scroll_mode { window_at() } else { None },
+        ..Hover::default()
     }
 }
 
@@ -100,6 +129,8 @@ struct Session {
     start: u32,
     /// The thumbnail the last motion was over.
     thumbnail: Option<u32>,
+    /// The window the last motion was over.
+    hovered_window: Option<u64>,
     /// The window preview the drag rests on, and when it activates.
     window: Option<(u64, Instant)>,
     /// When the Activities button opens the overview.
@@ -130,6 +161,7 @@ impl DndOverview {
                 self.session = Some(Session {
                     start: workspace,
                     thumbnail: None,
+                    hovered_window: None,
                     window: None,
                     activities: None,
                 });
@@ -156,18 +188,41 @@ impl DndOverview {
     /// preview or the Activities button arms their timers, which a move
     /// onto another window or off the button disarms.
     pub fn motion(&mut self, hover: Hover, workspace: u32, now: Instant) -> Vec<DndAction> {
+        self.motion_with_overview(hover, workspace, now, true)
+    }
+
+    /// A window under a client drag in scroll mode follows focus on motion;
+    /// overview previews retain their 750 ms activation delay.
+    pub fn motion_with_overview(
+        &mut self,
+        hover: Hover,
+        workspace: u32,
+        now: Instant,
+        overview_open: bool,
+    ) -> Vec<DndAction> {
         let Some(session) = self.session.as_mut() else {
             return Vec::new();
         };
         let mut actions = Vec::new();
         // Every motion over the button restarts its wait.
         session.activities = hover.activities.then_some(now + DND_ACTIVITIES_TIMEOUT);
-        // The same window keeps the timer it has; another starts afresh.
-        session.window = match (hover.window, session.window) {
-            (Some(id), Some((armed, due))) if id == armed => Some((id, due)),
-            (Some(id), _) => Some((id, now + DND_WINDOW_SWITCH_TIMEOUT)),
-            (None, _) => None,
-        };
+        let changed_window = session.hovered_window != hover.window;
+        session.hovered_window = hover.window;
+        if overview_open {
+            // The same preview keeps the timer it has; another starts afresh.
+            session.window = match (hover.window, session.window) {
+                (Some(id), Some((armed, due))) if id == armed => Some((id, due)),
+                (Some(id), _) => Some((id, now + DND_WINDOW_SWITCH_TIMEOUT)),
+                (None, _) => None,
+            };
+        } else {
+            session.window = None;
+            if changed_window {
+                if let Some(id) = hover.window {
+                    actions.push(DndAction::ActivateWindow(id));
+                }
+            }
+        }
         if hover.thumbnail != session.thumbnail {
             session.thumbnail = hover.thumbnail;
             if let Some(target) = hover.thumbnail.filter(|target| *target != workspace) {
@@ -185,6 +240,18 @@ impl DndOverview {
             return Vec::new();
         };
         let mut actions = Vec::new();
+        if !overview_open {
+            // Scroll-mode edge scrolling can change the window under a
+            // stationary drag without producing another motion event.
+            let changed_window = session.hovered_window != hover.window;
+            session.hovered_window = hover.window;
+            session.window = None;
+            if changed_window {
+                if let Some(id) = hover.window {
+                    actions.push(DndAction::ActivateWindow(id));
+                }
+            }
+        }
         if session.activities.is_some_and(|due| now >= due) {
             session.activities = None;
             if hover.activities {
@@ -312,6 +379,47 @@ mod tests {
     }
 
     #[test]
+    fn a_client_drag_hovering_a_window_activates_it_outside_the_overview() {
+        let mut dnd = DndOverview::default();
+        dnd.sync(true, 0, false);
+        let t0 = Instant::now();
+        assert_eq!(
+            dnd.motion_with_overview(over(7), 0, t0, false),
+            [DndAction::ActivateWindow(7)]
+        );
+        assert!(dnd
+            .motion_with_overview(over(7), 0, t0 + Duration::from_millis(1), false)
+            .is_empty());
+        assert!(dnd
+            .motion_with_overview(Hover::default(), 0, t0 + Duration::from_millis(2), false)
+            .is_empty());
+        assert_eq!(
+            dnd.motion_with_overview(over(7), 0, t0 + Duration::from_millis(3), false),
+            [DndAction::ActivateWindow(7)]
+        );
+    }
+
+    #[test]
+    fn a_scroll_tick_activates_a_window_revealed_under_a_stationary_drag() {
+        let mut dnd = DndOverview::default();
+        dnd.sync(true, 0, false);
+        let t0 = Instant::now();
+        assert_eq!(
+            dnd.motion_with_overview(over(7), 0, t0, false),
+            [DndAction::ActivateWindow(7)]
+        );
+
+        // Edge-scrolling moves a different window under the stationary drag.
+        assert_eq!(
+            dnd.poll(over(8), false, t0 + Duration::from_millis(100)),
+            [DndAction::ActivateWindow(8)]
+        );
+        assert!(dnd
+            .poll(over(8), false, t0 + Duration::from_millis(200))
+            .is_empty());
+    }
+
+    #[test]
     fn another_preview_or_none_restarts_or_disarms_the_window_timer() {
         let mut dnd = DndOverview::default();
         dnd.sync(true, 0, true);
@@ -400,14 +508,17 @@ mod tests {
             scale: 1.0,
             active: false,
             alpha: 1.0,
+            clip: None,
         };
         let mut layout = OverviewLayout::default();
         let thumb = WorkspaceCard {
+            key: None,
             workspace: 0,
             rect: rect(0, 0, 100, 60),
             active: false,
             alpha: 1.0,
             settled: (100, 60).into(),
+            leaving: false,
         };
         layout.thumbnails.push(thumb);
         // A miniature inside the strip, and a card preview below it.
@@ -417,5 +528,9 @@ mod tests {
         assert_eq!(at(20, 20).window, None);
         assert_eq!(at(20, 20).thumbnail, Some(0));
         assert_eq!(at(20, 250).window, Some(2));
+        // A faded-out thumbnail is not hovered.
+        layout.thumbnails[0].alpha = 0.0;
+        let faded = Hover::in_overview(&layout, (20.0, 20.0).into(), false);
+        assert_eq!(faded.thumbnail, None);
     }
 }

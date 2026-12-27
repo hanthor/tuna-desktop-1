@@ -17,6 +17,9 @@
 //! `org.gnome.desktop.lockdown disable-command-line` denies, re-read on
 //! every open exactly as `RunDialog.open()` does.
 //!
+//! Parental controls (#1637): while a parent has set session limits, the
+//! internal commands `r` and `restart` run as ordinary command lines.
+//!
 //! Not carried over: GNOME Shell's developer commands (`lg`, `rt`,
 //! `debugexit`, `check_cloexec_fds`), which drive Looking Glass and
 //! the St theme of GNOME Shell's own process; here those words run as
@@ -25,11 +28,14 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gio::prelude::*;
 use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+
+pub use crate::run_completion::{command_completion, completion_dirs, completion_prefix};
 
 /// GNOME Shell's schema and key for the dialog's history.
 const SHELL_SCHEMA: &str = "org.gnome.shell";
@@ -132,54 +138,6 @@ impl History {
     }
 }
 
-/// The word Tab completes: everything after the last space
-/// (`RunDialog` key handler).
-pub fn completion_prefix(text: &str) -> &str {
-    text.rsplit_once(' ').map_or(text, |(_, word)| word)
-}
-
-/// Command completion (`_getCommandCompletion`): the common prefix of
-/// every name starting with `text` in `dirs`, minus `text`; `None` when
-/// nothing matches.
-pub fn command_completion(text: &str, dirs: &[PathBuf]) -> Option<String> {
-    let mut common: Option<String> = None;
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !name.starts_with(text) {
-                continue;
-            }
-            common = Some(match common {
-                None => name.to_owned(),
-                Some(prefix) => {
-                    let shared = prefix
-                        .char_indices()
-                        .zip(name.chars())
-                        .find(|((_, a), b)| a != b)
-                        .map_or(prefix.len().min(name.len()), |((i, _), _)| i);
-                    prefix[..shared].to_owned()
-                }
-            });
-        }
-    }
-    common.map(|common| common.get(text.len()..).unwrap_or_default().to_owned())
-}
-
-/// Where command completion looks: `PATH`, then the home directory.
-fn completion_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    dirs.push(glib::home_dir());
-    dirs
-}
-
 /// The file a failed command line may name instead (`_run`'s fallback):
 /// an absolute path, else relative to `home` with one leading `~`
 /// dropped. `None` for an empty line.
@@ -199,18 +157,28 @@ pub fn terminal_command(exec: &str, exec_arg: &str, input: &str) -> String {
     format!("{exec} {exec_arg} {input}")
 }
 
+/// The command a line names, to start in the active workspace's directory
+/// when it has one.
+fn parse_command_line(line: &str) -> Result<std::process::Command, String> {
+    let argv = glib::shell_parse_argv(line).map_err(|e| e.message().to_owned())?;
+    let (program, args) = argv.split_first().ok_or("Text was empty")?;
+    let mut command = tuna_shell_host::apps::application_command(program);
+    tuna_shell_host::apps::apply_launch_directory(&mut command);
+    command.args(args);
+    Ok(command)
+}
+
 /// Spawn a command line (`Util.trySpawnCommandLine`): GLib's shell
 /// parsing, then a `PATH` search with the session's application
 /// environment. Errors read as GNOME shows them: "Command not found"
 /// for a missing program, the bare system reason otherwise, GLib's own
 /// text for an unparsable line.
 pub fn try_spawn_command_line(command: &str) -> Result<(), String> {
-    let argv = glib::shell_parse_argv(command).map_err(|e| e.message().to_owned())?;
-    let (program, args) = argv.split_first().ok_or("Text was empty")?;
-    let child = tuna_shell_host::apps::application_command(program)
-        .args(args)
-        .spawn()
-        .map_err(|e| spawn_error_text(&e))?;
+    let mut command = parse_command_line(command)?;
+    let child = command.spawn().map_err(|e| spawn_error_text(&e))?;
+    // Its own app scope, as `trySpawn` asks gnome-desktop for one named
+    // after argv[0], so a command typed here never runs in session.slice.
+    tuna_shell_host::app_scope::place(&command.get_program().to_string_lossy(), child.id());
     // GNOME keeps the child (no double fork) and reaps it with a dummy
     // watch, so polkit sees the real parent.
     if let Ok(pid) = i32::try_from(child.id()) {
@@ -247,10 +215,12 @@ pub struct RunDialog {
     history: RefCell<History>,
     shell_settings: Option<gio::Settings>,
     completer: gio::FilenameCompleter,
+    /// Whether a parent has set session limits, asked on every run.
+    session_limits: Rc<dyn Fn() -> bool>,
 }
 
 impl RunDialog {
-    pub fn new(app: &gtk::Application) -> Rc<Self> {
+    pub fn new(app: &gtk::Application, session_limits: Rc<dyn Fn() -> bool>) -> Rc<Self> {
         let window = gtk::Window::new();
         window.set_application(Some(app));
         window.set_title(Some(TITLE));
@@ -269,6 +239,8 @@ impl RunDialog {
         card.add_css_class("run-dialog");
         card.set_halign(gtk::Align::Center);
         card.set_valign(gtk::Align::Center);
+        // GNOME's ModalDialog is an unnamed dialog to assistive technology.
+        card.set_accessible_role(gtk::AccessibleRole::Dialog);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
         content.add_css_class("modal-dialog-content-box");
         let title = gtk::Label::new(Some(TITLE));
@@ -303,6 +275,7 @@ impl RunDialog {
             history: RefCell::new(History::new(items, HISTORY_LIMIT)),
             shell_settings,
             completer,
+            session_limits,
         });
         if let Some(settings) = ui.shell_settings.as_ref() {
             let weak = Rc::downgrade(&ui);
@@ -438,8 +411,9 @@ impl RunDialog {
         self.description.set_text(message);
     }
 
-    /// `_run`: record the line, spawn it, else open the file it names,
-    /// else show why in the caption.
+    /// `_run`: record the line, run it if it is one of the internal
+    /// commands, else spawn it, else open the file it names, else show
+    /// why in the caption.
     fn run(&self, input: &str, in_terminal: bool) {
         let (input, changed) = self.history.borrow_mut().add(input);
         if changed {
@@ -450,6 +424,17 @@ impl RunDialog {
             }
         }
         self.command_error.set(false);
+        match internal_command(&input, (self.session_limits)()) {
+            Some(InternalCommand::Restart) => {
+                self.close();
+                request_restart();
+                return;
+            }
+            Some(InternalCommand::Disabled) => eprintln!(
+                "tuna-shell-gtk: run dialog: internal commands are disabled by parental controls"
+            ),
+            None => {}
+        }
         let command = if in_terminal {
             let (exec, arg) = schema(TERMINAL_SCHEMA)
                 .map(|s| {
@@ -479,9 +464,109 @@ impl RunDialog {
     }
 }
 
+/// Set once the user asked for the shell to restart in place.
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// GNOME's internal `r` / `restart` (runDialog.js `_internalCommands`).
+/// GNOME on Wayland can only refuse it; Tuna's shell is a process of its
+/// own, so it ends with [`tuna_shell_control::SHELL_RESTART_EXIT_CODE`]
+/// and the compositor starts it again at once, windows untouched.
+fn is_restart_command(input: &str) -> bool {
+    matches!(input, "r" | "restart")
+}
+
+/// What an internal command line does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalCommand {
+    /// Restart the shell in place.
+    Restart,
+    /// Nothing: it runs as an ordinary command line, as in GNOME while
+    /// parental controls are on (`_updateEnableInternalCommands`).
+    Disabled,
+}
+
+/// The internal command `input` names, if any. `session_limits` is whether a
+/// parent has set session limits, the parental control Tuna knows.
+fn internal_command(input: &str, session_limits: bool) -> Option<InternalCommand> {
+    is_restart_command(input).then_some(if session_limits {
+        InternalCommand::Disabled
+    } else {
+        InternalCommand::Restart
+    })
+}
+
+/// End the shell's main loop for a restart in place
+/// ([`restart_requested`] then picks the exit status).
+pub fn request_restart() {
+    eprintln!("tuna-shell-gtk: restarting in place (Alt+F2 r)");
+    RESTART_REQUESTED.store(true, Ordering::SeqCst);
+    if let Some(app) = gio::Application::default() {
+        app.quit();
+    }
+}
+
+/// Whether the shell is ending to be restarted in place.
+pub fn restart_requested() -> bool {
+    RESTART_REQUESTED.load(Ordering::SeqCst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_gtk_card_is_a_dialog_to_assistive_technology() {
+        if std::env::var("TUNA_REQUIRE_RUN_DIALOG_GTK").as_deref() != Ok("1") {
+            eprintln!("skipping actual_gtk_card_is_a_dialog_to_assistive_technology: needs TUNA_REQUIRE_RUN_DIALOG_GTK=1");
+            return;
+        }
+        gtk::init().expect("GTK under X11");
+        let app = gtk::Application::builder()
+            .application_id("org.tuna.RunDialogProof")
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let ui = RunDialog::new(&app, Rc::new(|| false));
+        // GNOME's ModalDialog is an unnamed dialog holding the title, the
+        // entry and the caption (recorded run 51635268514).
+        let card = ui
+            .entry
+            .parent()
+            .and_then(|content| content.parent())
+            .expect("the entry sits in the card");
+        assert_eq!(card.accessible_role(), gtk::AccessibleRole::Dialog);
+        println!("RUN-DIALOG-ROLE pass the Run a Command card is a dialog");
+    }
+
+    #[test]
+    fn r_and_restart_restart_the_shell_like_gnomes_internal_commands() {
+        assert!(is_restart_command("r"));
+        assert!(is_restart_command("restart"));
+        for other in ["", "rr", "R", "restart now", "rm", "gnome-terminal"] {
+            assert!(!is_restart_command(other), "{other:?} runs as a command");
+        }
+        assert!(!restart_requested());
+    }
+
+    #[test]
+    fn parental_session_limits_disable_the_internal_commands() {
+        for command in ["r", "restart"] {
+            assert_eq!(
+                internal_command(command, false),
+                Some(InternalCommand::Restart),
+                "{command} without session limits"
+            );
+            assert_eq!(
+                internal_command(command, true),
+                Some(InternalCommand::Disabled),
+                "{command} with session limits"
+            );
+        }
+        for other in ["", "R", "restart now", "rm"] {
+            for limits in [false, true] {
+                assert_eq!(internal_command(other, limits), None, "{other:?}");
+            }
+        }
+    }
 
     #[test]
     fn history_walks_and_keeps_the_typed_line_like_gnome() {
@@ -511,20 +596,6 @@ mod tests {
         let mut h = History::new(vec!["1".into(), "2".into()], 2);
         h.add("3");
         assert_eq!(h.items(), ["2", "3"]);
-    }
-
-    #[test]
-    fn completion_takes_the_last_word_and_the_common_prefix() {
-        assert_eq!(completion_prefix("gedit /tmp/fo"), "/tmp/fo");
-        assert_eq!(completion_prefix("xte"), "xte");
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["tuna-alpha", "tuna-alps", "other"] {
-            std::fs::write(dir.path().join(name), "").unwrap();
-        }
-        let dirs = [dir.path().to_path_buf(), dir.path().join("missing")];
-        assert_eq!(command_completion("tu", &dirs).as_deref(), Some("na-alp"));
-        assert_eq!(command_completion("tuna-alph", &dirs).as_deref(), Some("a"));
-        assert_eq!(command_completion("zzz", &dirs), None);
     }
 
     #[test]
@@ -561,5 +632,17 @@ mod tests {
             .is_empty());
         let denied = std::io::Error::from_raw_os_error(libc::EACCES);
         assert_eq!(spawn_error_text(&denied), "Permission denied");
+    }
+
+    #[test]
+    fn a_command_line_starts_in_the_launch_directory() {
+        // A directory that stays, as tests launching beside this one use it too.
+        tuna_shell_host::apps::set_launch_directory(Some("/usr".into()));
+        let command = parse_command_line("touch 'a b'");
+        tuna_shell_host::apps::set_launch_directory(None);
+        let command = command.unwrap();
+        assert_eq!(command.get_current_dir(), Some(Path::new("/usr")));
+        assert_eq!(command.get_program(), "touch");
+        assert!(command.get_args().eq(["a b"]));
     }
 }

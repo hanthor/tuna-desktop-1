@@ -1,0 +1,313 @@
+# P-AN-07
+
+**Behavior:** Overview transitions: open/close easing, gesture momentum, picker and app grid, hover, thumbnails, drag, search, dash and panel
+
+**Status:** partial
+
+**Owner:** —
+
+**Tests:**
+
+- proof:G-OVERVIEW-EASING
+- proof:G-PANEL-TRANSITION
+- proof:G-OV-APPGRID
+- proof:G-SEARCH-FADE
+- proof:G-GRID-SLIDE
+- proof:G-DASH-MOTION
+- proof:G-DASH-PIN-DND
+- proof:G-DASH-DRAG-FADE
+- proof:G-OVERVIEW-HOVER-FADE
+- proof:G-SWIPE-PROGRESS
+- proof:G-SWIPE-GNOME51
+- cargo:opening_and_closing_match_the_gnome_51_capture
+- cargo:overview::tests::card_shadows_do_not_scale_with_the_card
+- cargo:overview::tests::app_grid_cards_are_square_over_the_gnome_51_shadow
+- cargo:overview::tests::the_shadow_fills_the_picker_cards_rounded_corners_as_gnome_51
+- cargo:overview::tests::the_app_grid_card_radius_matches_the_gnome_51_capture
+- cargo:overview::tests::a_held_swipe_draws_the_card_as_the_gnome_51_capture
+- cargo:overview::tests::an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture
+- cargo:overview_card::tests::shadow_geometry_does_not_change_with_the_cards_size
+- cargo:the_app_grid_swap_matches_the_gnome_51_capture
+- cargo:the_app_grid_swap_previews_match_the_gnome_51_capture
+- cargo:a_drag_during_the_app_grid_swap_leaves_the_other_previews_alone
+- cargo:a_drag_starting_during_the_app_grid_swap_picks_the_preview_up_where_it_is
+- cargo:a_hovered_preview_keeps_its_growth_through_the_app_grid_swap
+- cargo:the_app_grid_swap_starts_from_an_unfinished_morph
+- cargo:a_window_still_scaling_in_keeps_a_real_size_through_the_app_grid_swap
+- cargo:a_window_closing_on_the_way_to_the_grid_does_not_move_the_others
+- cargo:a_window_off_the_screen_is_cut_by_the_workspace_box_through_the_app_grid_swap
+- cargo:an_interrupted_app_grid_swap_keeps_what_it_cut_hidden_at_first
+- cargo:closing_during_the_app_grid_swap_returns_whole_windows_to_the_desktop
+- cargo:a_dragged_preview_is_not_clipped_during_the_app_grid_swap
+- cargo:app_grid_swap_keeps_clipped_windows_in_place_on_their_cards
+- cargo:search_fades_match_the_gnome_51_capture
+- cargo:neighbouring_cards_carry_their_windows_through_the_transition
+- cargo:a_swipe_matches_the_gnome_51_capture
+- cargo:swipe_release_projects_velocity_like_gnome
+- cargo:the_app_grid_swap_morphs_out_sine_over_250_ms
+- cargo:hover_grows_over_200_ms_out_quad
+- cargo:thumbnail_add_and_collapse_match_the_gnome_51_capture
+- cargo:a_reversed_thumbnail_add_starts_from_the_drawn_strip
+- cargo:thumbnail_changes_keep_rtl_columns_and_the_motion_policy
+- cargo:each_thumbnail_is_painted_at_its_own_opacity
+- cargo:a_faded_out_thumbnail_takes_no_drop
+- cargo:another_morph_leaves_the_thumbnail_change_running
+- cargo:only_a_strip_that_stays_gets_the_thumbnail_change
+- cargo:a_second_strip_change_keeps_the_leaving_windows_opacity
+- cargo:leaving_and_faded_thumbnails_are_no_targets
+- cargo:an_arriving_trailing_thumbnail_keeps_the_end_drop_at_its_number
+- cargo:a_drag_spreads_thumbnails_that_are_changing
+- cargo:an_invisible_active_thumbnail_has_no_ring_and_the_placeholder_stays
+- cargo:hover_matches_the_gnome_51_capture
+- cargo:hover_grows_the_longer_side_by_five_pixels
+- cargo:hovered_preview_grows_its_longer_side_five_pixels
+- cargo:tests::hover_growth_is_recovered_from_the_grown_size
+- cargo:leaving_a_preview_keeps_it_hovered_for_750_ms
+- cargo:entering_another_preview_ends_the_hover_leave_delay_at_once
+- cargo:returning_to_a_preview_cancels_the_hover_leave_delay
+- cargo:a_drag_closing_or_a_lost_window_cancels_the_hover_leave_delay
+- cargo:the_hover_leave_delay_ignores_the_motion_policy
+- cargo:preview_chrome::tests::the_hover_overlay_matches_the_gnome_51_capture
+- cargo:preview_chrome::tests::a_reversed_hover_overlay_fade_starts_from_the_drawn_opacity
+- cargo:preview_chrome::tests::the_hover_overlay_fade_keeps_reduced_motion_off_and_slow_down
+- cargo:preview_chrome::tests::the_hover_chrome_travels_with_the_window_as_gnome_51
+- cargo:preview_chrome::tests::the_hover_chrome_travel_matches_the_rectangles_gnome_51_drew
+- cargo:hover_travel_settles_as_gnome_51_measured
+- cargo:preview_chrome::tests::a_reversed_hover_travel_continues_from_the_drawn_place
+- cargo:preview_chrome::tests::the_hover_travel_keeps_reduced_motion_off_and_slow_down
+- cargo:preview_chrome::tests::the_published_close_button_is_where_it_settles
+- cargo:drags_shrink_then_snap_back_or_revert_like_gnome
+- cargo:search_fades_the_workspaces_over_250_ms
+- cargo:grid_slide::tests::the_app_grid_slide_matches_the_gnome_51_capture
+- cargo:grid_slide::tests::a_reversed_app_grid_slide_starts_from_the_drawn_offset
+- cargo:grid_slide::tests::reduced_motion_and_off_do_not_slide_the_app_grid_and_slow_down_scales
+- cargo:grid_slide::tests::show_apps_slides_at_full_opacity_and_only_fades_without_motion
+- cargo:grid_slide::tests::a_reversal_carries_the_drawn_offset_and_opacity_into_the_slide
+- cargo:grid_slide::tests::the_app_grid_takes_no_input_over_the_dash
+- cargo:layer::tests::the_top_bar_and_its_menus_stack_above_the_overview
+- cargo:grid_slide::tests::a_hide_never_raises_the_opacity
+- cargo:grid_slide::tests::a_held_app_grid_swipe_and_release_match_the_gnome_51_capture
+- cargo:grid_slide::tests::a_held_app_grid_swipe_and_release_slide_under_every_motion_policy
+- cargo:layer::tests::a_surface_with_an_open_menu_stacks_above_the_dash
+- cargo:search_fade::tests::the_search_fades_match_the_gnome_51_capture
+- cargo:search_fade::tests::the_search_fades_over_show_apps_match_the_gnome_51_capture
+- cargo:search_fade::tests::a_reversed_search_fade_starts_from_the_drawn_opacity
+- cargo:search_fade::tests::reduced_motion_keeps_the_search_fade_off_is_instant_and_slow_down_scales
+- cargo:overview::grid_search_tests::clearing_mid_fade_brings_the_still_visible_grid_back
+- cargo:dash_motion::tests::gnome_51_dash_durations
+- cargo:dash_motion::tests::items_zoom_and_fade_in_and_out_over_200_ms_ease_out_quad
+- cargo:dash_motion::tests::an_item_removed_while_zooming_in_shrinks_back_from_where_it_stands
+- cargo:dash_motion::tests::reduced_motion_keeps_the_fade_at_full_size_and_off_lands_at_once
+- cargo:dash_motion::tests::labels_fade_in_over_150_ms_and_out_over_100_ms_from_where_they_stand
+- cargo:dash_motion::tests::the_slow_down_factor_stretches_dash_motion
+- cargo:dash_motion::tests::a_window_drag_dims_the_dash_to_128_over_125_ms_and_restores_it
+- cargo:the_window_drag_dash_fade_matches_the_gnome_51_capture
+- cargo:dash_motion::tests::items_match_the_gnome_51_capture
+- cargo:dash_motion::tests::the_placeholder_matches_the_gnome_51_capture
+- cargo:dash_motion::tests::icons_match_the_gnome_51_frames
+- cargo:dash_motion::tests::an_icon_box_ends_at_nothing_and_at_rest_is_whole
+- cargo:dash_motion::tests::labels_match_the_gnome_51_capture
+- cargo:the_window_drag_matches_the_gnome_51_capture
+- cargo:overview_window_drag_follows_window_attention_and_round_trips
+- cargo:overview_window_drag_reaches_the_shell_without_moving_the_revision
+- cargo:panel_fade::tests::panel_fades_between_black_and_transparent_over_250_ms_out_quad
+- cargo:panel_fade::tests::mid_fade_reversal_starts_from_drawn_color
+- cargo:panel_fade::tests::shaded_overview_fades_premultiplied
+- cargo:panel_fade::tests::reduced_motion_keeps_the_fade_off_lands_at_once_and_slowdown_scales
+
+**Evidence:**
+
+Overview opening uses out-sine and closing out-quad;
+swipe release carries momentum;
+picker/app-grid morph, workspace scroll, thumbnail growth, hover, drag and search transitions are implemented (`crates/compositor/src/overview.rs`).
+Nested proof samples open/close easing and Show Apps;
+unit tests cover the remaining curves.
+The top panel (`crates/shell-gtk/src/panel_fade.rs`, `_panel.scss:11-18`) fades between `#000000`, `transparent` in the overview and `#070708` under a folder shade over 250 ms ease-out-quad on `crate::anim_clock`, reversing smoothly mid-flight, keeping the fade under Reduced Motion, snapping when animations are off and scaling with the slow-down factor;
+G-PANEL-TRANSITION samples 0/125/250 ms pixels and traces on the frozen proof clock (open, close, reversal, Reduced Motion and animations off).
+The dash follows gnome-shell 51 dash.js (`crates/shell-gtk/src/dash_motion.rs`, `overview.rs`): items persist across redisplays;
+an app joining zooms and fades in and one leaving zooms and fades out over `DASH_ANIMATION_TIME` 200 ms ease-out-quad with its size following its scale (`DashItemContainer.show`/`animateOutAndDestroy`, :154-185, :82-98), not on the overview's initial fill (:784-798);
+the hovered item's label (GNOME's `dash-label` pill, 8 px above it) fades in over 150 ms after `DASH_ITEM_HOVER_TIMEOUT` 300 ms (at once while labels are showing) and out over 100 ms, hidden on click and when the overview hides (:100-141, :483-571);
+like GNOME's chrome St.Label it is a plain label to assistive technology while the item's button keeps the accessible name;
+the separator shows only between favorites and other apps (`nFavorites > 0`, :809-835).
+G-DASH-MOTION samples item add/remove, a removal mid-add, the label fade in and out, Reduced Motion and animations off on the frozen proof clock.
+Deviations under the shared motion policy and interruption rule: Reduced Motion keeps items at full size while they fade (GNOME 51's dash.js does not consult reduced-motion);
+a label shown again while fading out fades in from its drawn opacity where `showLabel` restarts from 0;
+an app re-added while animating out zooms back in where GNOME's `_redisplay` lets it finish leaving;
+a redisplay during the overview's own open/close animation still animates (GNOME checks `animationInProgress`).
+Not implemented: `_adjustIconSize` (the overview dash does not adapt its default 64 px icons to available space; Dash to Dock can choose a size, but changes are not animated).
+Dash drag-and-drop placeholders are implemented in `overview.rs`: the row inserts one at the computed slot, animates it in and out with `DashItem`, and removes it when the drag leaves or ends. G-DASH-PIN-DND exercises real app pinning, favorite reordering, and unpinning and checks the placeholder slot. Its transitions are compared with GNOME 51 (below).
+The window-drag dash fade follows `dash.js` `_onWindowDragBegin`/`_onWindowDragEnd`: wire 0.67 `OverviewWindowDrag` (the compositor's press-past-threshold drag state) dims the dash to opacity 128 and back over 125 ms, dimming ease-out-quad (a fade, so Reduced Motion keeps it; animations off lands at once), the restore ease-in-quad as GNOME's, verified by G-DASH-DRAG-FADE on the frozen proof clock with pixel and trace checks across full motion, Reduced Motion and animations off.
+The open and close of the overview are measured on GNOME 51.2 at fixed delays: transition durations and easing, and the workspace card's rectangle, corner clip radius and `box-shadow` (`tests/gnome-reference/overview-motion-reference.json`, taken with `scripts/tuna-gnome-reference --overview-motion`, [#1748](https://github.com/tuna-os/tuna-desktop/issues/1748));
+`opening_and_closing_match_the_gnome_51_capture` holds Tuna to that capture at every sampled delay, both ways: duration, easing and the measured card, which is the neighbouring workspace's: within 0.5 px at every sample, on x, y, width and height (the worst is 0.49 px, whole-pixel rounding).
+The row's pitch is GNOME's: the work area's aspect of the card plus its 12 px margins, floored to whole pixels, plus 24 px (985 px at 1280x800, 912 px under the thumbnails strip; it was 1 px wider).
+Part way, the window picker's row at rest on a workspace is derived as GNOME derives it, not blended between the two rests:
+the workspace box is interpolated at a whole pixel height, its width is the work area's aspect of that rounded up, the row is placed with the unrounded width and floored, and the card sits inside 12 px x progress margins (`CardRow`).
+A workspace scroll held part way and the scroll-mode column still blend the two rests.
+The morph to the app grid derives its cards from GNOME's boxes (below).
+A neighbouring card starts one workspace pitch from the active one at 0.94 of the whole work area and shrinks with it, opaque, its windows in place on it (workspacesView.js `_updateWorkspacesState`, `vfunc_allocate`); G-SWIPE-PROGRESS checks it at a held half swipe.
+The card's corner clip radius and `box-shadow` follow the same capture ([#1111](https://github.com/tuna-os/tuna-desktop/issues/1111)): GNOME's `rounded_clip_radius` is 30 px x overview progress, and the shadow (`0 4px 16px 4px`, alpha 0.2) scales with the output, never with the card.
+Its shape's corners are square although the node's `border-radius` is 30 px (below).
+`opening_and_closing_match_the_gnome_51_capture` compares that radius property and the shadow parameters at every sample, both ways (radius within 0.05 px).
+The radius is applied to the background before it is scaled into the card (mutter 51.0 `meta-background-content.c`), so the drawn radius is that property x card width / work area width x output scale: 21.6 px, not 30, in the window picker on 1280x800.
+Toward the app grid the background's state is `(1 - p)^2` (gnome-shell 51.0 `workspacesView.js` `_updateWorkspacesState`, `workspace.js` `_updateBorderRadius`), so GNOME's grid cards are square.
+`the_app_grid_card_radius_matches_the_gnome_51_capture` holds Tuna's drawn radius at every sampled time, both ways, within 0.75 px of the radius measured from the pixels of run 51590356307's frames (circles fitted to the card's top corners; the frames are not committed).
+A held swipe uses the same function, and GNOME 51.2's frames of one are measured too (`swipe-overview-return-held-0.png` and `-1.png`, `swipe-motion.js` run 51628801683 of `gnome-motion-reference`, image `526d2a699eb5498dd165a1b6d662ac103d9b1f2fb1beeb250fa2903febbdc053`, gnome-shell 51.2-1.fc45, mutter 51.2-1.fc45; the frames are not committed):
+a three-finger swipe up from the desktop held at state 0.2 (card 43,56 1194x716) and 0.4 (card 86,80 1108x664), over the fixture's two workspaces and a trailing empty one, on a background of 38 in the blue channel.
+Circles fitted to the top corners give 5.7 px at 0.2 and 10.7 px at 0.4 (the area they cut off the corner pixels, 5.66 and 10.67; row by row, 5.8 and 10.8; the two corners agree within 0.01 px), where Tuna draws 5.60 and 10.39 (`clip_radius` x card width / work area width), 0.1 and 0.3 px under.
+Tuna's card rectangle is GNOME's to the pixel.
+The shadow's levels outward from the edges and past the corners are the settled picker's within one level (below 31, 31, 32, 34, 35, 36, 37 at 0, 4, 8, 12, 16, 20 and 24 px; left 32, 32, 34, 35, 36, 37, 38), unchanged between the two states and along each edge, and the pixels the corner curve leaves are the shadow's own (35 above, 33 below).
+`a_held_swipe_draws_the_card_as_the_gnome_51_capture` holds Tuna's rectangle, drawn radius and computed shadow to those values within the tolerances of the tests above (0.75 px, two levels); production code is unchanged, no difference was found.
+Neither compares pixels.
+G-OVERVIEW-EASING checks the radius the compositor reports at rest and at a held half swipe, and G-OV-APPGRID that it is 0 in the grid.
+No pixels of Tuna's are compared with GNOME's.
+The app grid keeps that shadow at its full size under its square cards.
+Run 51590356307's frames were sampled outward from the card's edges, and in a 5 x 5 grid (0 to 12 px) past all four corners of the settled picker and grid cards and of `overview-app-grid-show-0000`, `-0050`, `-0100`, `hide-0200` and `hide-settled`: the picker card (922 px wide), the grid card (192 px) and the frames between them have the same profile within one or two levels, reaching about 25 px, where a card-scaled shadow would be gone within 4 px.
+The neighbouring card's bottom edge matches too, so it is drawn the same.
+At the corners, a shadow shape with square corners fits within one 8-bit level everywhere sampled, where 30 px corners were up to three levels light below the card (radii of 0, 8, 15, 22 and 30 px before the 4 px spread were fitted; Tuna draws 0 with the spread's 4 px corners, which fits alike), so Tuna draws the shape square, reaching under the picker card's curve.
+gnome-shell 51.0 St explains it: a silhouette with 30 px corners is blurred with 16 px of padding (`_st_create_shadow_pipeline`) and nine-sliced as if the padding were 24 px (`st_theme_node_paint_sliced_shadow`), which stretches it by about 1.13 past the CSS shape.
+Modelling that stretch outside Tuna fits the same frames about as well as the square shape; Tuna keeps the CSS y offset, blur, spread and alpha and does not reproduce the stretch.
+`app_grid_cards_are_square_over_the_gnome_51_shadow` holds Tuna's computed shadow (not its rendered pixels) to the settled picker and grid profiles within two 8-bit levels at every sampled edge and corner, and `the_shadow_fills_the_picker_cards_rounded_corners_as_gnome_51` to the pixels inside the picker card's rounded corners.
+`search_fades_match_the_gnome_51_capture` also holds the card's corner radius during the search fade: the frames fit 21.75 px at both top corners wherever the card stands at least 27 levels off the background (search show to 100 ms, search clear from 50 ms); the fainter frames do not tell.
+If the clip shader does not compile, the card is drawn as before, corner and shadow (square corners too) baked into one scaled picture.
+The gesture release is paired with GNOME 51's own swipe trackers (`tests/gnome-reference/swipe-motion-reference.json`): G-SWIPE-GNOME51 and `a_swipe_matches_the_gnome_51_capture` compare held progress, release target and duration on synthetic events, not pixels or a physical touchpad.
+GNOME 51's picker/app-grid swap and search fade are captured (`scripts/tuna-gnome-reference --overview-transitions`; `.github/workflows/gnome-reference-capture.yml`, mode `overview-transitions`) in `tests/gnome-reference/overview-transitions-reference.json` (run 51590356307, GNOME 51.2), and the compositor's share is compared with it at every sampled time, both ways:
+`the_app_grid_swap_matches_the_gnome_51_capture` holds duration, delay, easing, controls state and the active workspace card, on x, y, width and height within 0.9 px at every sample both ways (the worst measured is 0.86 px, on y; x, width and height stay under 0.5 px).
+Between the picker and the grid GNOME's card is up to 6 px taller and 10 px wider than a straight blend of its rests, because GNOME blends the workspace boxes while the card's 12 px margin shrinks as `(1 - p)^2` (`shell-workspace-background.c`, workspacesView.js).
+Tuna derives the card the same way, for the morph and for a held swipe (`shape_app_grid`): the blended box at whole pixels (origin floored, size rounded up, as Clutter's `allocate_align_fill`), the margin inside it, one rounding at the end, and windows on the card carried with it.
+The top is rounded down: GNOME floors a box that is at rest in its parent, and float noise puts it on either of two pixels from frame to frame.
+Cards that are not in both rests, a morph reversed part way and the scroll-mode column keep the straight blend with the margin added about its center.
+`search_fades_match_the_gnome_51_capture` holds duration, delay, easing, the card's rectangle and its paint opacity (within one byte level): GNOME paints the workspaces with the search fade twice over, and Tuna now does too, while the thumbnails strip fades once.
+Neither test compares pixels.
+The GTK shell's share of the search fade (`crates/shell-gtk/src/search_fade.rs`, `overviewControls.js` `_onSearchChanged`) fades the search results in as a search starts and out as it is cleared, and the app grid under it the other way, over 250 ms ease-out-quad on `crate::anim_clock`;
+Show Apps itself slides the grid (below).
+They are fades, so Reduced Motion keeps them, animations off lands at once and the slow-down factor scales them; a reversal starts from the drawn opacity.
+What fades out takes no pointer input, keyboard selection or Enter, the old result tiles stay until the fade ends and are then dropped, and closing the overview mid-fade restores both.
+`the_search_fades_match_the_gnome_51_capture` holds the results' opacity, both ways, and the app display's fade-out to the capture within one byte level;
+G-SEARCH-FADE traces both fades and their settle on the frozen proof clock, with Reduced Motion and animations off.
+The committed capture clears its search on the window picker, where the app display is not visible. Run 52004968303 (GNOME 51.2, image `9cf717a8bf1677ed151419bebb4cd140a3f07fe4489902b3951557b558d3e685`, artifact `gnome51-overview-transitions`, not committed) also searched from Show Apps. In `search-show-app-grid` the results go 0 to 255 and the app display 255 to 0 at 0, 91, 163, 214, 244, 255 and 255, 163, 91, 40, 10, 0 over 250 ms ease-out-quad with no delay; in `search-clear-app-grid` the results go 255 to 0 and the app display 0 to 255 on the same series reversed. The app display stays visible at y=232 (441 px tall) throughout. `the_search_fades_over_show_apps_match_the_gnome_51_capture` writes those series into the test and holds `search_tween` to them within one byte level, both ways; `suspend_grid_for_search` and `restore_grid_after_search` fade the grid in place and keep it visible until it is gone, as GNOME does. No discrepancy was found.
+GNOME 51 shows a session's first search without a fade (its search controller starts opaque); Tuna fades every search in.
+
+On Show Apps and back the GTK shell slides the app grid as GNOME slides its app display (`crates/shell-gtk/src/grid_slide.rs`, `overviewControls.js` `_getAppDisplayBoxForState`): at full opacity from the monitor's bottom edge to its rest (y=800 to y=232 on 1280x800, 568 px) and back over 250 ms ease-out-sine on `crate::anim_clock`, scaled by the slow-down factor, a reversal continuing from the drawn offset and opacity (a part-faded grid comes back to full on the way in and fades out on the way out).
+Reduced Motion does not slide and keeps the 400 ms fade (100 ms late in); animations off is instant.
+The grid's surface reaches the monitor's bottom so the slide is not clipped, and takes input only above the dash.
+The compositor stacks the dash above it, so the grid slides behind the dash; while a surface (the grid, or the search results) has a menu open it goes above the dash, as the menu draws with it.
+`the_app_grid_slide_matches_the_gnome_51_capture` holds the offset to the capture at every sampled time, both ways, within 2 px; it does not compare pixels.
+G-OV-APPGRID and G-GRID-SLIDE trace the slide on the frozen proof clock, with Reduced Motion and animations off.
+A swipe holds the grid on the same travel.
+
+The window previews inside the card during the picker/app-grid swap are captured on GNOME 51.2 with a 640x360 and a 360x560 window (directions `app-grid-show-windows` and `app-grid-hide-windows`, `gnome-reference-capture.yml` run 51927462332).
+`the_app_grid_swap_previews_match_the_gnome_51_capture` holds each preview's rectangle and opacity (255 throughout) at every sampled time, both ways; its values are written into the test.
+Tuna now derives the active card's previews as gnome-shell 51.0 does, instead of blending them straight between the rests (up to 85 px off): every frame the windows are spread anew in the workspace box (`workspace.js` `_getWindowSlots`), and each preview lies `(1 - q)^2` of the way from its window's place on the workspace to its slot, `q` being the way to the grid (`workspacesView.js` `_updateWorkspacesState`).
+It is clipped to that box, with the 24.2 px GNOME leaves below it for the icon shrinking to none, so a window hanging off the screen is cut where its path leaves the box.
+The box is widened only for what a hovered or still-moving end frame carries a preview further past it than the path, and that room fades out with the difference; a dragged preview is not clipped.
+Turned back or replaced part way toward the picker, the clip opens out to the screen instead of dropping in one frame, and so it does when the overview closes mid-swap.
+Before, a preview going to the grid was clipped to the grid's small card from the first frame.
+x and y are within 1.01 px and width and height within 1 px of GNOME's (the worst measured: x 0.002 px; y 1.0017 px, as GNOME floors the box a pixel apart between frames; width 0.45 px; height 0.49 px).
+The settled picker rests match too: 32 px between previews (6 px CSS spacing and `_adjustSpacingAndPadding`'s largest overhang, half a 42 px close button and 5 px of hover growth, workspace.js and windowPreview.js, gnome-shell 51.0), with the two windows at 163,213 608x342 and 807,141 313.0x486.9 against GNOME's 163,213 608x342 and 807,141 313x487.
+The room below the box for the app icon stays 24.2 px.
+A morph reversed part way and the scroll-mode column still blend previews straight between the two scenes.
+A hovered or dragged preview, and a swap that begins during another motion, start and end on the drawn previews: how either end frame is off GNOME's path (its center's offset, and its size as a ratio of the path's) is blended across it, so a preview still scaling in never gets a negative size.
+The other previews are spread as if a dragged window were still in place.
+These interruptions are held by unit tests, not captured on GNOME.
+Neighbouring cards keep their windows in place on them, and pixels are not compared.
+
+Window preview hover is captured on GNOME 51.2 (`scripts/tuna-gnome-reference --overview-hover-panel`, run 51723243515, image `877c4c7aea615b0beadfcf0c0e106c26ef240f555bc0555f2c46b4772fd67b4b`):
+the window scales from 1 to 1.0164 (5 px a side on a 608x456 preview) and back, and the title and close button fade in and out, all 200 ms ease-out-quad with no delay.
+A portrait preview (342x532, `hover-enter-portrait` and `hover-leave-portrait`, `input` pointer) was captured in run 51956783548 (`gnome-reference-capture` on main, image `1f1ce12b9341c5d2c6ca80f3be5cdcdba4311885f75c58144352275109176c16`, gnome-shell 51.2-1.fc45): the window scales from 1 to 1.0188 (10 px on the 532 px side, so 3.21 px a side across and 5 px a side up) with the same 200 ms ease-out-quad, and the title and close button fade through the same bytes as the landscape's.
+A square preview (456x456, `hover-enter-square` and `hover-leave-square`, `input` pointer) was captured in run 51979835509 (`gnome-reference-capture` on main, image `277c3fc17fec0dbdd0f1b362983652e61c00c44ee30c4e17c589c0393c9ab572`, gnome-shell 51.2-1.fc45): the window scales from 1 to 1.0219 (10 px on each side of 456 px, so 5 px a side both ways) with the same 200 ms ease-out-quad, and the title and close button fade through the same bytes again (0, 111, 191, 239, 255 in, 255, 143, 63, 15, 0 out).
+`hover_matches_the_gnome_51_capture` holds the compositor's growth, from GNOME's resting rectangle, to the captured window rectangle and scale at every sampled time, both ways, for all three previews;
+`the_hover_overlay_matches_the_gnome_51_capture` holds the GTK shell's overlay opacity (`crates/shell-gtk/src/preview_chrome.rs`) within one byte level, for all three previews.
+`the_hover_chrome_travel_matches_the_rectangles_gnome_51_drew` holds `HoverTravel::offsets` to the offsets measured from the captured title and close button rectangles, all three previews, both ways (settled, the portrait's close button is 3 px out and 5 px up and its title 5 px down, against 5 px, 3 px and 3 px for the landscape; the square's are 4 px, 4 px and 4 px).
+The capture's values are written into those tests; no reference file is committed.
+Tuna matches the portrait window to 0.0034 px at most and its scale to 3e-5, but not to the 1e-3 px the landscape test holds: every captured portrait rectangle lies on a 1/256 px grid (the landscape's fall on whole 1/128ths by chance), which is where the up-to-0.0034 px difference comes from (width 348.0268 against GNOME's 348.0234 at 150 ms), and Tuna draws unsnapped.
+The portrait case's rectangle tolerance is therefore one grid step (1/256 px plus the 1e-4 rounding of the samples), set per case in the test; the landscape's is unchanged, and so is the scale's 1e-4 for all three.
+Every captured square rectangle falls on whole 1/128ths like the landscape's, so the square case holds the same 1e-3 px and Tuna's drawn rectangles match them to that, with the scale within 1e-4.
+The square capture found one real difference: GNOME's chrome travel is `floor(side * (scale - 1) / 2)` in doubles, and for a 456 px side that comes to 4.99999999999999, so the settled title and close button move 4 px, not 5 (the 608 and 532 px sides come to 5.000000000000007 and settle at 5).
+Tuna floored the exact 5, so it was one pixel out on a square preview; `preview_hover_travel` (`crates/shell-control-schema/src/lib.rs`) now does GNOME's arithmetic, and the close button's published hold region (`PreviewInfo::close_button`) follows.
+`hover_travel_settles_as_gnome_51_measured` holds the three settled pairs.
+Beyond that and the grid, no difference was found.
+Neither compares pixels.
+The fades keep under Reduced Motion, land at once with animations off, scale with the slow-down factor and reverse from the drawn opacity;
+G-OVERVIEW-HOVER-FADE traces both, and where the close button's travel ends, on real time with a real pointer.
+A preview the pointer left stays hovered for GNOME's 750 ms overlay idle timeout (`WINDOW_OVERLAY_IDLE_HIDE_TIMEOUT`, not sampled by the capture) before it shrinks and its overlay fades;
+entering another preview, a drag or closing the overview ends the wait, and no motion policy or slow-down factor changes it.
+The app icon, title and close button move with the growing window over the same 200 ms ease-out-quad (windowPreview.js `_adjustOverlayOffsets`, gnome-shell 51.0): the window scales so its longer side gains 5 px a side, the icon and title go down, and the close button out and up, by the whole pixels of each side's growth (3 px and 5 px in the capture).
+`the_hover_chrome_travels_with_the_window_as_gnome_51` holds those offsets, from that formula, at the capture's sample times both ways, and the test above holds them to the captured rectangles.
+A reversal continues from the drawn place, and the slow-down factor stretches the travel; animations off lands at once.
+Under Reduced Motion nothing travels: the title and close button fade at their hovered places (a preview shown only for keyboard focus does not grow, so they stay at rest), and the icon steps between its two places with the hover.
+The close button's input region and the compositor's hold region (`PreviewInfo::close_button`) are at its settled place.
+The compositor grows the window as GNOME does, so that its longer side gains 5 px a side (windowPreview.js `showOverlay`, `WINDOW_ACTIVE_SIZE_INC`); the published rectangle grows each side by its share, rounded to whole pixels (`preview_hover_growth`, which the shell inverts to find the resting preview), and the close button's hold region follows.
+The captures sampled a 608x456, a 342x532 and a 456x456 preview, so the three shapes the formula meets rest on measured frames.
+
+The thumbnails strip's add and collapse are captured on GNOME 51.2 (`scripts/tuna-gnome-reference --overview-thumbnails`, run 51787792910, image `068dd500ee1916fe27b7d8b64952049b40e9c00cf03773176c8f6a15bb6e15e8`):
+two chained 200 ms ease-out-quad steps.
+An added thumbnail first takes its room (`collapse-fraction` 1 to 0), then slides in (`slide-position` 1 to 0: opacity 0 to 1, size three quarters to whole);
+a removed one slides out, then gives its room up.
+`thumbnail_add_and_collapse_match_the_gnome_51_capture` holds each thumbnail's rectangle (within 1 px, whole-pixel rounding) and opacity (within one byte level) to the capture at every sampled time, 0 to 450 ms, both ways;
+the capture's values are written into that test and no reference file is committed.
+That includes where GNOME's row jumps 8 px as the thumbnail is inserted and 10 px as it is dropped.
+A thumbnail is followed across dynamic-workspace renumbering by the windows on it, so the one that fades is the emptied one.
+A change under way continues from the drawn state, animations off lands at once, the slow-down factor stretches it and Reduced Motion snaps it, as before;
+another animation started meanwhile (a window, a workspace switch) runs beside it;
+a leaving or faded-out thumbnail takes no click, drop or drag hover, and a window dragged over a changing strip still spreads it.
+Right-to-left mirrors the row;
+a column (scroll mode, which GNOME does not have) uses the same two steps and stays centered.
+Not compared: pixels, the strip's own rectangle (the compositor draws no strip), the miniature windows, the workspace cards and window previews (which keep their 200 ms ease), the strip appearing or going (200 ms), a change that also switches the active workspace (the strip keeps its two steps, the rest takes 250 ms) and adding and removing at once.
+
+The window drag and its dash fade are captured on GNOME 51.2 (`scripts/tuna-gnome-reference --overview-drag`, run 51813661867, image `0027cb1d8eafe6f93e72f28034f61eec7a627641ba7a89c31f34cb485ae9a3b8`), at 0 to 300 ms as a preview starts to be dragged and as it is dropped on nothing.
+`the_window_drag_matches_the_gnome_51_capture` holds the compositor's shrink and snap-back (250 ms ease-out-quad, no delay), from GNOME's resting rectangle and pointer, to the captured rectangle within 0.15 px and the opacity within one byte level.
+The compositor now fits and grabs the dragged preview from its unrounded rectangle, not the whole-pixel one, which was up to 0.4 px off.
+As a drag begins GNOME places the preview from its scale's `new-frame` handler, so in the capture its position trails its size by one sample; Tuna places both together, and the test holds each GNOME position to where Tuna drew the sample before.
+`the_window_drag_dash_fade_matches_the_gnome_51_capture` holds the GTK shell's dash opacity to the capture within one byte level, both ways; the restore was ease-out-quad and is now ease-in-quad, as GNOME's.
+The capture's values are written into those two tests; no reference file is committed.
+Neither test compares pixels.
+The 750 ms revert of an accepted drop that changes nothing is not yet sampled: `overview-drag.js` now has a `drag-revert` direction (it drags the preview again and releases it over another preview of its workspace, whose workspace is made to accept the drop untouched; GNOME sets the actor back at once, eases its opacity over 750 ms and fades the dash back only when that ends, so the sampler completes the held transition and samples to 950 ms — the overview's labels and buttons take 200 ms more), and `scripts/tuna-overview-drag-reference` requires it, but no reference has been published yet: the first `gnome-reference-capture` run with mode `overview-drag` (52026871822) recorded the raw capture and the distiller rejected it, because the window ended at 900 ms while those trailing transitions run to 950 ms. Tuna is not compared to it.
+The dash's item and label transitions are compared too (below); paired GNOME 51 captures of the panel remain missing for the capture lane ([#499](https://github.com/tuna-os/tuna-desktop/issues/499)).
+The panel cannot be sampled this way: GNOME fades its background with a CSS transition whose timeline a script cannot reach (`tests/gnome-reference/overview-hover-panel.js`).
+
+Remaining GNOME 51 comparisons and captures, dash first:
+
+- the revert of an accepted drop that changes nothing (750 ms): the `drag-revert` capture is implemented and awaits a `gnome-reference-capture` run with mode `overview-drag`, then a comparison.
+
+A held three-finger swipe from the window picker toward the app grid (`app_grid_swipe`, `app-grid-swipe-return`) is captured on GNOME 51.2 (run 52026252748, image `f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74`, artifact `gnome51-overview-transitions`, not committed; 1280x800, scale 1): synthetic `TOUCHPAD_SWIPE` events from the settled window picker held at state 1.2 (`t=400`, `overview-app-grid-swipe-held-0.png`, card `[226.793, 104.8789, 782.4141, 469.6406]`) and 1.4 (`t=600`, `overview-app-grid-swipe-held-1.png`, card `[277.1875, 101.7188, 639.625, 384.3594]`) and released at `t=616` back to state 1 over 400 ms.
+`an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture` replays those events through `TouchpadSwipe` and `OverviewMotion`: `tracker_progress` (1.2 and 1.4), active card rectangle (within 0.9 px), corner radius (`scene.card_style(card, 1.0).radius` within 0.75 px of the top corners fitted to `overview-app-grid-swipe-held-{0,1}.png`: 10.94/11.89 px at 1.2 and 5.17/4.24 px at 1.4), shadow profile and inside-corner levels (within two 8-bit levels over the background of 38), release (`end_progress` 1, `duration_ms` 400) and settled card (`[179, 108, 922, 553]`) all match with no compositor code change.
+In the GTK shell (`crates/shell-gtk/src/grid_slide.rs`, `overview.rs`), GNOME's `app_display` is visible (`true`), slides up from below the monitor (`y = 686.3984` at 1.2 and `572.8008` at 1.4, matching `232 + swipe_slide(shown, 568)` = `686.4` and `572.8`) at full opacity (`255` at both holds and on release back to `y = 800`), while `search_results` stays hidden (`visible: false`, `opacity: 0`).
+Tuna's `hold_grid` and `settle_grid` previously faded opacity with `shown` (`0.2` and `0.4`) and to `0` on return; under full motion `swipe_hold` and `swipe_settle` now keep full opacity (`1.0`) while sliding, pinned by `grid_slide::tests::a_held_app_grid_swipe_and_release_match_the_gnome_51_capture`.
+The grid slides with the fingers and on release under every motion policy, as before, because following the fingers is not an animation (P-IN-02); only the opacity depends on the policy. Reduced Motion and animations off keep the earlier fade with `shown` and to `0` on return, as the capture was taken at default motion and does not speak to them (`grid_slide::tests::a_held_app_grid_swipe_and_release_slide_under_every_motion_policy`).
+`G-SWIPE-APPGRID` expects `opacity >= 0.99` mid-swipe and reads the release trace (`grid-swipe-release`): the swipe comes back up to state 1.4 and is let go with no velocity, so the grid leaves a full-opacity hold part way down (`0 < from_dy < height`) at full opacity and ends `height` px down on the window picker (`to_dy == height`).
+Neither test compares rendered Tuna pixels against GNOME's frames.
+
+The dash's item add and remove and its hover label are captured on GNOME 51.2 (`scripts/tuna-gnome-reference --overview-dash`, run 51888072513, image `1cdd3aa1ee0a95dd2dbc72058a9634104af4dcf9d238092d137ce7b7f2405988`), at 64 px icons:
+
+- item add: scale-x, scale-y and opacity, 200 ms ease-out-quad, delay 0;
+- item remove: the same three, 200 ms ease-out-quad, delay 0;
+- label show: opacity, 150 ms ease-out-quad, delay 0, `input: pointer`;
+- label hide: opacity, 100 ms ease-out-quad, delay 0, `input: pointer`.
+
+These durations are the ones `dash_motion::tests::gnome_51_dash_durations` and the text above claim.
+The capture does not record the 300 ms hover timeout.
+While the item is added, the started app's window preview also scales over 250 ms ease-out-cubic; it is not part of the dash.
+`items_match_the_gnome_51_capture` holds Tuna's item tweens to the capture's duration, delay and mode, and at every sampled time, 0 to 200 ms both ways, to its scale (the capture's four decimals) and opacity (within one byte level).
+It also holds the width an item asks for to GNOME's within 1 px (whole-pixel rounding): to the item's own (its captured rectangle's width over its scale), and to how much the row grew from its first item to its last.
+`labels_match_the_gnome_51_capture` does the same for the label's opacity, 0 to 150 ms in and 0 to 100 ms out.
+These show no difference.
+The capture's frames showed one more: GNOME lays the item's button out in the scaled width and then scales it again, so the icon shrinks faster than the item.
+The started app's glyph (60/64 of the icon box) is 7, 30, 43 and 52 px wide at 50, 100, 125 and 150 ms and 60 px at rest.
+Tuna's dash icon is now drawn in a `(80 * scale - 16) * scale` box for 64 px icons, by a transform (`dash_motion::IconScale`) that leaves the item's and row's widths as they were.
+`icons_match_the_gnome_51_frames` holds that box times 60/64 to those widths within 1 px, `an_icon_box_ends_at_nothing_and_at_rest_is_whole` covers scale 0, scale 1 and a removal, and G-DASH-MOTION reads the size GTK draws the image at on the frozen clock, 100 ms into an add and a removal and once settled.
+The run's file is `tests/gnome-reference/overview-dash-reference.json`; those two tests hold copies of its values and do not read it.
+Not compared: Tuna's pixels (no pixel comparison of Tuna with GNOME), the neighbours' own positions (they depend on where each shell lays out its dash, and GNOME's inner neighbours round by up to 1 px more), the label's rectangle and the hover timeout.
+The dash's drag placeholder is captured as it is shown and hidden (the same capture mode, run 51915584814, image `8bcb8cb669a7283fab1fc92795bd4db1a99b9ec52e6f93e6fe744700056dd273`, GNOME 51.2, 64 px icons):
+
+- shown and hidden: scale-x, scale-y and opacity, 200 ms ease-out-quad, delay 0;
+- scale at 0, 50, 100, 125, 150 and 200 ms: 0, 0.4375, 0.75, 0.8594, 0.9375, 1 shown, and 1 less those hidden;
+- opacity, of 255: 0, 111, 191, 219, 239, 255 shown, and 255, 143, 63, 35, 15, 0 hidden;
+- the placeholder's rectangle: 64 px wide at rest (its drawn width is 64 x scale x scale), and the gap between its neighbours 64 x scale.
+
+`the_placeholder_matches_the_gnome_51_capture` holds Tuna's tweens to that duration, delay, mode, scale (four decimals) and opacity (within one byte level) both ways, and the width it asks for to GNOME's within 1 px.
+It also holds a moved placeholder to appearing at once, as dash.js `handleDragOver` does (`show(false)`); the capture does not sample a move.
+One difference was found and fixed: the capture's frames show nothing in the slot, and `.placeholder` in gnome-shell 51.0's `_dash.scss` has `background-image: none`, while Tuna drew a rounded 12% white box there.
+The base style no longer paints it; the Blur my Shell overview component styles (`blur.rs`), which follow that extension and were not captured, still tint it.
+Not compared: Tuna's pixels, the neighbours' own positions, the placeholder's height (nothing is drawn in it), and a dock down a side, which GNOME's dash does not have.
+Runa Tuna has the app grid's slide, its cross-fade with search, the title and close button of a hovered window both ways, the dash's return after a drag and the search entry and dash during a swipe, checked part of the way in a slowed-down session by `runa/motion`, not against GNOME's capture.
+In Runa's dash the icon also grows and shrinks as in GNOME's frames, to a point and a frame, and a dragged app's room isn't painted (`an_icon_in_the_dash_grows_later_than_its_item_and_shrinks_sooner` in rune-adwaita).

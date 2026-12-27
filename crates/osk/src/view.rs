@@ -11,21 +11,17 @@ use gtk4 as gtk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crate::boxpointer::{SUBKEYS_CLASS, SUBKEYS_OFFSET};
 use crate::layout::{self, Action, EmojiSection, Key, Purpose};
 use crate::model::{Effect, KeyRef, Keyboard};
+use crate::rules::{cell, cells, emoji_pages, is_shift_key, EmojiPage};
+pub use crate::rules::{
+    key_name, keyboard_height, KEYBOARD_ANIMATION_TIME_MS, KEYVAL_BACKSPACE, KEYVAL_KP_ENTER,
+    KEYVAL_RETURN, PASSWORD_HINTS,
+};
 
-/// `KeyContainer`: a 1:1 key takes this many grid cells.
-const KEY_SIZE: f64 = 2.0;
-/// `KEYBOARD_ANIMATION_TIME`.
-pub const KEYBOARD_ANIMATION_TIME_MS: u32 = 150;
 /// `$medium_scalable_icon_size`.
 const KEY_ICON_SIZE: i32 = 24;
-pub const KEYVAL_RETURN: u32 = 0xff0d;
-pub const KEYVAL_KP_ENTER: u32 = 0xff8d;
-pub const KEYVAL_BACKSPACE: u32 = 0xff08;
-/// `zwp_text_input_v3` hints a password field carries.
-pub const PASSWORD_HINTS: u32 = 0x40 | 0x80;
-
 /// Where a keyboard's typing goes: commits and keysyms only (the view
 /// handles hide, the language menu and the emoji pager itself).
 pub type Typing = Rc<dyn Fn(Effect)>;
@@ -39,53 +35,6 @@ pub trait Languages {
     /// Open the keyboard settings, where the session may open them
     /// (`allowSettings`); `None` leaves "Keyboard Settings" out.
     fn settings(&self) -> Option<Rc<dyn Fn()>>;
-}
-
-/// `Keyboard._relayout`: a third of a landscape monitor's height, a
-/// quarter of a portrait one's, never below the keys' own minimum nor
-/// above half the monitor.
-pub fn keyboard_height(width: i32, height: i32, min: i32) -> i32 {
-    let base = if width > height {
-        height / 3
-    } else {
-        height / 4
-    };
-    base.max(min).min(height / 2)
-}
-
-/// A key's accessible name: its label, its string, or what its icon means.
-pub fn key_name(key: &Key, latched: bool) -> String {
-    if let Some(label) = &key.label {
-        return label.clone();
-    }
-    if let Some(text) = key.commit_string() {
-        return match text {
-            " " => "Space".to_owned(),
-            text => text.to_owned(),
-        };
-    }
-    let name = match key.icon_name.as_deref() {
-        Some("osk-shift-symbolic") if latched => "Caps Lock",
-        Some("osk-shift-symbolic") => "Shift",
-        Some("osk-caps-lock-symbolic") => "Caps Lock",
-        Some("osk-delete-symbolic") => "Backspace",
-        Some("osk-enter-symbolic") => "Enter",
-        Some("osk-hide-symbolic") => "Hide Keyboard",
-        Some("osk-emoji-picker-symbolic") => "Emoji",
-        Some("osk-layout-symbolic") => "Language",
-        Some("go-up-symbolic") => "Up",
-        Some("go-down-symbolic") => "Down",
-        Some("go-previous-symbolic") => "Left",
-        Some("go-next-symbolic") => "Right",
-        Some(other) => other,
-        None => "Key",
-    };
-    name.to_owned()
-}
-
-fn is_shift_key(key: &Key) -> bool {
-    key.action == Some(Action::LevelSwitch)
-        && key.icon_name.as_deref() == Some("osk-shift-symbolic")
 }
 
 /// `Key._makeKey`: an `St.Button` of style `keyboard-key` that never
@@ -124,24 +73,19 @@ fn key_container(button: &gtk::Button) -> gtk::Box {
     container
 }
 
-/// The grid cell where `units` keys start on `KeyContainer`'s grid:
-/// Clutter's integer attach truncates, as GJS passes the product.
-fn cell(units: f64) -> i32 {
-    (units * KEY_SIZE) as i32
-}
-
-/// The cell span of `units` keys, at least one cell.
-fn cells(units: f64) -> i32 {
-    cell(units).max(1)
-}
+/// What a popup key's margins add to the `key-container` padding they
+/// stand in for (style.css), across and down. GTK counts a margin inside a
+/// size request, so the request adds it to keep the key the anchor's size.
+const POPUP_KEY_MARGIN: i32 = 8;
 
 thread_local! {
     static EMOJI: RefCell<Option<Rc<Vec<EmojiSection>>>> = const { RefCell::new(None) };
     static POPOVER_FACTORY: Cell<Option<fn() -> gtk::Popover>> = const { Cell::new(None) };
 }
 
-/// Make the extended-key and language popups with `factory` (the shell
-/// hands in its BoxPointer-motion popover; the login screen keeps GTK's).
+/// Make the extended-key and language popups with `factory`: the shell
+/// hands in its own menus' popover. Any other process (the login screen)
+/// keeps [`crate::boxpointer`]'s.
 pub fn set_popover_factory(factory: fn() -> gtk::Popover) {
     POPOVER_FACTORY.with(|f| f.set(Some(factory)));
 }
@@ -149,7 +93,7 @@ pub fn set_popover_factory(factory: fn() -> gtk::Popover) {
 fn new_popover() -> gtk::Popover {
     match POPOVER_FACTORY.with(Cell::get) {
         Some(factory) => factory(),
-        None => gtk::Popover::new(),
+        None => crate::boxpointer::new_popover(),
     }
 }
 
@@ -160,34 +104,6 @@ fn emoji_sections() -> Rc<Vec<EmojiSection>> {
             .get_or_insert_with(|| Rc::new(layout::emoji_sections()))
             .clone()
     })
-}
-
-/// One emoji page: `EmojiPager._initPagingInfo`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EmojiPage {
-    section: usize,
-    page: usize,
-    pages: usize,
-    start: usize,
-    end: usize,
-}
-
-fn emoji_pages(sections: &[EmojiSection], per_page: usize) -> Vec<EmojiPage> {
-    let per_page = per_page.max(1);
-    let mut pages = Vec::new();
-    for (section, s) in sections.iter().enumerate() {
-        let count = s.keys.len().div_ceil(per_page);
-        for page in 0..count {
-            pages.push(EmojiPage {
-                section,
-                page,
-                pages: count,
-                start: page * per_page,
-                end: ((page + 1) * per_page).min(s.keys.len()),
-            });
-        }
-    }
-    pages
 }
 
 /// What a drawn level shows: layout, level, latch, modifiers, emoji key.
@@ -222,6 +138,9 @@ impl KeyboardView {
         hide: Rc<dyn Fn()>,
         sources: Option<Rc<dyn Languages>>,
     ) -> Self {
+        if let Some(display) = gtk::gdk::Display::default() {
+            crate::add_icons_to_theme(&display);
+        }
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_widget_name("keyboard");
         root.add_css_class("osk-keyboard");
@@ -491,12 +410,19 @@ impl View {
     fn popup(&self, anchor: &gtk::Widget, child: &gtk::Widget, class: &str) {
         self.close_popover();
         let popover = new_popover();
-        // `NoGrabPopup`: no grab, so the text field keeps the keyboard.
+        // `NoGrabPopup`: no grab, so the text field keeps the keyboard. The
+        // compositor therefore takes every popup on the session keyboard's
+        // layer for one of these (`BoxPointerLayer::Keyboard`): no tooltips.
         popover.set_autohide(false);
         popover.set_can_focus(false);
         popover.set_focusable(false);
         popover.set_position(gtk::PositionType::Top);
         popover.add_css_class(class);
+        if class == SUBKEYS_CLASS {
+            // Tells the compositor this popup drops further as it closes.
+            let (x, y) = SUBKEYS_OFFSET;
+            popover.set_offset(x, y);
+        }
         popover.set_child(Some(child));
         popover.set_parent(anchor);
         popover.popup();
@@ -511,7 +437,7 @@ impl View {
         let (w, h) = (anchor.width(), anchor.height());
         for text in extended {
             let button = key_button(Some(text), None, text);
-            button.set_size_request(w, h);
+            button.set_size_request(w + POPUP_KEY_MARGIN, h + POPUP_KEY_MARGIN);
             let weak = Rc::downgrade(self);
             let text = text.clone();
             button.connect_clicked(move |button| {
@@ -523,7 +449,7 @@ impl View {
             });
             row.append(&button);
         }
-        self.popup(anchor.upcast_ref(), row.upcast_ref(), "keyboard-subkeys");
+        self.popup(anchor.upcast_ref(), row.upcast_ref(), SUBKEYS_CLASS);
     }
 
     /// `LanguageSelectionPopup`: every input source, the current one
@@ -616,7 +542,9 @@ impl EmojiPanel {
         root.add_css_class("emoji-panel");
         let pager = gtk::Box::new(gtk::Orientation::Vertical, 0);
         pager.set_vexpand(true);
-        let dots = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // Each of GNOME's dots is its own `.page-indicator` with 6px of
+        // padding: 12px between them.
+        let dots = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         dots.add_css_class("page-indicator");
         dots.set_halign(gtk::Align::Center);
         let bottom = gtk::Grid::new();
@@ -800,7 +728,10 @@ impl EmojiInner {
                     row.add_css_class("key-container");
                     for variant in &variants {
                         let b = key_button(Some(variant), None, variant);
-                        b.set_size_request(anchor.width(), anchor.height());
+                        b.set_size_request(
+                            anchor.width() + POPUP_KEY_MARGIN,
+                            anchor.height() + POPUP_KEY_MARGIN,
+                        );
                         let (weak, variant) = (Rc::downgrade(&view), variant.clone());
                         b.connect_clicked(move |b| {
                             if let Some(view) = weak.upgrade() {
@@ -828,9 +759,15 @@ impl EmojiInner {
         }
         if page.pages > 1 {
             for p in 0..page.pages {
-                let dot = gtk::Image::from_icon_name("pager-checked-symbolic");
+                // pageIndicators.js: a round St.Widget, not an icon (GNOME
+                // has no `pager-checked-symbolic`, so this drew a missing
+                // image); the others at 2/3 size and half opacity.
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 dot.add_css_class("page-indicator-icon");
-                dot.set_opacity(if p == page.page { 1.0 } else { 0.5 });
+                dot.set_valign(gtk::Align::Center);
+                if p != page.page {
+                    dot.add_css_class("inactive");
+                }
                 self.dots.append(&dot);
             }
         }
@@ -841,76 +778,5 @@ impl EmojiInner {
                 button.remove_css_class("latched");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyboard_takes_a_third_or_a_quarter_of_the_monitor() {
-        assert_eq!(keyboard_height(1280, 800, 100), 266);
-        assert_eq!(keyboard_height(800, 1280, 100), 320);
-        // Never below the keys' minimum, never above half the monitor.
-        assert_eq!(keyboard_height(1280, 800, 300), 300);
-        assert_eq!(keyboard_height(1280, 800, 500), 400);
-    }
-
-    #[test]
-    fn keys_are_named_for_assistive_technologies() {
-        let layout = layout::parse(include_str!("../osk-layouts/us.json")).unwrap();
-        let default = layout.level("default").unwrap();
-        assert_eq!(key_name(&default.rows[0][0], false), "q");
-        let shift = default.rows[2]
-            .iter()
-            .find(|k| is_shift_key(k))
-            .expect("shift key");
-        assert_eq!(key_name(shift, false), "Shift");
-        assert_eq!(key_name(shift, true), "Caps Lock");
-        let names: Vec<String> = default.rows[3].iter().map(|k| key_name(k, false)).collect();
-        assert!(names.contains(&"?123".to_owned()), "{names:?}");
-        assert!(names.contains(&"Space".to_owned()), "{names:?}");
-        assert!(names.contains(&"Hide Keyboard".to_owned()), "{names:?}");
-        assert_eq!(
-            key_name(default.rows[0].last().unwrap(), false),
-            "Backspace"
-        );
-        assert_eq!(key_name(default.rows[1].last().unwrap(), false), "Enter");
-    }
-
-    #[test]
-    fn emoji_pages_split_each_section_like_the_pager() {
-        let sections = layout::parse_emoji_sections(include_str!("../osk-layouts/emoji.json"))
-            .expect("emoji.json");
-        let pages = emoji_pages(&sections, 30);
-        assert_eq!(pages[0].section, 0);
-        assert_eq!(pages[0].page, 0);
-        assert_eq!(pages[0].start, 0);
-        for page in &pages {
-            assert!(page.end - page.start <= 30);
-            assert!(page.end > page.start);
-            assert!(page.page < page.pages);
-        }
-        // Every key of every section is on exactly one page.
-        for (i, section) in sections.iter().enumerate() {
-            let covered: usize = pages
-                .iter()
-                .filter(|p| p.section == i)
-                .map(|p| p.end - p.start)
-                .sum();
-            assert_eq!(covered, section.keys.len());
-        }
-    }
-
-    #[test]
-    fn key_cells_truncate_like_clutter_attach() {
-        assert_eq!(cells(1.0), 2);
-        assert_eq!(cells(1.5), 3);
-        assert_eq!(cells(0.5), 1);
-        assert_eq!(cells(6.5), 13);
-        assert_eq!(cells(1.25), 2);
-        assert_eq!(cell(0.0), 0);
-        assert_eq!(cell(0.5), 1);
     }
 }

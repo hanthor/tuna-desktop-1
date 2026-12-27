@@ -12,9 +12,12 @@ SCRIPT = (ROOT / 'scripts/tuna-auth-owner-ci-proof').read_text()
 BLOCKS = [part.split('\nPY\n', 1)[0] for part in SCRIPT.split("<<'PY'\n")[1:]]
 
 
-CONVERSATION_KEYS = ['fingerprint_unavailable_denied', 'second_password_conversation_denied', 'stale_sequence_dropped', 'distinct_answers_per_question', 'info_and_error_relayed', 'wrong_pin_denied_with_problem', 'cancel_denied_silently', 'fresh_answers_unlock', 'unlock_restores_session_intact']
+CONVERSATION_KEYS = ['fingerprint_unavailable_denied', 'second_password_conversation_denied', 'stale_sequence_dropped', 'distinct_answers_per_question', 'info_and_error_relayed', 'wrong_pin_denied_with_problem', 'cancel_denied_silently', 'parental_limit_refuses_right_answers', 'parental_limit_refuses_logind_unlock', 'fresh_answers_unlock', 'unlock_restores_session_intact']
 FINGERPRINT_KEYS = ['expired_account_match_denied', 'max_tries_unavailable', 'timed_out_unavailable', 'lock_budget_refuses_before_pam', 'password_unaffected', 'retry_then_match_unlocks']
 SETTING_KEYS = ['setting_off_refused_before_pam']
+SMARTCARD_KEYS = ['no_card_unavailable', 'blocked_card_unavailable', 'wrong_pin_denied', 'password_is_no_pin', 'expired_account_denied', 'cancel_denied_silently', 'stale_origin_stays_locked', 'password_answer_never_reaches_the_card', 'right_pin_unlocks', 'emulated']
+SERVICE_RECEIPTS = [('runtime-fingerprint', FINGERPRINT_KEYS), ('runtime-fingerprint-setting', SETTING_KEYS),
+                    ('runtime-smartcard', SMARTCARD_KEYS), ('runtime-smartcard-setting', SETTING_KEYS)]
 
 class Admission(unittest.TestCase):
     def setUp(self):
@@ -69,7 +72,7 @@ class Admission(unittest.TestCase):
         (self.out/'runtime-conversation').mkdir(exist_ok=True)
         (self.out/'runtime-conversation/success.json').write_text(json.dumps({
             **{k: True for k in CONVERSATION_KEYS}, 'compositor_sha256': r['executables'][str(self.bin)]}))
-        for name, keys in [('runtime-fingerprint', FINGERPRINT_KEYS), ('runtime-fingerprint-setting', SETTING_KEYS)]:
+        for name, keys in SERVICE_RECEIPTS:
             (self.out/name).mkdir(exist_ok=True)
             (self.out/name/'success.json').write_text(json.dumps({
                 **{k: True for k in keys}, 'compositor_sha256': r['executables'][str(self.bin)]}))
@@ -86,7 +89,7 @@ class Admission(unittest.TestCase):
         original = copy.deepcopy(self.rows)
         for target in [0, 1]:
             for field, wrong in [('kind', ['example']), ('profile', not original[target]['profile']['test']),
-                                 ('package', 'wrong-package'), ('source', str(ROOT/'crates/shell-host/src/main.rs'))]:
+                                 ('package', 'wrong-package'), ('source', str(ROOT/'crates/shell-host/src/lib.rs'))]:
                 self.rows = copy.deepcopy(original)
                 if field == 'kind': self.rows[target]['target']['kind'] = wrong
                 elif field == 'profile': self.rows[target]['profile']['test'] = wrong
@@ -105,7 +108,7 @@ class Admission(unittest.TestCase):
     def test_final_admission_reuses_exact_matcher(self):
         self.admit()
         rows = self.rows
-        rows[0]['target']['src_path'] = str(ROOT/'crates/shell-host/src/main.rs')
+        rows[0]['target']['src_path'] = str(ROOT/'crates/shell-host/src/lib.rs')
         (self.out/'build.json').write_text('\n'.join(map(json.dumps, rows))+'\n')
         with self.assertRaises(AssertionError): self.execute(BLOCKS[1])
 
@@ -177,8 +180,8 @@ class Admission(unittest.TestCase):
         (self.out/'runtime-conversation/success.json').unlink()
         with self.assertRaises(FileNotFoundError): self.execute(BLOCKS[1])
 
-    def test_fingerprint_receipts_false_missing_or_wrong_image_refused(self):
-        for name, keys in [('runtime-fingerprint', FINGERPRINT_KEYS), ('runtime-fingerprint-setting', SETTING_KEYS)]:
+    def test_service_receipts_false_missing_or_wrong_image_refused(self):
+        for name, keys in SERVICE_RECEIPTS:
             for field, wrong in [*((key, False) for key in keys), ('compositor_sha256', '0'*64)]:
                 self.admit()
                 path = self.out/name/'success.json'

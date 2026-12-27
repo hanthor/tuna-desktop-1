@@ -33,20 +33,40 @@ for path in \
     usr/bin/tuna-compositor \
     usr/bin/tuna-session \
     usr/bin/tuna-shell-gtk \
-    usr/bin/tuna-shell-host \
     usr/bin/tuna-ibus-bridge \
     usr/bin/tuna-wallpaper-svg \
     usr/bin/tuna-x11-frames \
     usr/bin/tuna-greeter \
+    usr/bin/tuna-identityd \
+    usr/bin/tuna-clouddrive \
+    usr/bin/tuna-assisted \
+    usr/lib/systemd/user/tuna-assisted.service \
+    usr/share/dbus-1/services/org.tunaos.Assist1.service \
+    usr/bin/tuna-assist-app \
+    usr/share/applications/org.tunaos.AssistApp.desktop \
+    usr/lib/systemd/user/tuna-clouddrive.service \
+    usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf \
+    usr/share/applications/org.tuna.CloudDrive.desktop \
+    usr/share/applications/org.tuna.CloudDrive.Open.desktop \
+    usr/share/mime/packages/org.tuna.CloudDrive.xml \
+    usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini \
     usr/share/wayland-sessions/tuna.desktop \
     usr/lib/systemd/user/tuna-session.target \
     usr/lib/systemd/user/tuna-greeter.service \
     usr/share/tuna-desktop/greeter/gnome-login.session.conf \
     usr/lib/systemd/user/tuna-initial-setup.service \
     usr/share/tuna-desktop/initial-setup/gnome-initial-setup.conf \
+    usr/lib/systemd/user/tuna-identityd.service \
+    usr/share/dbus-1/services/org.tunaos.Identity1.service \
+    usr/lib/systemd/user/tuna-clouddrive.service \
     usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml \
     usr/share/gnome-control-center/keybindings/50-tuna-shell.xml \
+    usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml \
+    usr/share/ibus/component/tuna-dictation.xml \
+    usr/libexec/tuna-dictation-engine \
     usr/libexec/tuna-geoclue-agent-policy \
+    usr/share/nautilus-python/extensions/tuna-tailscale.py \
+    usr/share/nautilus-python/extensions/tuna-clouddrive.py \
     etc/pam.d/tuna-lock \
     etc/pam.d/tuna-lock-fingerprint; do
     printf '%s' "$CONTENTS" | grep -q "$path" || fail "missing $path"
@@ -69,6 +89,8 @@ for path in usr/share/wayland-sessions/tuna.desktop usr/lib/systemd/user/tuna-se
     usr/lib/systemd/user/tuna-greeter.service usr/share/tuna-desktop/greeter/gnome-login.session.conf \
     usr/lib/systemd/user/tuna-initial-setup.service \
     usr/share/tuna-desktop/initial-setup/gnome-initial-setup.conf \
+    usr/lib/systemd/user/tuna-identityd.service \
+    usr/share/dbus-1/services/org.tunaos.Identity1.service \
     usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml \
     etc/pam.d/tuna-lock etc/pam.d/tuna-lock-fingerprint; do
     [ -f "$DIR/$path" ] && [ ! -L "$DIR/$path" ] || fail "invalid required file $path"
@@ -88,7 +110,53 @@ grep -Fxq 'Requires=tuna-initial-setup.service' "$DIR/usr/share/tuna-desktop/ini
     || fail "gnome-initial-setup.conf does not require tuna-initial-setup.service"
 ! printf '%s' "$CONTENTS" | grep -q 'gnome-session@gnome-initial-setup.target.d' \
     || fail "the package must not install an active gnome-initial-setup drop-in"
-for bin in tuna-compositor tuna-session tuna-shell-gtk tuna-shell-host tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter; do
+# The identity service (#1547): the session bus starts the unit the
+# activation file names, and that unit runs the packaged daemon.
+IDENTITY_UNIT="$DIR/usr/lib/systemd/user/tuna-identityd.service"
+IDENTITY_ACTIVATION="$DIR/usr/share/dbus-1/services/org.tunaos.Identity1.service"
+grep -Fxq 'ExecStart=/usr/bin/tuna-identityd' "$IDENTITY_UNIT" \
+    || fail "tuna-identityd.service does not start the packaged daemon"
+grep -Fxq 'BusName=org.tunaos.Identity1' "$IDENTITY_UNIT" \
+    || fail "tuna-identityd.service does not own org.tunaos.Identity1"
+grep -Fxq 'Name=org.tunaos.Identity1' "$IDENTITY_ACTIVATION" \
+    || fail "org.tunaos.Identity1.service does not activate org.tunaos.Identity1"
+grep -Fxq 'SystemdService=tuna-identityd.service' "$IDENTITY_ACTIVATION" \
+    || fail "org.tunaos.Identity1.service does not start tuna-identityd.service"
+# The attended help service (#1825, ADR 0023): the activation file and unit
+# name the packaged binary, and nothing enables it. The extracted files belong
+# to the user running this check; the archive's ownership was checked above.
+python3 "$ROOT/scripts/check-assist-install" --root "$DIR" --owner "$(id -u)" >/dev/null \
+    || fail "attended-help service install check failed"
+# The cloud drive service (#1977, ADR 0020) ships, and nothing enables or
+# starts it: no D-Bus activation file, wants entry or alias, no unit or drop-in
+# that depends on or triggers it, no timer, socket or path unit of its name, and
+# no [Install] section that a preset could act on.
+CLOUDDRIVE_UNIT="$DIR/usr/lib/systemd/user/tuna-clouddrive.service"
+grep -Fxq 'ExecStart=/usr/bin/tuna-clouddrive' "$CLOUDDRIVE_UNIT" \
+    || fail "tuna-clouddrive.service does not start the packaged daemon"
+grep -Fxq 'BusName=org.tuna.CloudDrive' "$CLOUDDRIVE_UNIT" \
+    || fail "tuna-clouddrive.service does not own org.tuna.CloudDrive"
+ENABLED="$(find "$DIR" \( -path '*.wants/tuna-clouddrive.service' -o -path '*.requires/tuna-clouddrive.service' \
+    -o -path '*.upholds/tuna-clouddrive.service' -o -lname '*tuna-clouddrive.service' \
+    -o -name tuna-clouddrive.timer -o -name tuna-clouddrive.socket -o -name tuna-clouddrive.path \))"
+[ -z "$ENABLED" ] || fail "the package must not enable tuna-clouddrive.service"
+# Every file, so drop-ins that wait outside the unit directories count too.
+STARTED="$(grep -rIlE '^[[:space:]]*(Wants|Requires|BindsTo|Upholds|OnFailure|OnSuccess|Unit)[[:space:]]*=(.*[[:space:]])?tuna-clouddrive[.]service([[:space:]]|$)' \
+    "$DIR" || true)"
+[ -z "$STARTED" ] || fail "the package must not start tuna-clouddrive.service from a unit or drop-in"
+! grep -Eq '^[[:space:]]*\[Install\]' "$CLOUDDRIVE_UNIT" \
+    || fail "tuna-clouddrive.service must have no [Install] section"
+# The opt-in drop-in that turns on placeholders is documentation: no unit
+# directory has it, so nothing lowers the unit's hardening by itself.
+EXAMPLE="$DIR/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+grep -Fxq 'ExecStart=/usr/bin/tuna-clouddrive --placeholders' "$EXAMPLE" \
+    || fail "the cloud drive example drop-in does not turn placeholders on"
+DROP_IN="$(find "$DIR" -name 'tuna-clouddrive.service.d' -o -name 'placeholders.conf' -path '*/systemd/*')"
+[ -z "$DROP_IN" ] || fail "the package must not install a drop-in of tuna-clouddrive.service"
+ACTIVATION="$(grep -rlE '^(Name=org[.]tuna[.]CloudDrive|SystemdService=tuna-clouddrive[.]service)[[:space:]]*$' \
+    "$DIR/usr/share/dbus-1" || true)"
+[ -z "$ACTIVATION" ] || fail "the package must not activate org.tuna.CloudDrive over D-Bus"
+for bin in tuna-compositor tuna-session tuna-shell-gtk tuna-ibus-bridge tuna-wallpaper-svg tuna-x11-frames tuna-greeter tuna-identityd tuna-clouddrive tuna-assisted tuna-assist-app; do
     [ -f "$DIR/usr/bin/$bin" ] && [ ! -L "$DIR/usr/bin/$bin" ] && [ -x "$DIR/usr/bin/$bin" ] || fail "invalid executable $bin"
     (ulimit -f 8; timeout 10 "$DIR/usr/bin/$bin" --version) >"$DIR/version-output" || fail "$bin version command failed"
     printf '%s\n' "$bin $SEMVER" >"$DIR/version-expected"
@@ -99,15 +167,39 @@ done
 HELPER="$DIR/usr/libexec/tuna-geoclue-agent-policy"
 [ -f "$HELPER" ] && [ ! -L "$HELPER" ] && [ -x "$HELPER" ] || fail "invalid executable tuna-geoclue-agent-policy"
 [ "$(head -n 1 "$HELPER")" = '#!/usr/bin/python3' ] || fail "tuna-geoclue-agent-policy interpreter is not the declared python3"
+# The Files menus of the Tailscale extension (docs/extension-ports.md
+# "Tailscale") and of the cloud drive (docs/adr/0020-cloud-drive-service.md):
+# plain Python data for nautilus-python, not executables. The journey job
+# runs each plugin's suite against this packaged copy.
+for name in tuna-tailscale.py tuna-clouddrive.py; do
+    PLUGIN="$DIR/usr/share/nautilus-python/extensions/$name"
+    [ -f "$PLUGIN" ] && [ ! -L "$PLUGIN" ] && [ ! -x "$PLUGIN" ] || fail "invalid Nautilus plugin $name"
+    python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$PLUGIN" \
+        || fail "Nautilus plugin $name does not parse"
+done
+# The opt-in dictation input method (#1915): ibus-daemon reads the component
+# and execs the engine it names, so both must be present and agree.
+ENGINE="$DIR/usr/libexec/tuna-dictation-engine"
+[ -f "$ENGINE" ] && [ ! -L "$ENGINE" ] && [ -x "$ENGINE" ] || fail "invalid executable tuna-dictation-engine"
+ldd "$ENGINE" >"$DIR/ldd.txt" || fail "tuna-dictation-engine ELF loader check failed"
+if grep -q 'not found' "$DIR/ldd.txt"; then fail "tuna-dictation-engine missing ELF library"; fi
+for path in usr/share/ibus/component/tuna-dictation.xml usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml; do
+    [ -f "$DIR/$path" ] && [ ! -L "$DIR/$path" ] || fail "invalid required file $path"
+done
+grep -Fq '<exec>/usr/libexec/tuna-dictation-engine --ibus</exec>' "$DIR/usr/share/ibus/component/tuna-dictation.xml" \
+    || fail "tuna-dictation.xml does not exec the packaged engine"
 
 DEPENDS="$(dpkg-deb -f "$PKG" Depends)"
-for required in 'colord' 'gnome-color-manager' 'libgtk4-layer-shell0 (>= 1.1)' 'libgtk-4-1 (>= 4.14)' 'libadwaita-1-0 (>= 1.0)' 'libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4)' 'libpam0g' 'gsettings-desktop-schemas' 'gnome-settings-daemon-common' 'python3'; do
+for required in 'colord' 'gnome-color-manager' 'libgtk4-layer-shell0 (>= 1.1)' 'libgtk-4-1 (>= 4.14)' 'libadwaita-1-0 (>= 1.4)' 'libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4)' 'libpam0g' 'gsettings-desktop-schemas' 'gnome-settings-daemon-common' 'python3'; do
     printf '%s\n' "$DEPENDS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -Fxq "$required" || fail "missing runtime floor $required"
 done
 # GeoClue is optional for the session (the location indicator hides without
 # it), so it is recommended rather than required.
 RECOMMENDS="$(dpkg-deb -f "$PKG" Recommends)"
 printf '%s\n' "$RECOMMENDS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -Fxq 'geoclue-2.0' || fail "missing recommendation geoclue-2.0"
+# FUSE is optional too: only the cloud drive's opt-in placeholders need it.
+printf '%s\n' "$RECOMMENDS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -Fxq 'fuse3' || fail "missing recommendation fuse3"
+! printf '%s\n' "$DEPENDS" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -q '^fuse3' || fail "fuse3 must not be required"
 # Every PAM conffile and exact bridge contents/modes were checked in the
 # original archives before extraction; no lifecycle hooks are permitted.
 

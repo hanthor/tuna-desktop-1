@@ -5,8 +5,7 @@
 //! come from GSettings when GNOME's schema is installed, else GNOME 51's
 //! defaults; the compositor grabs them like any accelerator.
 
-use gtk4::gio;
-use gtk4::prelude::*;
+use gio::prelude::*;
 
 use tuna_shell_control::{
     SwitcherKey, SwitcherKeyKind, KEYSYM_ABOVE_TAB, MODE_LOCK_SCREEN, MODE_NORMAL, MODE_OVERVIEW,
@@ -41,6 +40,9 @@ pub enum Action {
     SwitchToApplication(u8),
     /// Open a new window of the nth dash app.
     OpenNewWindow(u8),
+    /// Open another window of the focused app (PaperWM's `new-window`,
+    /// Super+Return, #2019); bound only in scroll mode.
+    NewWindowOfFocusedApp,
     ShowScreenshotUi,
     /// The screenshot UI in screencast mode, or the recording stopped.
     ShowScreenRecordingUi,
@@ -109,22 +111,39 @@ pub enum Action {
     Workspace(Target),
     /// Move the focused window there and follow it.
     MoveToWorkspace(Target),
+    /// `switch-to-workspace-up`/`down`: [`Action::Workspace`] in scroll
+    /// mode, which stacks the workspaces (#2004), and [`Action::Swallow`]
+    /// in the other layouts, as in GNOME's one row
+    /// (windowManager.js:1854-1861). See [`resolve_layout_actions`].
+    WorkspaceInColumn(Target),
+    /// `move-to-workspace-up`/`down`, the same way.
+    MoveToWorkspaceInColumn(Target),
     /// Tuna's own keyboard shortcuts overlay
     /// (`org.tuna.shell.keybindings show-keyboard-shortcuts`).
     ShowKeyboardShortcuts,
+    /// Open `org.tuna.shell default-agent` (a CLI in a terminal)
+    /// (`org.tuna.shell.keybindings open-agent`, unbound by default;
+    /// #1912, docs/default-agent.md).
+    OpenAgent,
     /// One of mutter's other window keys, carried out by the compositor
     /// on the focused window (`show-desktop` needs none).
     Window(tuna_shell_control::WindowAction),
     /// Grabbed and consumed, doing nothing: GNOME 51's keys that have
-    /// no effect in its layout (`switch-to-workspace-up`/`down` and
-    /// `move-to-workspace-up`/`down` with one row of workspaces,
-    /// windowManager.js:1854-1861; `cycle-panels` with no X11 docks).
+    /// no effect in its layout (the up and down workspace keys with one
+    /// row of workspaces; `cycle-panels` with no X11 docks).
     /// Grabbing them keeps the chord from reaching the focused app, as
     /// in GNOME.
     Swallow,
     /// GNOME's switch-monitor popup (`switch-monitor`, switchMonitor.js):
     /// Mirror, Join Displays, External Only, Built-in Only.
     SwitchMonitor,
+    /// Mutter's `rotate-monitor` (`XF86RotateWindows`, #1536): step the
+    /// built-in panel to its next transform.
+    RotateMonitor,
+    /// Turn the displays off until the next input
+    /// (`org.tuna.shell.keybindings power-off-monitors`, unbound by
+    /// default; niri's action, #2031).
+    PowerOffMonitors,
 }
 
 /// A workspace a key goes to.
@@ -184,6 +203,46 @@ impl Target {
                 _ => Some(workspace),
             })
             .unwrap_or(active)
+    }
+}
+
+/// The edge a workspace switch ran into (#1726): -1 for Left and 1 for
+/// Right when `destination` is `active` itself (the first workspace, or the
+/// last one). The compositor bumps the strip for it when `edge-feedback`
+/// is on; any other key, or a real switch, has none.
+pub fn edge_direction(target: Target, active: u32, destination: u32) -> Option<i32> {
+    if destination != active {
+        return None;
+    }
+    match target {
+        Target::Left => Some(-1),
+        Target::Right => Some(1),
+        _ => None,
+    }
+}
+
+/// GNOME 51 windowManager.js:1824-1829: moving a window left from the first
+/// workspace prepends a new one, on dynamic workspaces only. `Target::destination`
+/// clamps to the active workspace there, so the caller needs this to know the
+/// compositor has to be asked anyway.
+pub fn prepends_on_move(
+    target: Target,
+    active: u32,
+    workspaces: &[u32],
+    fixed: Option<u32>,
+) -> bool {
+    let first = workspaces.iter().copied().min().unwrap_or(0);
+    target == Target::Left && fixed.is_none() && active == first
+}
+
+/// Workspace of a window for the switcher popup's occupied maximum after a
+/// prepend: the moved (focused) window lands on the new workspace 0 and every
+/// other window shifts down one.
+pub fn prepended_workspace(workspace: u32, moved: bool) -> u32 {
+    if moved {
+        0
+    } else {
+        workspace + 1
     }
 }
 
@@ -511,6 +570,13 @@ fn specs() -> Vec<Spec> {
             defaults: vec!["<Super>p", "XF86Display"],
             modes: NORMAL_OVERVIEW | MODE_POPUP,
         },
+        Spec {
+            schema: Schema::Mutter,
+            key: "rotate-monitor".into(),
+            action: Action::RotateMonitor,
+            defaults: vec!["XF86RotateWindows"],
+            modes: NORMAL_OVERVIEW,
+        },
         wm("begin-move", Action::BeginMove, vec!["<Alt>F7"]),
         wm("panel-run-dialog", Action::RunDialog, vec!["<Alt>F2"]),
         wm("begin-resize", Action::BeginResize, vec!["<Alt>F8"]),
@@ -648,16 +714,38 @@ fn specs() -> Vec<Spec> {
         ] {
             specs.push(window(key, W::MoveTo { place }, vec![]));
         }
-        for (key, defaults) in [
-            ("switch-to-workspace-up", vec!["<Control><Alt>Up"]),
-            ("switch-to-workspace-down", vec!["<Control><Alt>Down"]),
-            ("move-to-workspace-up", vec!["<Control><Shift><Alt>Up"]),
-            ("move-to-workspace-down", vec!["<Control><Shift><Alt>Down"]),
-            ("cycle-panels", vec!["<Control><Alt>Escape"]),
-            ("cycle-panels-backward", vec!["<Shift><Control><Alt>Escape"]),
-        ] {
-            specs.push(wm(key, Action::Swallow, defaults));
-        }
+        specs.extend([
+            wm(
+                "switch-to-workspace-up",
+                Action::WorkspaceInColumn(Target::Left),
+                vec!["<Control><Alt>Up"],
+            ),
+            wm(
+                "switch-to-workspace-down",
+                Action::WorkspaceInColumn(Target::Right),
+                vec!["<Control><Alt>Down"],
+            ),
+            wm(
+                "move-to-workspace-up",
+                Action::MoveToWorkspaceInColumn(Target::Left),
+                vec!["<Control><Shift><Alt>Up"],
+            ),
+            wm(
+                "move-to-workspace-down",
+                Action::MoveToWorkspaceInColumn(Target::Right),
+                vec!["<Control><Shift><Alt>Down"],
+            ),
+            wm(
+                "cycle-panels",
+                Action::Swallow,
+                vec!["<Control><Alt>Escape"],
+            ),
+            wm(
+                "cycle-panels-backward",
+                Action::Swallow,
+                vec!["<Shift><Control><Alt>Escape"],
+            ),
+        ]);
     }
     for n in 2..=12u32 {
         specs.push(Spec {
@@ -714,6 +802,10 @@ impl Action {
             Action::ToggleMagnifier | Action::ToggleScreenReader => {
                 tuna_shell_control::GRAB_IGNORE_AUTOREPEAT
             }
+            // Holding the chord opens one window.
+            Action::NewWindowOfFocusedApp => tuna_shell_control::GRAB_IGNORE_AUTOREPEAT,
+            // Holding the chord blanks once: input meanwhile wakes for good.
+            Action::PowerOffMonitors => tuna_shell_control::GRAB_IGNORE_AUTOREPEAT,
             // META_KEY_BINDING_IGNORE_AUTOREPEAT in mutter 51's
             // keybindings.c: holding the chord acts once.
             Action::Window(
@@ -724,7 +816,13 @@ impl Action {
                 | W::MaximizeVertically
                 | W::MaximizeHorizontally
                 | W::MoveTo { .. }
-                | W::ToggleAbove,
+                | W::ToggleAbove
+                // Tuna's own quarter toggles (#1644), for the same reason.
+                | W::ToggleTiledTopLeft
+                | W::ToggleTiledTopRight
+                | W::ToggleTiledBottomLeft
+                | W::ToggleTiledBottomRight
+                | W::ToggleMosaicFloat,
             ) => tuna_shell_control::GRAB_IGNORE_AUTOREPEAT,
             _ => 0,
         }
@@ -788,6 +886,60 @@ pub fn bindings(
         .filter(|binding| !taken.contains(&binding.accelerator.to_ascii_lowercase()))
         .chain(clipboard)
         .collect()
+}
+
+/// The shell's bindings that exist only in scroll mode: PaperWM's
+/// `new-window` on Super+Return.
+pub fn scroll_bindings(scrolling: bool) -> Vec<Binding> {
+    let action = Action::NewWindowOfFocusedApp;
+    scrolling
+        .then(|| Binding {
+            action,
+            accelerator: "<Super>Return".to_owned(),
+            modes: MODE_NORMAL,
+            flags: action.grab_flags(),
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Add [`scroll_bindings`] to `list`. While they are active they win over
+/// any other binding of the same accelerator, as the clipboard chord does
+/// in [`bindings`].
+pub fn add_scroll_bindings(list: &mut Vec<Binding>, scrolling: bool) {
+    let ours = scroll_bindings(scrolling);
+    list.retain(|binding| {
+        !ours
+            .iter()
+            .any(|own| own.accelerator.eq_ignore_ascii_case(&binding.accelerator))
+    });
+    list.extend(ours);
+}
+
+/// Give the up and down workspace keys their meaning in the current
+/// layout: the previous and next workspace in scroll mode, nothing in the
+/// others. They stay in `list` either way, so the chord never reaches the
+/// focused app.
+pub fn resolve_layout_actions(list: &mut [Binding], scrolling: bool) {
+    for binding in list {
+        binding.action = match binding.action {
+            Action::WorkspaceInColumn(target) if scrolling => Action::Workspace(target),
+            Action::MoveToWorkspaceInColumn(target) if scrolling => Action::MoveToWorkspace(target),
+            Action::WorkspaceInColumn(_) | Action::MoveToWorkspaceInColumn(_) => Action::Swallow,
+            action => action,
+        };
+    }
+}
+
+/// The app [`Action::NewWindowOfFocusedApp`] opens a window of: the
+/// focused window's, unless no desktop file claims it or it has a single
+/// main window.
+pub fn new_window_app<'a>(
+    apps: &'a tuna_shell_host::apps::AppProvider,
+    focused_app_id: Option<&str>,
+) -> Option<&'a tuna_shell_host::apps::AppEntry> {
+    crate::providers::window_entry(apps, focused_app_id?)
+        .filter(|entry| entry.can_open_new_window())
 }
 
 /// Whether a fired binding runs while Ctrl+Alt+Tab holds the bar's
@@ -948,6 +1100,47 @@ pub fn volume_step(media: Option<&gio::Settings>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_key_at_an_edge_reports_it() {
+        let ws = [0, 1, 2];
+        let fixed = None;
+        let go = |target: Target, active| target.destination(active, &ws, &[0, 1], fixed);
+        // Left on the first workspace, Right on the last.
+        assert_eq!(
+            edge_direction(Target::Left, 0, go(Target::Left, 0)),
+            Some(-1)
+        );
+        assert_eq!(
+            edge_direction(Target::Right, 2, go(Target::Right, 2)),
+            Some(1)
+        );
+        // A real switch, or a key that is not a step, has no edge.
+        assert_eq!(edge_direction(Target::Left, 1, go(Target::Left, 1)), None);
+        assert_eq!(edge_direction(Target::Right, 0, go(Target::Right, 0)), None);
+        assert_eq!(edge_direction(Target::First, 0, go(Target::First, 0)), None);
+        assert_eq!(edge_direction(Target::Last, 2, go(Target::Last, 2)), None);
+        // A fixed count clamps Right at its last workspace too.
+        let last = Target::Right.destination(2, &[0, 1, 2], &[0, 1, 2], Some(3));
+        assert_eq!(edge_direction(Target::Right, 2, last), Some(1));
+    }
+
+    #[test]
+    fn prepend_popup_counts_moved_window_on_zero() {
+        // A lone window on workspace 0 moves to the new 0: no extra dot.
+        assert_eq!(prepended_workspace(0, true), 0);
+        assert_eq!(prepended_workspace(0, false), 1);
+        assert_eq!(prepended_workspace(2, false), 3);
+    }
+
+    #[test]
+    fn prepends_only_for_left_on_first_dynamic_workspace() {
+        let ws = [0, 1, 2];
+        assert!(prepends_on_move(Target::Left, 0, &ws, None));
+        assert!(!prepends_on_move(Target::Left, 0, &ws, Some(3)));
+        assert!(!prepends_on_move(Target::Right, 0, &ws, None));
+        assert!(!prepends_on_move(Target::Left, 1, &ws, None));
+    }
 
     #[test]
     fn numbered_workspaces_2_to_12_register_unbound_and_resolve_by_index() {
@@ -1141,6 +1334,7 @@ mod tests {
         assert_eq!(find(Action::TileLeft), ["<Super>Left"]);
         assert_eq!(find(Action::TileRight), ["<Super>Right"]);
         assert_eq!(find(Action::SwitchMonitor), ["<Super>p", "XF86Display"]);
+        assert_eq!(find(Action::RotateMonitor), ["XF86RotateWindows"]);
         assert_eq!(
             find(Action::NextInputSource),
             ["<Super>space", "XF86Keyboard"]
@@ -1287,14 +1481,8 @@ mod tests {
         ),
         // GNOME's own toggle-overview is unbound in 51; the overlay key
         // (Super) opens the overview in the compositor.
-        ("set-spew-mark", "debug only: no reader in GNOME Shell 51"),
-        ("panel-main-menu", "deprecated: no reader in GNOME Shell 51"),
-        // Not implemented yet (docs/keybinding-parity.md, #1536).
-        (
-            "switch-monitor",
-            "not implemented: GNOME's display switcher",
-        ),
-        ("rotate-monitor", "not implemented: built-in panel rotation"),
+        ("set-spew-mark", "debug only: Mutter 51 just logs a marker"),
+        ("panel-main-menu", "deprecated: GNOME 51 ignores it"),
     ];
 
     #[test]
@@ -1336,6 +1524,190 @@ mod tests {
             }
         }
         assert!(checked > 100, "{checked}");
+    }
+
+    /// docs/keybinding-parity.md "Legacy and debug keys" decides every
+    /// window-manager key of GNOME 51 the shell does not register, and
+    /// nothing else (#347).
+    #[test]
+    fn every_unregistered_wm_key_has_a_recorded_compatibility_decision() {
+        let registered = registered();
+        let expected: Vec<&str> = GNOME_51
+            .lines()
+            .filter_map(|line| line.strip_prefix(WM_SCHEMA)?.split_whitespace().next())
+            .filter(|key| {
+                !registered
+                    .iter()
+                    .any(|(schema, name, _)| *schema == WM_SCHEMA && name == key)
+            })
+            .collect();
+        let doc = include_str!("../../../docs/keybinding-parity.md");
+        let section = doc
+            .split("\n## ")
+            .find_map(|section| section.strip_prefix("Legacy and debug keys\n"))
+            .expect("docs/keybinding-parity.md has a \"Legacy and debug keys\" section");
+        let mut decided = Vec::new();
+        for row in section.lines().filter(|line| line.starts_with("| `")) {
+            let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+            let [key, decision, reason] = cells[..] else {
+                panic!("three cells needed: {row}");
+            };
+            assert!(
+                ["Honored", "Swallowed", "Deliberately unsupported"].contains(&decision),
+                "{row}"
+            );
+            assert!(!reason.is_empty(), "{row}");
+            decided.push(key.trim_matches('`'));
+        }
+        assert_eq!(decided, expected);
+    }
+
+    #[test]
+    fn super_return_opens_a_new_window_in_scroll_mode_only() {
+        assert!(scroll_bindings(false).is_empty());
+        let on = scroll_bindings(true);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].action, Action::NewWindowOfFocusedApp);
+        assert_eq!(on[0].accelerator, "<Super>Return");
+        assert_eq!(on[0].modes, MODE_NORMAL);
+        assert_eq!(on[0].flags, tuna_shell_control::GRAB_IGNORE_AUTOREPEAT);
+        assert!(crate::shell_dbus::parse_accelerator(&on[0].accelerator).is_some());
+    }
+
+    #[test]
+    fn scroll_mode_takes_super_return_from_other_bindings() {
+        let other = |accelerator: &str| Binding {
+            action: Action::RunDialog,
+            accelerator: accelerator.to_owned(),
+            modes: MODE_NORMAL,
+            flags: 0,
+        };
+        let before = vec![other("<super>return"), other("<Alt>F2")];
+        let mut list = before.clone();
+        add_scroll_bindings(&mut list, false);
+        assert_eq!(list, before);
+        add_scroll_bindings(&mut list, true);
+        let bound: Vec<_> = list
+            .iter()
+            .map(|b| (b.action, b.accelerator.as_str()))
+            .collect();
+        assert_eq!(
+            bound,
+            [
+                (Action::RunDialog, "<Alt>F2"),
+                (Action::NewWindowOfFocusedApp, "<Super>Return"),
+            ]
+        );
+    }
+
+    /// What each up/down workspace key does with `list` in a layout.
+    fn vertical_keys(mut list: Vec<Binding>, scrolling: bool, accels: [&str; 4]) -> Vec<Action> {
+        resolve_layout_actions(&mut list, scrolling);
+        accels
+            .iter()
+            .map(|accel| {
+                let mut bound = list.iter().filter(|b| b.accelerator == *accel);
+                let action = bound.next().expect(accel).action;
+                assert!(bound.next().is_none(), "{accel} is bound twice");
+                action
+            })
+            .collect()
+    }
+
+    const VERTICAL_DEFAULTS: [&str; 4] = [
+        "<Control><Alt>Up",
+        "<Control><Alt>Down",
+        "<Control><Shift><Alt>Up",
+        "<Control><Shift><Alt>Down",
+    ];
+    const VERTICAL_ACTIONS: [Action; 4] = [
+        Action::Workspace(Target::Left),
+        Action::Workspace(Target::Right),
+        Action::MoveToWorkspace(Target::Left),
+        Action::MoveToWorkspace(Target::Right),
+    ];
+
+    #[test]
+    fn up_and_down_workspace_keys_act_in_scroll_mode_only() {
+        let all = bindings(None, None, None, None, false, &[]);
+        assert_eq!(
+            vertical_keys(all.clone(), true, VERTICAL_DEFAULTS),
+            VERTICAL_ACTIONS
+        );
+        // Windowed and Mosaic: still grabbed, doing nothing, as in GNOME.
+        assert_eq!(
+            vertical_keys(all.clone(), false, VERTICAL_DEFAULTS),
+            [Action::Swallow; 4]
+        );
+        // Nothing else depends on the layout, cycle-panels included.
+        for scrolling in [true, false] {
+            let mut list = all.clone();
+            resolve_layout_actions(&mut list, scrolling);
+            assert_eq!(list.len(), all.len());
+            for (before, after) in all.iter().zip(&list) {
+                if !VERTICAL_DEFAULTS.contains(&before.accelerator.as_str()) {
+                    assert_eq!(before, after);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_and_down_workspace_keys_use_the_users_accelerators() {
+        let _guard = crate::test_dispatch_guard();
+        let keys = [
+            ("switch-to-workspace-up", "<Super>F1"),
+            ("switch-to-workspace-down", "<Super>F2"),
+            ("move-to-workspace-up", "<Super>F3"),
+            ("move-to-workspace-down", "<Super>F4"),
+        ];
+        let schema: String = keys
+            .iter()
+            .map(|(key, _)| format!("<key name='{key}' type='as'><default>[]</default></key>"))
+            .collect();
+        let fixture = crate::test_settings::SettingsFixture::new(&format!(
+            "<schemalist><schema id='{WM_SCHEMA}' path='/org/gnome/desktop/wm/keybindings/'>\
+             {schema}</schema></schemalist>"
+        ));
+        let wm = fixture.settings(WM_SCHEMA);
+        for (key, accel) in keys {
+            wm.set_strv(key, [accel]).unwrap();
+        }
+        let list = bindings(None, Some(&wm), None, None, false, &[]);
+        assert!(!list
+            .iter()
+            .any(|b| VERTICAL_DEFAULTS.contains(&b.accelerator.as_str())));
+        let accels = keys.map(|(_, accel)| accel);
+        assert_eq!(vertical_keys(list.clone(), true, accels), VERTICAL_ACTIONS);
+        assert_eq!(vertical_keys(list, false, accels), [Action::Swallow; 4]);
+    }
+
+    #[test]
+    fn a_new_window_needs_a_focused_app_that_can_open_one() {
+        let entry = |app_id: &str, single_main_window| tuna_shell_host::apps::AppEntry {
+            app_id: app_id.to_owned(),
+            name: app_id.to_owned(),
+            generic_name: None,
+            keywords: Vec::new(),
+            argv: Vec::new(),
+            icon: None,
+            categories: Vec::new(),
+            new_window: tuna_shell_host::apps::NewWindow {
+                single_main_window,
+                action_argv: None,
+            },
+            terminal: false,
+            startup_wm_class: None,
+        };
+        let apps = tuna_shell_host::apps::AppProvider::new(vec![
+            entry("org.example.Many", None),
+            entry("org.example.Solo", Some(true)),
+        ]);
+        let opens = |app_id| new_window_app(&apps, app_id).map(|e| e.app_id.as_str());
+        assert_eq!(opens(Some("org.example.Many")), Some("org.example.Many"));
+        assert_eq!(opens(Some("org.example.Solo")), None);
+        assert_eq!(opens(Some("org.example.Missing")), None);
+        assert_eq!(opens(None), None);
     }
 
     #[test]

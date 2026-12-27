@@ -8,9 +8,16 @@ RUN dnf -y --enablerepo=updates-testing install gnome-shell mesa-dri-drivers \
       dbus-daemon dbus-tools adwaita-fonts-all adwaita-icon-theme glib2 gtk4 python3-gobject python3-cairo \
       python3-pillow pipewire wireplumber pipewire-gstreamer gstreamer1 gstreamer1-plugins-base \
       gstreamer1-plugins-good xorg-x11-server-Xvfb xdotool scrot jq \
+      gcc pkgconf-pkg-config wayland-devel wayland-protocols-devel \
     && dnf clean all
-# The candidate compositor's own libraries and winit's X11/EGL ones, and
-# its GTK shell's layer-shell library (run-shell.sh).
+# The candidate compositor's own libraries and winit's X11/EGL ones, its GTK
+# shell's layer-shell library, and XWayland with GTK 3 for the X11 window
+# run-shell.sh resizes.
 RUN dnf -y --setopt=install_weak_deps=False install libseat libinput libwacom libxkbcommon-x11 libXcursor libXi \
       libX11-xcb libglvnd-egl libglvnd-gles gtk4-layer-shell \
+      xorg-x11-server-Xwayland gtk3 \
+    && dnf clean all
+# Real browsers whose tabs detach (run-toplevel-drag.sh): Chromium through
+# xdg_toplevel_drag_v1, Firefox through a plain wl_data_device drag.
+RUN dnf -y --setopt=install_weak_deps=False install chromium firefox \
     && dnf clean all
