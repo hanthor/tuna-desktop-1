@@ -3747,8 +3747,8 @@ impl OverviewUi {
     /// desktop, 1 window picker, 2 app grid; overviewControls.js:757-797):
     /// while the fingers hold it above the window picker the grid shows
     /// that far along (`_updateAppDisplayVisibility`, :576-586; sliding
-    /// at full opacity under full motion, or faded in place under
-    /// Reduced Motion). The release (`settle_ms`) sets Show Apps
+    /// with the fingers under every motion policy, at full opacity under
+    /// full motion and fading in without it). The release (`settle_ms`) sets Show Apps
     /// for the app grid (`gestureEnd`, :781-786) and eases the grid there
     /// out-cubic over the compositor's settle time.
     pub fn follow_swipe(ui: &Rc<RefCell<Self>>, state: f64, settle_ms: Option<f64>) {
@@ -3815,7 +3815,6 @@ impl OverviewUi {
                 me.startup_played.set(true);
                 me.entry.set_text("");
                 me.results.set_visible(false);
-                me.results_area.set_visible(false);
                 me.search.set_keyboard_mode(KeyboardMode::None);
                 me.search.set_default_size(1, 1);
                 me.search.present();
@@ -4340,6 +4339,17 @@ impl OverviewUi {
             .map(|content| (content.opacity(), grid_slide(&content)));
         let settle =
             crate::grid_slide::swipe_settle(shown, anim::motion(), drawn, self.grid_height());
+        anim::trace(
+            "grid-swipe-release",
+            format_args!(
+                "shown={shown} from_opacity={:.3} to_opacity={:.3} from_dy={:.1} to_dy={:.1} height={:.1}",
+                settle.from_opacity,
+                settle.to_opacity,
+                settle.from_dy,
+                settle.to_dy,
+                self.grid_height()
+            ),
+        );
         self.ease_grid_slide(shown, name, total, settle, true, move |elapsed| {
             if settle_ms > 0.0 {
                 anim::Curve::OutCubic.at(elapsed / settle_ms)

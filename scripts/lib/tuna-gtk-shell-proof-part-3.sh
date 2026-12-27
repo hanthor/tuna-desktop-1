@@ -6256,6 +6256,15 @@ cstate '.overview_open and .overview_state == 1 and (.overview_app_grid | not)' 
     fail G-SWIPE-APPGRID "the swipe down did not come back to the window picker"
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-out" ||
     fail G-SWIPE-APPGRID "the shell's grid did not leave on the swipe's release"
+# The release slides the grid back below the monitor at full opacity (GNOME
+# 51.2's app display stays at 255 in app-grid-swipe-return): it leaves from
+# where the fingers held it, opaque and part way down, and ends a grid's
+# height down, still opaque.
+grid_swipe_release="$(tail -c +"$((grid_swipe_mark + 1))" "$LOG" | grep "grid-anim grid-swipe-release shown=false " | tail -1)"
+[ -n "$grid_swipe_release" ] ||
+    fail G-SWIPE-APPGRID "the shell's grid did not trace the swipe's release back to the window picker"
+echo "$grid_swipe_release" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["from_opacity"] >= 0.99 && v["to_opacity"] >= 0.99 && v["from_dy"] < v["height"] && v["to_dy"] == v["height"] && v["height"] > 0) }' ||
+    fail G-SWIPE-APPGRID "the release did not slide the grid back down at full opacity"
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-rest shown=false" ||
     fail G-SWIPE-APPGRID "the grid did not settle hidden after the swipe down"
 cstate '(.layers | any(.namespace == "tuna-shell-appgrid")) | not' "grid hidden" ||
