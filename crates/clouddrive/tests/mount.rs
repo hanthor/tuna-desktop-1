@@ -985,10 +985,16 @@ impl Followed {
     }
 
     /// The account is switched off: the folder is closed and moved back.
+    /// The wait is for the folder being back as a real folder, not merely
+    /// no longer a mount: between the unmount and the move back the folder
+    /// is gone, and a wait that only asks "not a mount" returns in that
+    /// gap, before its files are readable again.
     fn switch_off(&self) {
         self.goa.switch_files("a", false);
         wait_until("moved back", || {
-            self.folders() == 0 && !is_mount(&self.root)
+            self.folders() == 0
+                && !is_mount(&self.root)
+                && fs::read_to_string(self.root.join("a.txt")).ok().as_deref() == Some("one")
         });
     }
 
