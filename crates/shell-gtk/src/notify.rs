@@ -1562,11 +1562,11 @@ impl NotifyUi {
     /// default action, else its installed app opens (never for a notice of
     /// the shell's own) and takes the other notifications it sent with
     /// `Notify` away, unless they are resident (notificationDaemon.js
-    /// `source.open()`); without an installed app, it clears the sending
-    /// process's other non-resident `Notify` notifications when known.
-    /// Returns whether the notification now goes, for the caller to remove,
-    /// or else to refresh. One already gone or a locked session does
-    /// nothing.
+    /// `source.open()`); without an installed app, it clears the other
+    /// non-resident `Notify` notifications from the same sending process
+    /// and app name when known. Returns whether the notification now goes,
+    /// for the caller to remove, or else to refresh. One already gone or a
+    /// locked session does nothing.
     fn activate(&self, id: u64) -> bool {
         if self.locked.get() {
             return false;
@@ -1591,7 +1591,12 @@ impl NotifyUi {
                 center
                     .history()
                     .iter()
-                    .filter(|o| o.id != id && o.app_id().is_empty() && o.sender_pid() == Some(pid))
+                    .filter(|o| {
+                        o.id != id
+                            && o.app_id().is_empty()
+                            && o.sender_pid() == Some(pid)
+                            && o.app() == n.app()
+                    })
                     .filter(|o| !o.resident() && !o.shell_owned() && o.gtk().is_none())
                     .map(|o| o.id)
                     .collect()
@@ -6369,8 +6374,9 @@ mod gtk_action_lifecycle_tests {
 
         // Without a default action and without an installed app, activating
         // clears other non-resident Notify notifications from the same
-        // sender_pid (and stops them from bannering), while keeping resident
-        // ones, other sender_pids, installed apps, and sender_pid: None.
+        // sender_pid and app name (and stops them from bannering), while
+        // keeping resident ones, other sender_pids, other app names,
+        // installed apps, and sender_pid: None.
         let unapped = |title: &str, sender_pid: Option<u32>| Incoming {
             app: "Unapped".to_owned(),
             title: title.to_owned(),
@@ -6397,6 +6403,10 @@ mod gtk_action_lifecycle_tests {
                         ..unapped("Resident same pid", Some(111))
                     })),
                     center.deliver(quiet(unapped("Other pid", Some(222)))),
+                    center.deliver(quiet(Incoming {
+                        app: "Other unapped".to_owned(),
+                        ..unapped("Different app same pid", Some(111))
+                    })),
                     center.deliver(quiet(Incoming {
                         sender_pid: Some(111),
                         ..plain("Installed app")
@@ -6446,6 +6456,10 @@ mod gtk_action_lifecycle_tests {
                 });
                 let kept = [
                     center.deliver(quiet(unapped("Other none", None))),
+                    center.deliver(quiet(Incoming {
+                        app: "Other unapped".to_owned(),
+                        ..unapped("Different app none", None)
+                    })),
                     center.deliver(quiet(unapped("Other pid", Some(333)))),
                 ];
                 (used, kept)

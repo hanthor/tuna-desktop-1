@@ -56,7 +56,7 @@
 - proof:G-NOTIFY-HOVER-FOCUS
 - proof:G-NOTIFY-LIST-EXPANDED
 - cargo:notifications::tests::actions_replay_guard_like_tokens
-- cargo:notifications::tests::sender_pid_is_runtime_only_and_updated_on_replace
+- cargo:notifications::tests::sender_pid_is_runtime_only_and_preserved_on_replace
 - cargo:intake::tests::live_bus::notify_records_dbus_sender_unix_process_id
 - proof:G-NOTIFY-LIST-ACTIVATE
 - cargo:lock_notifications::tests::a_new_or_recounted_source_wakes_the_screen_like_gnome
@@ -97,7 +97,7 @@ The pointer on a shown banner also gives it the keyboard (`_ensureBannerFocused`
 Date-menu cards are the same collapsible `Message`: one body line until the header's expand button shows up to six and the actions; in a collapsed group it expands the group and that card, and collapsing the group collapses its cards; a pressed action reaches the sender and takes the card away, unless the sender set the `resident` hint, which keeps the notification and its actions (messageList.js; G-NOTIFY-LIST-EXPANDED).
 A click on a banner or a card, or Enter or Space with the keyboard focus on it, activates the notification: its default action runs, or without one the installed app its policy resolved opens (never for the shell's own notices), and it leaves the banner and the date menu unless it is resident, as after an action button (messageTray.js `activate`, `addAction`; G-NOTIFY-LIST-ACTIVATE).
 Opening the app this way also takes away the other notifications it sent with `Notify`, except resident ones (notificationDaemon.js `source.open()`), and a notification used in the date menu never shows its waiting banner as the menu closes.
-For a `Notify` notification without an installed app, `crates/shell-host/src/intake.rs` queries `org.freedesktop.DBus` `GetConnectionUnixProcessID` (kept runtime-only and never persisted across restarts), so activating it without a default action also clears the same sending process's other non-resident `Notify` notifications (G-NOTIFY-LOCAL-LIFECYCLE).
+For a `Notify` notification without an installed app, `crates/shell-host/src/intake.rs` queries `org.freedesktop.DBus` `GetConnectionUnixProcessID` (kept runtime-only, preserved across `replaces_id` updates unless still `None`, and never persisted across restarts), so activating it without a default action also clears the other non-resident `Notify` notifications from the same sending process and app name (G-NOTIFY-LOCAL-LIFECYCLE).
 Every notification listed in the open date menu is marked seen and dropped from the waiting banner queue, as messageTray.js drops acknowledged ones, so it never shows a banner as the menu closes, whether it was queued before the menu opened or arrived under it; a banner already on screen when the menu opens is kept and returns when it closes (NOTIFY-LIST-SEEN, inside G-NOTIFY-LOCAL-LIFECYCLE).
 A click on a body link opens only the link, a collapsed group's click expands it, and nothing activates while locked.
 Global show-banners and Do Not Disturb stay live (P-NT-02) ([#348](https://github.com/tuna-os/tuna-desktop/issues/348))

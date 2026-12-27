@@ -1027,6 +1027,7 @@ impl NotificationCenter {
         let (id, dropped) = self.file(false, app, title, body, actions, urgency, replaces_id);
         if let Some(entry) = self.history.iter_mut().find(|n| n.id == id) {
             entry.shell_owned = true;
+            entry.sender_pid = None;
         }
         self.remove_unused_icons(dropped);
         self.queue_banner(id, urgency);
@@ -1147,7 +1148,6 @@ impl NotificationCenter {
                 entry.gtk = None;
                 entry.thread = None;
                 entry.resident = false;
-                entry.sender_pid = None;
                 self.replacements += 1;
                 return (replaces, vec![old_image]);
             }
@@ -1378,7 +1378,7 @@ impl NotificationCenter {
             entry.gtk = n.gtk;
             entry.thread = n.thread;
             entry.resident = n.resident;
-            entry.sender_pid = n.sender_pid;
+            entry.sender_pid = entry.sender_pid.or(n.sender_pid);
         }
         self.remove_unused_icons(dropped);
         if delivery.is_some_and(|d| d.banner) {
@@ -3134,7 +3134,7 @@ mod tests {
     }
 
     #[test]
-    fn sender_pid_is_runtime_only_and_updated_on_replace() {
+    fn sender_pid_is_runtime_only_and_preserved_on_replace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(QUEUE_FILE);
         let mut c = center();
@@ -3169,34 +3169,26 @@ mod tests {
                 .find(|n| n.id == first)
                 .unwrap()
                 .sender_pid(),
-            Some(5353)
+            Some(4242)
         );
 
-        let cleared = c.deliver(Incoming {
+        let failed_lookup = c.deliver(Incoming {
             app: "Sender".to_owned(),
-            title: "Cleared".to_owned(),
+            title: "Lookup failed".to_owned(),
             replaces_id: Some(first),
             sender_pid: None,
             ..Incoming::default()
         });
-        assert_eq!(cleared, first);
+        assert_eq!(failed_lookup, first);
         assert_eq!(
             c.history()
                 .iter()
                 .find(|n| n.id == first)
                 .unwrap()
                 .sender_pid(),
-            None
+            Some(4242)
         );
 
-        // Set again before save/load to verify persistence drops it.
-        c.deliver(Incoming {
-            app: "Sender".to_owned(),
-            title: "Again".to_owned(),
-            replaces_id: Some(first),
-            sender_pid: Some(6464),
-            ..Incoming::default()
-        });
         let shell_own = c.notify("Shell", "Own", "", Vec::new(), Urgency::Normal, None);
         let shell_app = c.notify_for_app("org.example.App", "App", "", "ForApp", "", Vec::new());
         assert_eq!(
@@ -3216,7 +3208,7 @@ mod tests {
             None
         );
 
-        let loaded = NotificationCenter::load(&path);
+        let mut loaded = NotificationCenter::load(&path);
         assert_eq!(
             loaded
                 .history()
@@ -3228,5 +3220,22 @@ mod tests {
         );
         let saved = std::fs::read_to_string(&path).expect("queue file");
         assert!(!saved.contains("sender_pid"));
+
+        loaded.deliver(Incoming {
+            app: "Sender".to_owned(),
+            title: "After restart".to_owned(),
+            replaces_id: Some(first),
+            sender_pid: Some(6464),
+            ..Incoming::default()
+        });
+        assert_eq!(
+            loaded
+                .history()
+                .iter()
+                .find(|n| n.id == first)
+                .unwrap()
+                .sender_pid(),
+            Some(6464)
+        );
     }
 }
