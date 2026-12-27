@@ -167,12 +167,13 @@ function load({drags = true, scales = true, reverts = true, drifts = false, miss
             if (reverts && at[0] >= ox && at[0] <= ox + ow && at[1] >= oy && at[1] <= oy + oh &&
                 workspace.acceptDrop()) {
                 // Set back at once, then its opacity eases in; drag-end and the
-                // dash's return follow that.
+                // dash's return follow that, along with the target preview's hover.
                 preview.opacity = 0;
                 preview.ease({opacity: 255, duration: 750, mode: 3, onStopped: () => {
                     preview.inDrag = false;
                     listeners.get('window-drag-end')?.();
                     dash.ease({opacity: 255, duration: 125, mode: 2});
+                    other.ease({opacity: 255, duration: 200, mode: 3});
                 }});
                 return;
             }
@@ -369,9 +370,10 @@ assert.deepEqual(Object.keys(begin.settled), ['png', 'drag_actor', 'source_previ
 // the dash fading back only once that is done: sampled, not left to release.
 assert.deepEqual([revert.name, revert.accepted, revert.reverted, revert.cancelled],
     ['drag-revert', true, true, false]);
-assert.deepEqual(held(revert), ['dash opacity 125 EASE_IN_QUAD', 'drag_actor opacity 750 EASE_OUT_QUAD']);
-assert.deepEqual(revert.transitions.map(t => `${t.property} ${t.since_ms}`).sort(),
-    ['opacity 0', 'opacity 750']);
+assert.deepEqual(held(revert), ['dash opacity 125 EASE_IN_QUAD', 'drag_actor opacity 750 EASE_OUT_QUAD',
+    'other opacity 200 EASE_OUT_QUAD']);
+assert.deepEqual(revert.transitions.map(t => `${t.part} ${t.property} ${t.since_ms}`).sort(),
+    ['dash opacity 750', 'drag_actor opacity 0', 'other opacity 750']);
 assert.deepEqual(revert.samples.map(s => s.t_ms), REVERT_TIMES);
 assert.deepEqual(revert.samples.map(s => s.drag_actor.opacity),
     REVERT_TIMES.map(t => 255 * Math.min(t, 750) / 750));
