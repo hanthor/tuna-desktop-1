@@ -101,8 +101,10 @@ pub fn plan(
 
 /// What a held swipe draws for the app grid at `shown` (`(state - 1).clamp(0, 1)`):
 /// GNOME 51's app display becomes visible above the window picker and
-/// slides up from below the monitor at full opacity (`255`). Under
-/// Reduced Motion (no motion) it fades in place instead.
+/// slides up from below the monitor with the fingers at full opacity
+/// (`255`, GNOME 51.2 capture at default motion). The fingers place the
+/// grid under every motion policy; only the opacity depends on it: the
+/// policies without motion keep fading it in with `shown`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SwipeHold {
     pub visible: bool,
@@ -114,19 +116,10 @@ pub struct SwipeHold {
 /// (0 window picker, 1 app grid) on a grid `height` tall under `policy`.
 pub fn swipe_hold(shown: f64, height: f64, policy: Motion) -> SwipeHold {
     let shown = shown.clamp(0.0, 1.0);
-    let visible = shown > 0.0;
-    if policy.allows_motion() {
-        SwipeHold {
-            visible,
-            opacity: 1.0,
-            dy: crate::grid_animation::swipe_slide(shown, height),
-        }
-    } else {
-        SwipeHold {
-            visible,
-            opacity: shown,
-            dy: 0.0,
-        }
+    SwipeHold {
+        visible: shown > 0.0,
+        opacity: if policy.allows_motion() { 1.0 } else { shown },
+        dy: crate::grid_animation::swipe_slide(shown, height),
     }
 }
 
@@ -150,38 +143,31 @@ impl SwipeSettle {
 }
 
 /// How a swipe release finishes the app grid (`shown` true: app grid,
-/// false: window picker) from `drawn` (`(opacity, dy)` if visible).
-/// Under full motion the grid slides out-cubic at full opacity (or
-/// finishes any part-fade); without motion it fades in place.
+/// false: window picker) from `drawn` (`(opacity, dy)` if visible). The
+/// grid slides out-cubic under every motion policy. Under full motion it
+/// stays at full opacity (finishing any part-fade); without motion it
+/// fades with the slide, from nothing if it was not drawn.
 pub fn swipe_settle(
     shown: bool,
     policy: Motion,
     drawn: Option<(f64, f64)>,
     height: f64,
 ) -> SwipeSettle {
-    if policy.allows_motion() {
-        let (from_opacity, from_dy) = drawn.unwrap_or((1.0, height));
-        let to_opacity = if !shown && from_opacity < 1.0 {
-            0.0
-        } else {
-            1.0
-        };
-        SwipeSettle {
-            slide: true,
-            from_opacity,
-            to_opacity,
-            from_dy,
-            to_dy: if shown { 0.0 } else { height },
-        }
+    let motion = policy.allows_motion();
+    let (from_opacity, from_dy) = drawn.unwrap_or((if motion { 1.0 } else { 0.0 }, height));
+    // A hide keeps a full-opacity grid at full opacity, as GNOME 51.2 does,
+    // and fades out whatever is part-faded or has no motion.
+    let to_opacity = if shown || (motion && from_opacity >= 1.0) {
+        1.0
     } else {
-        let from_opacity = drawn.map_or(0.0, |(opacity, _)| opacity);
-        SwipeSettle {
-            slide: false,
-            from_opacity,
-            to_opacity: if shown { 1.0 } else { 0.0 },
-            from_dy: 0.0,
-            to_dy: 0.0,
-        }
+        0.0
+    };
+    SwipeSettle {
+        slide: true,
+        from_opacity,
+        to_opacity,
+        from_dy,
+        to_dy: if shown { 0.0 } else { height },
     }
 }
 
@@ -502,25 +488,37 @@ mod tests {
         assert!((shown_top + end_dy - 800.0).abs() <= 0.1);
     }
 
+    /// Fingers drive the grid's place in every motion policy (P-IN-02:
+    /// following the fingers is not an animation). Only the opacity
+    /// differs: GNOME 51.2's capture, taken at default motion, keeps full
+    /// opacity; the policies without motion keep the earlier fade with
+    /// `shown`, which the capture does not speak to.
     #[test]
-    fn a_held_app_grid_swipe_and_release_follow_the_motion_policy() {
+    fn a_held_app_grid_swipe_and_release_slide_under_every_motion_policy() {
         let travel = layout_travel();
         let reduced = derive_motion(Some(true), Some("reduce"), None);
         let off = derive_motion(Some(false), None, None);
-        for policy in [reduced, off] {
+        for policy in [Motion::default(), reduced, off] {
+            let opacity = if policy.allows_motion() { 1.0 } else { 0.4 };
             let hold = swipe_hold(0.4, travel, policy);
-            assert!(hold.visible);
-            assert_eq!(hold.dy, 0.0, "{policy:?}");
-            assert!((hold.opacity - 0.4).abs() < 1e-9, "{policy:?}");
-            let back = swipe_settle(false, policy, Some((hold.opacity, hold.dy)), travel);
-            assert!(!back.slide, "{policy:?}");
-            assert_eq!(back.at(0.0), (0.4, 0.0));
-            assert_eq!(back.at(1.0), (0.0, 0.0));
-            let forward = swipe_settle(true, policy, Some((hold.opacity, hold.dy)), travel);
-            assert!(!forward.slide, "{policy:?}");
-            assert_eq!(forward.at(0.0), (0.4, 0.0));
-            assert_eq!(forward.at(1.0), (1.0, 0.0));
+            assert!(hold.visible, "{policy:?}");
+            assert_eq!(hold.dy, 0.6 * travel, "{policy:?}");
+            assert!((hold.opacity - opacity).abs() < 1e-9, "{policy:?}");
+            let drawn = Some((hold.opacity, hold.dy));
+            let back = swipe_settle(false, policy, drawn, travel);
+            assert!(back.slide, "{policy:?}");
+            assert_eq!(back.at(0.0), (opacity, hold.dy), "{policy:?}");
+            assert_eq!(back.at(1.0).1, travel, "{policy:?}");
+            let forward = swipe_settle(true, policy, drawn, travel);
+            assert!(forward.slide, "{policy:?}");
+            assert_eq!(forward.at(0.0), (opacity, hold.dy), "{policy:?}");
+            assert_eq!(forward.at(1.0), (1.0, 0.0), "{policy:?}");
         }
+        // Without motion a grid that was not drawn starts hidden below the
+        // monitor and fades in as it slides, as before.
+        let flick = swipe_settle(true, reduced, None, travel);
+        assert_eq!(flick.at(0.0), (0.0, travel));
+        assert_eq!(flick.at(1.0), (1.0, 0.0));
         // Full motion: a fast flick straight to the app grid starts below
         // the monitor at full opacity, and a part-faded grid still finishes
         // fading out on return.
