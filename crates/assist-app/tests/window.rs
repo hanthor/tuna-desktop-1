@@ -49,12 +49,27 @@ fn settle() {
     while glib::MainContext::default().iteration(false) {}
 }
 
+/// The three display scenarios below run as one test, not three: GTK may
+/// only be used from the thread that initialised it, so a second test
+/// creating widgets from its own libtest thread panics with "GTK may only
+/// be used from the main thread" (measured-test-coverage on #3475), and
+/// racing inits fail three other ways — "Failed to acquire default main
+/// context", a `gdk_display_open_default() was called before gtk_init()`
+/// abort of the whole test binary (main fbda2c63a2ec), and "Attempted to
+/// initialize GTK from two different threads". One test, one thread,
+/// one `libadwaita::init`.
 #[test]
-fn only_an_explicit_press_of_view_only_allows() {
+fn window_widgets_on_a_real_display() {
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
     libadwaita::init().expect("a display");
+    only_an_explicit_press_of_view_only_allows();
+    the_helper_chooses_a_host_and_types_a_code_before_connecting();
+    the_picture_is_drawn_and_cleared_with_the_screen();
+}
+
+fn only_an_explicit_press_of_view_only_allows() {
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -148,12 +163,7 @@ fn host(id: &str, label: &str, contested: bool) -> Host {
     }
 }
 
-#[test]
 fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
-    if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
-        return;
-    }
-    libadwaita::init().expect("a display");
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -225,12 +235,7 @@ fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
     assert_eq!(presses.try_recv(), Ok(Press::Cancel));
 }
 
-#[test]
 fn the_picture_is_drawn_and_cleared_with_the_screen() {
-    if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
-        return;
-    }
-    libadwaita::init().expect("a display");
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
