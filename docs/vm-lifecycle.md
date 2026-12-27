@@ -1431,10 +1431,16 @@ which belongs to index
 Tuna package and fixture dependencies using the image's retained package
 databases, never a rolling repository refresh. The build retains the
 original package inventory and GNOME/GDM/session/PAM/application file hashes,
-then refuses any original package-version or file-byte change. Only the
-CI fixture's `tuna-test` UID 1000 AccountsService session selection differs:
-`gnome` versus `tuna`. No automatic login, GNOME keybinding write, GDM theme
-replacement, hidden-session rewrite or Shell.Eval admission is involved.
+then refuses any original package-version or file-byte change. The members
+differ in the CI fixture's `tuna-test` UID 1000 AccountsService session
+selection (`gnome` versus `tuna`) and in one `environment.d` file. Both write
+`TUNA_FORCE_ANIMATIONS=1`, which only Tuna reads. The `tuna` member alone also
+writes `TUNA_HW_CURSOR=1` (#1931, ADR 0015), which moves its hardware cursor
+onto the `tuna-input` thread. The `tuna` lane fails unless that thread exists
+and no cursor-plane call was refused (`hw-cursor.json`). The pair is therefore
+no longer a comparison between otherwise identical images. No automatic
+login, GNOME keybinding write, GDM theme replacement, hidden-session rewrite
+or Shell.Eval admission is involved.
 
 Before either image build or boot, the normal CI path must verify the exact
 platform digest under the existing TunaOS cosign subject/issuer policy and

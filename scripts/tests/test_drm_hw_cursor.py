@@ -328,7 +328,18 @@ class InstalledVmTest(unittest.TestCase):
             self.assertRegex((lane / name).read_text(),
                              r"TUNA_HW_CURSOR=1\\n.*>> /usr/share/tuna-vm/environment\.conf", name)
         reference = (lane / "Containerfile.reference").read_text()
-        self.assertEqual(reference.count("TUNA_HW_CURSOR"), 1)
+        self.assertEqual(reference.count("TUNA_HW_CURSOR=1"), 1)
+        # The header and the lifecycle reference must say the pair is no longer
+        # identical apart from the saved session.
+        header = " ".join(reference.split("ARG BASE_IMAGE", 1)[0].replace("# ", " ").split())
+        self.assertNotIn("only the fixture account's saved session differs", header)
+        self.assertIn("The Tuna member alone also sets TUNA_HW_CURSOR (#1931, ADR 0015); "
+                      "GNOME does not read it.", header)
+        lifecycle = " ".join((ROOT / "docs/vm-lifecycle.md").read_text().split())
+        self.assertNotIn("Only the CI fixture's `tuna-test` UID 1000 AccountsService session selection differs",
+                         lifecycle)
+        self.assertIn("no longer a comparison between otherwise identical images", lifecycle)
+        self.assertIn("`TUNA_HW_CURSOR=1`", lifecycle)
         self.assertRegex(
             reference,
             r'echo TUNA_FORCE_ANIMATIONS=1 \\\n\s+> /usr/lib/environment\.d/90-tuna-vm-reference\.conf \\\n'
