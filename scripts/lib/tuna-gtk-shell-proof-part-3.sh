@@ -6218,18 +6218,16 @@ swipe_timed update -90 40010
 cstate '.touchpad_swipe.active and .overview_open and .overview_progress == 1 and .overview_state > 1.299 and .overview_state < 1.301 and (.layers | any(.namespace == "tuna-shell-appgrid"))' "app grid held part way" ||
     fail G-SWIPE-APPGRID "a held swipe up from the window picker did not draw the app grid part way"
 snapshot_state "$CSTATE" "$ARTIFACTS/swipe-appgrid-held.json"
-# The shell's grid slides up with the fingers while it fades in (GNOME's
-# app display rises from below the monitor, overviewControls.js:113-134):
-# held 0.3 of the way it is partly opaque and partly shifted down. The
-# compositor logs the live opacity with three decimals and it lands a few
-# thousandths off 0.300 (0.302 on CI 50644455366), so the gate allows
-# 0.29-0.31 around 0.3 instead of matching the literal.
+# The shell's grid slides up with the fingers at full opacity (GNOME 51.2's
+# app display rises from below the monitor at opacity 255 in
+# app-grid-swipe-return, overviewControls.js:113-134): held 0.3 of the way
+# it is fully opaque and partly shifted down.
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-held opacity=" ||
     fail G-SWIPE-APPGRID "the shell's grid was not drawn part way while the swipe held it"
 grid_swipe_held="$(tail -c +"$((grid_swipe_mark + 1))" "$LOG" | grep "grid-anim grid-swipe-held " | tail -1)"
 [ -n "$grid_swipe_held" ] ||
     fail G-SWIPE-APPGRID "the shell's grid was not drawn part way while the swipe held it"
-echo "$grid_swipe_held" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["opacity"] >= 0.29 && v["opacity"] <= 0.31 && v["dy"] > 0 && v["dy"] < v["height"]) }' ||
+echo "$grid_swipe_held" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["opacity"] >= 0.99 && v["dy"] > 0 && v["dy"] < v["height"]) }' ||
     fail G-SWIPE-APPGRID "a held swipe did not draw the grid part way up from below the monitor"
 swipe_timed update -60 40020
 cstate '.touchpad_swipe.active and .overview_state > 1.499 and .overview_state < 1.501' "app grid follows" ||
