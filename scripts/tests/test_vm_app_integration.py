@@ -5780,6 +5780,69 @@ class CloudDriveMount(unittest.TestCase):
             self.assertEqual(res['goa_pid'], 8888)
             self.assertFalse((runtime_path / f'tuna-vm-clouddrive-meta-{key}.json').exists())
 
+    def test_guest_clouddrive_user_subcommands_dispatch_through_main(self):
+        import io
+        probe = CaptureLock.probe(self)
+        key = '0' * 16
+        probe['OWNER'] = mock.Mock(pw_name='tuna-test', pw_uid=1000, pw_dir='/home/tuna-test')
+        probe['user_env'] = lambda: {'WAYLAND_DISPLAY': 'wayland-0'}
+        probe['scene'] = lambda: {'windows': [{'id': 99, 'app_id': 'org.gnome.Nautilus'}], 'focused': 99}
+        probe['clouddrive_read_requests'] = lambda _k: []
+        probe['_clouddrive_content_files'] = lambda: []
+        probe['user_clouddrive_nautilus'] = lambda: {
+            'locations': ['file:///home/tuna-test/Nextcloud'],
+            'search_texts': ['readme'],
+        }
+        probe['user_clouddrive_read'] = lambda rel: {
+            'path': rel, 'size': 24, 'sha256': 'abc', 'error': None,
+        }
+
+        def fake_run(cmd, **kwargs):
+            idx = cmd.index(probe['__file__'])
+            argv = cmd[idx:]
+            buf = io.StringIO()
+            try:
+                with mock.patch.object(sys, 'argv', argv), \
+                        mock.patch('os.geteuid', return_value=1000), \
+                        mock.patch('sys.stdout', buf):
+                    probe['main']()
+            except Exception as error:
+                buf.write(json.dumps({'app_error': f'{type(error).__name__}: {error}'[:600]}))
+            return mock.Mock(returncode=0, stdout=buf.getvalue(), stderr='')
+
+        with mock.patch('subprocess.run', side_effect=fake_run):
+            nautilus_buf = io.StringIO()
+            with mock.patch.object(sys, 'argv', [probe['__file__'], 'app-clouddrive-nautilus', key]), \
+                    mock.patch('os.geteuid', return_value=0), \
+                    mock.patch('sys.stdout', nautilus_buf):
+                probe['main']()
+            nautilus = json.loads(nautilus_buf.getvalue())
+            self.assertEqual(nautilus['windows'], [99])
+            self.assertEqual(nautilus['locations'], ['file:///home/tuna-test/Nextcloud'])
+            self.assertEqual(nautilus['search_texts'], ['readme'])
+
+            read_buf = io.StringIO()
+            with mock.patch.object(sys, 'argv', [probe['__file__'], 'app-clouddrive-read', key, 'unread.txt']), \
+                    mock.patch('os.geteuid', return_value=0), \
+                    mock.patch('sys.stdout', read_buf):
+                probe['main']()
+            read_ok = json.loads(read_buf.getvalue())
+            self.assertEqual(read_ok['path'], 'unread.txt')
+            self.assertEqual(read_ok['size'], 24)
+            self.assertIsNone(read_ok['error'])
+
+            def fail_read(_rel):
+                raise FileNotFoundError('missing')
+
+            probe['user_clouddrive_read'] = fail_read
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, 'argv', [probe['__file__'], 'app-clouddrive-read', key, 'unread.txt']), \
+                    mock.patch('os.geteuid', return_value=0), \
+                    mock.patch('sys.stdout', err_buf):
+                probe['main']()
+            read_err = json.loads(err_buf.getvalue())
+            self.assertIn('FileNotFoundError', read_err['error'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3097,7 +3097,7 @@ def user_clouddrive_nautilus():
 def _nautilus_state():
     current = scene()
     windows = [w["id"] for w in current.get("windows") or () if w.get("app_id") == FILES_APP]
-    user = user_json("user-clouddrive-nautilus", "")
+    user = user_json("user-clouddrive-nautilus")
     return {
         "windows": windows,
         "locations": user["locations"],
@@ -3327,6 +3327,8 @@ def clouddrive_read(key, relpath):
         parsed = {"path": relpath, "size": 0, "sha256": None, "error": res.stderr.strip()[-300:] or f"exit {res.returncode}"}
     else:
         parsed = json.loads(res.stdout)
+        if "app_error" in parsed:
+            parsed = {"path": relpath, "size": 0, "sha256": None, "error": parsed["app_error"]}
     return {
         **parsed,
         "requests": clouddrive_read_requests(key),
