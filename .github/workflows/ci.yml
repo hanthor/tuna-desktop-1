@@ -695,6 +695,7 @@ jobs:
       - run: python3 scripts/tests/test_try_tuna_signature_gate.py
       # Every `cosign-release` is the one the verifier requires (#366).
       - run: python3 scripts/tests/test_cosign_pin.py
+      - run: shellcheck -S warning scripts/try-tuna-desktop scripts/try-tuna-desktop.sh
       - run: python3 scripts/lib/keyring-owner-proof-tests.py
       - run: python3 scripts/lib/keyring-sx-aes-tests.py
       - run: python3 scripts/lib/tray-absence-proof-tests.py
