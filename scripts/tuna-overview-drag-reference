@@ -110,7 +110,10 @@ def distil_direction(direction, directory):
             fail(f"{name}: GNOME ran no {prop} transition of {part}")
     times = SAMPLE_TIMES[name]
     for t in transitions:
-        if t["since_ms"] + t["delay_ms"] + t["duration_ms"] > times[-1]:
+        # Unmeasured actors (part == "other", e.g. the drop target preview's
+        # hover overlay enabled on window-drag-end at 750 ms) can outlast the
+        # drag_actor/dash sample window.
+        if t["part"] != "other" and t["since_ms"] + t["delay_ms"] + t["duration_ms"] > times[-1]:
             fail(f"{name}: the {t['property']} transition ends after the last sample")
 
     sampled = [s.get("t_ms") for s in direction["samples"]]

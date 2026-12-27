@@ -148,6 +148,24 @@ class OverviewDragReference(unittest.TestCase):
         self.assertGreater(len(parts), 1)
         self.assertEqual(json.loads("".join(text for _, text in parts)), reference["directions"][0])
 
+    def test_other_actor_transitions_after_last_sample_are_allowed(self):
+        # In drag-revert, window-drag-end re-enables hover overlays on the
+        # drop target preview ("other"), which can ease past REVERT_TIMES[-1].
+        capture = synthetic_capture()
+        capture["directions"][2]["transitions"].extend([
+            {"part": "other", "target": target, "property": prop, "duration_ms": 200,
+             "mode": "EASE_OUT_QUAD", "delay_ms": 0, "since_ms": 750}
+            for target, prop in (
+                ("StLabel", "opacity"),
+                ("StButton", "opacity"),
+                ("ClutterActor", "scale-x"),
+                ("ClutterActor", "scale-y"),
+            )
+        ])
+        done, reference = self.distil(capture)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(reference["directions"][2]["transitions"]), 7)
+
     def test_an_incomplete_capture_is_rejected(self):
         def every(direction, actor, **values):
             for sample in direction["samples"]:
@@ -184,6 +202,8 @@ class OverviewDragReference(unittest.TestCase):
                 ("drag-revert: the dash never fades", lambda d: every(d[2], "dash", opacity=128)),
                 ("drag-revert: the opacity transition ends after the last sample",
                  lambda d: d[2]["transitions"][1].update(since_ms=200)),
+                ("drag-revert: the opacity transition ends after the last sample",
+                 lambda d: d[2]["transitions"][2].update(since_ms=800)),
                 ("drag-cancel: missing settled", lambda d: d[1].update(settled=None)),
                 ("drag-cancel: the scale-x transition ends after the last sample",
                  lambda d: d[1]["transitions"][0].update(since_ms=250)),
