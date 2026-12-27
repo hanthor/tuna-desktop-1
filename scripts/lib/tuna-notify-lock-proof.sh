@@ -28,10 +28,11 @@
 #                        list away and the queued banners, with their
 #                        sound, follow
 #   G-NOTIFY-WAKE        a notification reaching the lock screen's list
-#                        wakes the blanked locked screen and sends
-#                        org.gnome.ScreenSaver WakeUpScreen, unless
-#                        show-banners is off; it never unlocks
-#                        (unlockDialog.js _wakeUpScreenForSource)
+#                        wakes the blanked locked screen, keeps the
+#                        lightbox off past idle-delay without faking
+#                        input, and sends org.gnome.ScreenSaver
+#                        WakeUpScreen, unless show-banners is off; it
+#                        never unlocks (unlockDialog.js _wakeUpScreenForSource)
 #   G-NOTIFY-LOCK-MEDIA  an MPRIS player that can play lists above the
 #                        sources with its app name, track and artists
 #                        (MediaMessage); Play reaches it while locked and
@@ -425,9 +426,12 @@ notify_lock_proof() {
     wait "$nl_monitor" 2>/dev/null || true
     showing "$nl_tree" "Private Wake" && fail G-NOTIFY-WAKE "waking revealed a redacted title"
     cstate '.locked' "still locked after waking" 2 || fail G-NOTIFY-WAKE "waking unlocked the session"
+    sleep 4
+    cstate '.locked and .idle_blank_alpha == 0' "lightbox stayed off past idle-delay" 2 ||
+        fail G-NOTIFY-WAKE "idle fade restarted past idle-delay after notification wake"
     tuna_gsettings_set org.gnome.desktop.session idle-delay "$nl_idle_before"
     tuna_gsettings_set org.gnome.desktop.interface enable-animations "$nl_animations_before"
-    pass G-NOTIFY-WAKE "a notification reaching the lock screen's list wakes the blanked screen and sends WakeUpScreen, not with show-banners off, and never unlocks"
+    pass G-NOTIFY-WAKE "a notification reaching the lock screen's list wakes the blanked screen, keeps the lightbox off past idle-delay, and sends WakeUpScreen, not with show-banners off, and never unlocks"
 
     # Media players list above the sources (mpris.js, MediaMessage).
     printf '[Desktop Entry]\nName=Tuna Proof Music\nExec=true\nType=Application\n' \
