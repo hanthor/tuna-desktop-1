@@ -52,11 +52,17 @@ fn settle() {
 
 /// GTK initialisation and the main context belong to one thread at a time,
 /// and the tests in this file run in parallel by default. Each test calls
-/// `libadwaita::init`, so a second test initialising while the first still
-/// holds the context fails with "Failed to acquire default main context"
-/// (measured-test-coverage on main, two heads running). Hold this for the
-/// whole test so only one display test runs at a time.
+/// `libadwaita::init`, so racing inits fail three ways, all seen in
+/// measured-test-coverage: "Failed to acquire default main context", a
+/// `gdk_display_open_default() was called before gtk_init()` abort of the
+/// whole test binary (main fbda2c63a2ec), and, once a mutex serialised the
+/// tests, "Attempted to initialize GTK from two different threads" — GTK
+/// remembers the thread that initialised it, so a second test initialising
+/// from its own thread panics even after the first test finished (#3475).
+/// Initialise exactly once, and hold the mutex for the whole test so only
+/// one display test uses the main context at a time.
 static DISPLAY: Mutex<()> = Mutex::new(());
+static INIT: std::sync::Once = std::sync::Once::new();
 
 fn take_display() -> std::sync::MutexGuard<'static, ()> {
     match DISPLAY.lock() {
@@ -65,13 +71,17 @@ fn take_display() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
+fn init_display() {
+    INIT.call_once(|| libadwaita::init().expect("a display"));
+}
+
 #[test]
 fn only_an_explicit_press_of_view_only_allows() {
     let _display = take_display();
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
-    libadwaita::init().expect("a display");
+    init_display();
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -171,7 +181,7 @@ fn the_helper_chooses_a_host_and_types_a_code_before_connecting() {
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
-    libadwaita::init().expect("a display");
+    init_display();
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
@@ -249,7 +259,7 @@ fn the_picture_is_drawn_and_cleared_with_the_screen() {
     if std::env::var_os("TUNA_REQUIRE_DISPLAY").is_none() {
         return;
     }
-    libadwaita::init().expect("a display");
+    init_display();
     let (press, presses) = async_channel::unbounded();
     let view = View::new(press);
     view.window.present();
