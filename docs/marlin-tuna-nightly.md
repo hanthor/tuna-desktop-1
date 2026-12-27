@@ -207,9 +207,10 @@ and Flatpak document-grant gates (`V-PICKER`, `V-PICKER-LOCKED`,
 Nautilus, the portals, Flatpak, Xwayland and IBus must be the image's own.
 `V-SHORTCUT-INHIBIT`, `V-VIEWPORTER` and `V-PROTOCOL-CLIENTS` always fail here:
 their clients are built from the tested commit for the `marlin-vm` job only,
-and a missing client is never a pass. `V-CLOUDDRIVE-MOUNT` also always fails
-here: `Containerfile.published` installs no `fuse3`, and that gate's defaults
-check requires `fusermount3`.
+and a missing client is never a pass. `V-CLOUDDRIVE-MOUNT` is not in that
+list: `Containerfile.published` installs no `fuse3` itself and the gate's
+defaults check requires `fusermount3`, but the image's own portals and Flatpak
+may already bring it in, and no published run has shown either way.
 
 It runs from the first release that contains this wiring. The harness of
 `v1.0.0-beta.4` and earlier cannot run it: the workflow finds that its
