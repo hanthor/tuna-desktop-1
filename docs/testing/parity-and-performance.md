@@ -255,7 +255,8 @@ The sampled values from run 51787792910 are written into
 virtual pointer, drags it, and releases it over the wallpaper (`drag-begin`,
 `drag-cancel`), then drags it again and releases it over another preview of its
 workspace, which accepts the drop without moving the window (`drag-revert`, the
-750 ms revert, sampled to 900 ms with the dash's fade back that follows it),
+750 ms revert, sampled to 950 ms with the dash's fade back and the overview
+labels' and buttons' 200 ms return that follow it),
 sampling the preview, the dash and the thumbnails strip the same way.
 `scripts/tuna-overview-drag-reference` distils it, and the
 `gnome-reference-capture` workflow runs both with mode `overview-drag`. The

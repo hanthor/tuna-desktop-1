@@ -8,7 +8,7 @@ const source = readFileSync(process.argv[2], 'utf8')
     .replace(/^import .*;$/gm, '').replace(/^export /gm, '');
 const out = process.argv[3];
 const TIMES = [0, 50, 100, 125, 150, 200, 250, 300];
-const REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900];
+const REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900, 950];
 
 // `drags` false: the preview never reacts to the pressed pointer. `scales`
 // false: a drag starts but eases nothing on the preview. `reverts` false: a

@@ -56,8 +56,10 @@ Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
 const OUT = GLib.getenv('GREF_OUT') ?? '/out';
 // scripts/tuna-overview-drag-reference expects these times and names.
 const TIMES = [0, 50, 100, 125, 150, 200, 250, 300];
-// The revert lasts 750 ms and the dash fades back 125 ms after it.
-const REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900];
+// The revert lasts 750 ms; the dash fades back 125 ms after it, and the
+// overview's labels and buttons fade and scale back over 200 ms, so the
+// window ends at 950 ms.
+const REVERT_TIMES = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900, 950];
 const timesOf = name => name === 'drag-revert' ? REVERT_TIMES : TIMES;
 // Over the wallpaper: no workspace card, thumbnail, dash or hot corner.
 const AWAY = [20, 700];
