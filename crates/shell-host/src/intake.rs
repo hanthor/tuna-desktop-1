@@ -154,58 +154,54 @@ struct Notifications {
     deliver_in: Option<glib::MainContext>,
 }
 
+#[derive(Default)]
+struct NotifyCall {
+    app_name: String,
+    replaces_id: u32,
+    app_icon: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    hints: HashMap<String, zbus::OwnedVariant>,
+    sender_pid: Option<u32>,
+}
+
 impl Notifications {
     fn changed(&self) {
         if let Some(on_change) = &self.on_change {
             on_change();
         }
     }
-}
 
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl Notifications {
-    /// File a notification; returns the store id (also the outward
-    /// id the app uses to replace or close it). A poisoned center
-    /// reads as id zero, which no real notification carries.
-    #[allow(clippy::too_many_arguments)]
-    async fn notify(
-        &self,
-        app_name: String,
-        replaces_id: u32,
-        app_icon: String,
-        summary: String,
-        body: String,
-        actions: Vec<String>,
-        hints: HashMap<String, zbus::OwnedVariant>,
-        _expire_timeout: i32,
-    ) -> u32 {
+    async fn file_notify(&self, call: NotifyCall) -> u32 {
         // Decoded and stored without the center's lock, which the shell
         // paints under.
         let icons = self.center.lock().ok().and_then(|c| c.icon_dir());
-        let picture = image_hint(&hints, icons.clone());
+        let picture = image_hint(&call.hints, icons.clone());
         // The source's notification policy (GNOME Settings) decides
         // whether it is filed at all, its banner and its sound.
         let incoming = Incoming {
-            app: app_name,
-            icon: app_icon,
-            title: summary,
-            body,
+            app: call.app_name,
+            icon: call.app_icon,
+            title: call.summary,
+            body: call.body,
             markup: true,
-            actions: pair_actions(&actions),
-            urgency: urgency_hint(&hints),
-            replaces_id: (replaces_id != 0).then_some(replaces_id as u64),
-            desktop_entry: string_hint(&hints, "desktop-entry"),
-            sound: sound_hints(&hints),
-            system_scope: system_scope_hint(&hints),
+            actions: pair_actions(&call.actions),
+            urgency: urgency_hint(&call.hints),
+            replaces_id: (call.replaces_id != 0).then_some(call.replaces_id as u64),
+            desktop_entry: string_hint(&call.hints, "desktop-entry"),
+            sound: sound_hints(&call.hints),
+            system_scope: system_scope_hint(&call.hints),
             image: picture
                 .as_ref()
                 .map(|picture| picture.image.clone())
                 .unwrap_or_default(),
             gtk: None,
-            thread: thread_hint(&hints),
-            resident: resident_hint(&hints),
+            thread: thread_hint(&call.hints),
+            resident: resident_hint(&call.hints),
+            sender_pid: call.sender_pid,
         };
-        drop(hints);
+        drop(call.hints);
         let center = self.center.clone();
         let file = move || {
             center
@@ -226,6 +222,49 @@ impl Notifications {
         };
         self.changed();
         id
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Notifications {
+    /// File a notification; returns the store id (also the outward
+    /// id the app uses to replace or close it). A poisoned center
+    /// reads as id zero, which no real notification carries.
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        app_name: String,
+        replaces_id: u32,
+        app_icon: String,
+        summary: String,
+        body: String,
+        actions: Vec<String>,
+        hints: HashMap<String, zbus::OwnedVariant>,
+        _expire_timeout: i32,
+    ) -> u32 {
+        let sender_pid = match header.sender() {
+            Some(sender) => match zbus::fdo::DBusProxy::new(conn).await {
+                Ok(dbus) => dbus
+                    .get_connection_unix_process_id(sender.to_owned().into())
+                    .await
+                    .ok(),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        self.file_notify(NotifyCall {
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            sender_pid,
+        })
+        .await
     }
 
     /// The app closed its notification: as GNOME 51's
@@ -668,16 +707,12 @@ mod tests {
             deliver_in: None,
         };
         assert!(daemon.get_capabilities().iter().any(|c| c == "body-markup"));
-        zbus::block_on(daemon.notify(
-            "Chat".to_owned(),
-            0,
-            String::new(),
-            "Hello".to_owned(),
-            "<b>Ada</b> <blink>".to_owned(),
-            Vec::new(),
-            HashMap::new(),
-            -1,
-        ));
+        zbus::block_on(daemon.file_notify(NotifyCall {
+            app_name: "Chat".to_owned(),
+            summary: "Hello".to_owned(),
+            body: "<b>Ada</b> <blink>".to_owned(),
+            ..Default::default()
+        }));
         let center = center.lock().unwrap();
         let n = &center.history()[0];
         assert_eq!(n.body_pango(), "<b>Ada</b> &lt;blink&gt;");
@@ -944,16 +979,12 @@ mod tests {
             .get_capabilities()
             .iter()
             .any(|c| c == "x-tuna-thread"));
-        zbus::block_on(daemon.notify(
-            "Chat".to_owned(),
-            0,
-            String::new(),
-            "Hello".to_owned(),
-            String::new(),
-            Vec::new(),
-            wrapped_hints(&[("x-tuna-thread", Variant::from("room-7"))]),
-            -1,
-        ));
+        zbus::block_on(daemon.file_notify(NotifyCall {
+            app_name: "Chat".to_owned(),
+            summary: "Hello".to_owned(),
+            hints: wrapped_hints(&[("x-tuna-thread", Variant::from("room-7"))]),
+            ..Default::default()
+        }));
         let center = daemon.center.lock().unwrap();
         assert_eq!(
             center.history()[0].thread(),
@@ -976,16 +1007,15 @@ mod tests {
             deliver_in: None,
         };
         let notify = |replaces: u32, hints: &[(&str, Variant<'static>)]| {
-            let id = zbus::block_on(daemon.notify(
-                "Chat".into(),
-                replaces,
-                "chat-app".into(),
-                "Sender".into(),
-                "Hello".into(),
-                Vec::new(),
-                wrapped_hints(hints),
-                -1,
-            ));
+            let id = zbus::block_on(daemon.file_notify(NotifyCall {
+                app_name: "Chat".into(),
+                replaces_id: replaces,
+                app_icon: "chat-app".into(),
+                summary: "Sender".into(),
+                body: "Hello".into(),
+                hints: wrapped_hints(hints),
+                ..Default::default()
+            }));
             let center = daemon.center.lock().unwrap();
             let newest = center.history().back().unwrap();
             assert_eq!(newest.id, u64::from(id));
@@ -1340,6 +1370,42 @@ mod tests {
                 "close press clears the banner"
             );
 
+            let _ = daemon.kill();
+        }
+
+        #[test]
+        fn notify_records_dbus_sender_unix_process_id() {
+            let Some((address, mut daemon)) = private_bus() else {
+                eprintln!("SKIP live notification test: no usable dbus-daemon on PATH");
+                return;
+            };
+            let center = shared_center();
+            let Some(bus) = owned_bus(center.clone(), &address) else {
+                let _ = daemon.kill();
+                eprintln!("SKIP live notification test: private bus refused connections");
+                return;
+            };
+            let Some(client) = client_conn(&address) else {
+                let _ = daemon.kill();
+                eprintln!("SKIP live notification test: private bus refused connections");
+                return;
+            };
+            let Some(proxy) = notify_proxy(&client) else {
+                let _ = daemon.kill();
+                panic!("intake proxy builds on a private bus");
+            };
+
+            let id = stub_notify(&proxy, Vec::new());
+            let pid = center
+                .lock()
+                .expect("center lock")
+                .history()
+                .iter()
+                .find(|n| n.id == u64::from(id))
+                .and_then(|n| n.sender_pid());
+            assert_eq!(pid, Some(std::process::id()));
+
+            let _ = bus;
             let _ = daemon.kill();
         }
 
