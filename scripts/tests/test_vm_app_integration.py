@@ -5190,11 +5190,42 @@ class CloudDriveGuest:
         self.mounted = False
         self.nautilus_open = False
         self.location = 'file:///home/tuna-test/Nextcloud'
+        self.search_texts = []
+        self._input_mode = None
+        self._typed = ''
         self.requests = []
 
     def keys(self, *codes):
         for code in codes:
             self.keys_sent.append((code, True))
+        if codes == ('ctrl', 'l'):
+            self._input_mode = 'location'
+            self._typed = ''
+        elif codes == ('ctrl', 'f'):
+            self._input_mode = 'search'
+            self._typed = ''
+        elif codes == ('ctrl', 'a'):
+            self._typed = ''
+        elif codes == ('ret',):
+            if self._input_mode == 'location':
+                if self._typed == '/home/tuna-test/Nextcloud/docs' and self.fault != 'docs navigation failed':
+                    self.location = 'file:///home/tuna-test/Nextcloud/docs'
+                elif (self._typed in ('/home/tuna-test/Nextcloud', '/home/tuna-test/Nextcloud/')
+                      and self.fault != 'back navigation failed'):
+                    self.location = 'file:///home/tuna-test/Nextcloud'
+            self._input_mode = None
+        elif codes == ('esc',):
+            self._input_mode = None
+        elif self._input_mode in ('location', 'search'):
+            if codes == ('spc',):
+                self._typed += ' '
+            elif len(codes) == 2 and codes[0] == 'shift' and len(codes[1]) == 1:
+                self._typed += codes[1].upper()
+            elif len(codes) == 1:
+                self._typed += {'slash': '/', 'minus': '-', 'dot': '.'}.get(codes[0], codes[0])
+            if self._input_mode == 'search' and self._typed == 'readme' and self.fault != 'missing search':
+                self.location = 'x-nautilus-search://0/'
+                self.search_texts = ['readme']
 
     def cmd(self, command, **arguments):
         assert command == 'input-send-event', command
@@ -5228,7 +5259,7 @@ class CloudDriveGuest:
                 'fusermount3': None if self.fault == 'missing fuse3' else '/usr/bin/fusermount3',
                 'dev_fuse': self.fault != 'missing dev fuse',
                 'nautilus': '/usr/bin/nautilus',
-                'goa_owner': None,
+                'goa_owner': ':1.12',
                 'thumbnailers': [{'file': 'glycin-image.thumbnailer', 'exec': '/usr/bin/glycin-thumbnailer'}],
                 'localsearch_units': [],
             }
@@ -5241,6 +5272,10 @@ class CloudDriveGuest:
             ]
             if self.fault == 'get on mount':
                 self.requests.append({'method': 'GET', 'path': 'readme.txt', 'status': 200})
+            exec_start = ('{ path=/usr/bin/tuna-clouddrive ; argv[]=/usr/bin/tuna-clouddrive ; }'
+                          if self.fault == 'dropin no placeholders' else
+                          '{ path=/usr/bin/tuna-clouddrive ; argv[]=/usr/bin/tuna-clouddrive --placeholders ; }')
+            no_new_privs = 'yes' if self.fault == 'dropin still hardened' else 'no'
             return {
                 'drive_dir': '/home/tuna-test/Nextcloud',
                 'active': 'failed' if self.fault == 'service failed' else 'active',
@@ -5250,7 +5285,16 @@ class CloudDriveGuest:
                 'mount_requests': list(self.requests),
                 'content_files': ['readme.txt'] if self.fault == 'get on mount' else [],
                 'thumbnails_before': [],
-                'service_show': {'NoNewPrivileges': 'no', 'LockPersonality': 'no', 'RestrictRealtime': 'no'},
+                'service_show': {
+                    'ExecStart': exec_start,
+                    'NoNewPrivileges': no_new_privs,
+                    'LockPersonality': 'no',
+                    'RestrictRealtime': 'no',
+                },
+                'standin': {'pid': 4242, 'ready': True, 'bus_acquired': True, 'port': 41234},
+                'goa_owner': None if self.fault == 'standin not goa owner' else ':1.55',
+                'goa_owner_pid': 9999 if self.fault == 'standin not goa owner' else 4242,
+                'prior_goa_stopped': True,
             }
         if action == 'app-clouddrive-browse':
             if self.fault != 'nautilus did not open':
@@ -5258,27 +5302,35 @@ class CloudDriveGuest:
                 return {
                     'windows': [99],
                     'locations': [self.location],
+                    'search_texts': list(self.search_texts),
                     'focused': 99,
-                    'scene': {'focused': 99, 'windows': [{'id': 99, 'app_id': 'org.gnome.Nautilus'}]},
+                    'drive_dir': '/home/tuna-test/Nextcloud',
+                    'real_drive': '/home/tuna-test/Nextcloud',
                 }
-            return {'windows': [], 'locations': [], 'focused': None, 'scene': {'focused': None, 'windows': []}}
+            return {'windows': [], 'locations': [], 'search_texts': [], 'focused': None}
         if action == 'app-clouddrive-nautilus':
             return {
                 'windows': [99] if self.nautilus_open else [],
                 'locations': [self.location] if self.nautilus_open else [],
+                'search_texts': list(self.search_texts) if self.nautilus_open else [],
+                'focused': 99 if self.nautilus_open else None,
             }
         if action == 'app-clouddrive-observe':
             mount_count = len(self.requests)
             if self.fault == 'browse downloaded all':
                 for rel in self.SAMPLE_PATHS:
                     self.requests.append({'method': 'GET', 'path': rel, 'status': 200})
+            elif self.fault == 'browse downloaded one':
+                self.requests.append({'method': 'GET', 'path': 'picture.png', 'status': 200})
             elif self.fault == 'target already downloaded':
                 self.requests.append({'method': 'GET', 'path': self.TARGET_PATH, 'status': 200})
             else:
                 self.requests.append({'method': 'PROPFIND', 'path': '', 'status': 207})
             downloaded = [r['path'] for r in self.requests if r['method'] == 'GET' and r['status'] == 200]
+            saw_drive = (self.fault != 'nautilus did not open' and self.nautilus_open
+                         and ('Nextcloud' in self.location or self.location.startswith('x-nautilus-search://')))
             return {
-                'nautilus_saw_drive': self.fault != 'nautilus did not open',
+                'nautilus_saw_drive': saw_drive,
                 'requests': list(self.requests),
                 'browse_requests': list(self.requests[mount_count:]),
                 'content_files': sorted(set(downloaded)),
@@ -5286,6 +5338,7 @@ class CloudDriveGuest:
                 'thumbnailers': [{'file': 'glycin-image.thumbnailer', 'exec': '/usr/bin/glycin-thumbnailer'}],
                 'localsearch': {'units': [], 'processes': [], 'nomedia_present': True},
                 'locations': [self.location] if self.nautilus_open else [],
+                'search_texts': list(self.search_texts) if self.nautilus_open else [],
                 'windows': [99] if self.nautilus_open else [],
                 'seen_processes': [{'comm': 'nautilus', 'exe': '/usr/bin/nautilus'}],
                 'open_fds_on_mount': [],
@@ -5318,6 +5371,9 @@ class CloudDriveGuest:
                 'nautilus_windows': [],
                 'standin_alive': False,
                 'unit_restored': True,
+                'prior_goa_stopped': True,
+                'goa_owner': None if self.fault == 'cleanup goa missing' else ':1.88',
+                'goa_pid': None if self.fault == 'cleanup goa missing' else 8888,
             }
         raise AssertionError(action)
 
@@ -5341,12 +5397,17 @@ class CloudDriveMount(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertTrue(guest.cleaned)
         self.assertEqual(evidence['defaults']['is_active'], 'inactive')
+        self.assertEqual(evidence['defaults']['goa_owner'], ':1.12')
         self.assertEqual(evidence['start']['mount_type'], 'fuse.tuna-clouddrive')
+        self.assertEqual(evidence['docs_nautilus']['locations'], ['file:///home/tuna-test/Nextcloud/docs'])
+        self.assertEqual(evidence['back_nautilus']['locations'], ['file:///home/tuna-test/Nextcloud'])
+        self.assertEqual(evidence['observed']['locations'], ['x-nautilus-search://0/'])
         self.assertIn('clouddrive-nautilus.png', guest.frames)
         self.assertIn('clouddrive-nautilus-search.png', guest.frames)
         self.assertIn('observed', evidence)
         self.assertEqual(evidence['read']['path'], 'unread.txt')
         self.assertFalse(evidence['cleanup']['mounted'])
+        self.assertEqual(evidence['cleanup']['goa_owner'], ':1.88')
         # Uppercase 'N' in Nextcloud must be sent with shift, never raw 'N'.
         self.assertNotIn(('N', True), guest.keys_sent)
         self.assertIn(('shift', True), guest.keys_sent)
@@ -5361,12 +5422,20 @@ class CloudDriveMount(unittest.TestCase):
                 ('missing dev fuse', '/dev/fuse'),
                 ('get on mount', 'GET'),
                 ('not fuse mount', 'fuse.tuna-clouddrive'),
+                ('dropin no placeholders', '--placeholders'),
+                ('dropin still hardened', 'NoNewPrivileges=no'),
+                ('standin not goa owner', 'OnlineAccounts'),
                 ('nautilus did not open', 'Nautilus'),
-                ('browse downloaded all', 'every online-only file'),
-                ('target already downloaded', 'unread.txt'),
+                ('docs navigation failed', 'docs'),
+                ('back navigation failed', 'Nextcloud'),
+                ('missing search', 'search'),
+                ('browse downloaded all', 'GET'),
+                ('browse downloaded one', 'GET'),
+                ('target already downloaded', 'GET'),
                 ('read wrong content', 'sha256'),
                 ('read no get', 'GET'),
-                ('cleanup leftover', 'still mounted')):
+                ('cleanup leftover', 'still mounted'),
+                ('cleanup goa missing', 'OnlineAccounts')):
             with self.subTest(fault=fault):
                 failures, evidence, guest = self.play(fault)
                 self.assertTrue(failures, fault)
@@ -5475,6 +5544,7 @@ class CloudDriveMount(unittest.TestCase):
         fake_gio.BusType.SESSION = 2
         fake_gio.BusNameOwnerFlags.ALLOW_REPLACEMENT = 1
         fake_gio.BusNameOwnerFlags.REPLACE = 2
+        fake_gio.BusNameOwnerFlags.DO_NOT_QUEUE = 4
         fake_gio.DBusNodeInfo.new_for_xml.side_effect = lambda xml: mock.Mock(
             interfaces=[mock.Mock(name=m) for m in re.findall(r'<interface name="([^"]+)"', xml)]
         )
@@ -5490,6 +5560,10 @@ class CloudDriveMount(unittest.TestCase):
             probe['RUNTIME'] = Path(runtime)
             probe['clouddrive_standin_worker'](key)
             state = json.loads((Path(runtime) / f'tuna-vm-clouddrive-{key}.json').read_text())
+
+            flags = fake_gio.bus_own_name.call_args[0][2]
+            self.assertTrue(flags & fake_gio.BusNameOwnerFlags.DO_NOT_QUEUE)
+            self.assertTrue(flags & fake_gio.BusNameOwnerFlags.REPLACE)
 
             self.assertTrue(state['ready'])
             self.assertTrue(state['bus_acquired'])
@@ -5528,6 +5602,183 @@ class CloudDriveMount(unittest.TestCase):
         install = layer.split('pacman -Syu --needed --noconfirm qemu-guest-agent', 1)[1].split('&&', 1)[0].split()
         self.assertIn('fuse3', install)
         self.assertIn('COPY packaging/marlin/vm-lane/tuna-vm-app-integration /usr/libexec/tuna-vm-app-integration', layer)
+
+    def test_guest_goa_bus_owner_uses_dbus_get_name_owner(self):
+        probe = CaptureLock.probe(self)
+        calls = []
+
+        def fake_as_user(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('busctl', '--user') and args[2] == 'get-name-owner':
+                raise AssertionError('busctl has no get-name-owner verb')
+            if args == (
+                'busctl', '--user', 'call',
+                'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                'GetNameOwner', 's', 'org.gnome.OnlineAccounts',
+            ):
+                return mock.Mock(returncode=0, stdout='s ":1.42"\n')
+            raise AssertionError(f'unexpected command: {args}')
+
+        probe['as_user'] = fake_as_user
+        self.assertEqual(probe['_goa_bus_owner'](), ':1.42')
+        self.assertEqual(len(calls), 1)
+
+        probe['as_user'] = lambda *args, **kwargs: mock.Mock(returncode=1, stdout='')
+        self.assertIsNone(probe['_goa_bus_owner']())
+
+    def test_guest_clouddrive_browse_requires_nextcloud_location_not_window_count(self):
+        probe = CaptureLock.probe(self)
+        states = iter([
+            {'windows': [99], 'locations': ['file:///home/tuna-test'], 'focused': 99},
+            {'windows': [99], 'locations': ['file:///home/tuna-test/Nextcloud'], 'focused': 99},
+        ])
+        probe['OWNER'] = mock.Mock(pw_dir='/home/tuna-test')
+        probe['spawn_user'] = lambda *args, **kwargs: None
+        probe['_nautilus_state'] = lambda: next(states)
+        seen = []
+
+        def fake_wait(predicate, timeout, message):
+            while True:
+                val = predicate()
+                seen.append(val)
+                if val:
+                    return val
+
+        probe['wait_for'] = fake_wait
+        result = probe['clouddrive_browse']('0' * 16)
+        self.assertEqual(len(seen), 2)
+        self.assertIsNone(seen[0])
+        self.assertEqual(result['locations'], ['file:///home/tuna-test/Nextcloud'])
+
+    def test_guest_clouddrive_start_stops_goa_daemon_and_verifies_standin_owner(self):
+        probe = CaptureLock.probe(self)
+        key = '0' * 16
+        with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as home:
+            runtime_path = Path(runtime)
+            home_path = Path(home)
+            example = runtime_path / 'placeholders.conf'
+            example.write_text('[Service]\nExecStart=\nExecStart=/usr/bin/tuna-clouddrive --placeholders\n')
+            probe['RUNTIME'] = runtime_path
+            probe['OWNER'] = mock.Mock(pw_dir=str(home_path), pw_uid=os.getuid())
+            probe['CLOUDDRIVE_SYSTEM_PATHS'] = {'unit': runtime_path / 'u.service', 'example': example}
+
+            state = {'goa': 'daemon', 'standin_pid': 4242, 'killed': []}
+
+            def fake_as_user(*args, **kwargs):
+                if args == ('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                            'org.freedesktop.DBus', 'GetNameOwner', 's', 'org.gnome.OnlineAccounts'):
+                    if state['goa'] == 'daemon':
+                        return mock.Mock(returncode=0, stdout='s ":1.12"\n')
+                    if state['goa'] == 'standin':
+                        return mock.Mock(returncode=0, stdout='s ":1.55"\n')
+                    return mock.Mock(returncode=1, stdout='')
+                if args[:6] == ('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                'org.freedesktop.DBus') and args[6] == 'GetConnectionUnixProcessID':
+                    pid = 1111 if args[8] == ':1.12' else state['standin_pid']
+                    return mock.Mock(returncode=0, stdout=f'u {pid}\n')
+                if args[:3] == ('systemctl', '--user', 'show'):
+                    return mock.Mock(returncode=0, stdout=(
+                        'ExecStart={ path=/usr/bin/tuna-clouddrive ; argv[]=/usr/bin/tuna-clouddrive --placeholders ; }\n'
+                        'NoNewPrivileges=no\nLockPersonality=no\nRestrictRealtime=no\n'
+                    ))
+                if args == ('systemctl', '--user', 'is-active', 'tuna-clouddrive.service'):
+                    return mock.Mock(returncode=0, stdout='active\n')
+                if args[:2] == ('ls', '-1A'):
+                    if args[2].endswith('/docs'):
+                        return mock.Mock(returncode=0, stdout='subfile.txt\n')
+                    return mock.Mock(returncode=0, stdout='.nomedia\ndiagram.svg\ndocs\npicture.png\nreadme.txt\nunread.txt\n')
+                return mock.Mock(returncode=0, stdout='')
+
+            def fake_spawn(*args, **kwargs):
+                state['goa'] = 'standin'
+                state_file = runtime_path / f'tuna-vm-clouddrive-{key}.json'
+                state_file.write_text(json.dumps({
+                    'pid': state['standin_pid'], 'ready': True, 'bus_acquired': True, 'port': 41234,
+                }))
+                os.chmod(state_file, 0o600)
+
+            def fake_kill(pid, sig):
+                state['killed'].append((pid, sig))
+                state['goa'] = None
+
+            orig_readlink = os.readlink
+            orig_read_text = Path.read_text
+
+            def fake_readlink(path):
+                if str(path) == '/proc/1111/exe':
+                    return '/usr/lib/goa-daemon'
+                return orig_readlink(path)
+
+            def fake_read_text(path_obj, *args, **kwargs):
+                if str(path_obj) == '/proc/1/mountinfo':
+                    return f'40 36 0:35 / {home_path}/Nextcloud rw - fuse.tuna-clouddrive tuna-clouddrive rw\n'
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            probe['as_user'] = fake_as_user
+            probe['spawn_user'] = fake_spawn
+            probe['time'] = Clock()
+            with mock.patch('os.kill', side_effect=fake_kill), \
+                    mock.patch('os.readlink', side_effect=fake_readlink), \
+                    mock.patch.object(Path, 'read_text', fake_read_text):
+                res = probe['clouddrive_start'](key)
+            self.assertEqual(state['killed'], [(1111, signal.SIGTERM)])
+            self.assertTrue(res['prior_goa_stopped'])
+            self.assertEqual(res['goa_owner'], ':1.55')
+            self.assertEqual(res['goa_owner_pid'], 4242)
+
+    def test_guest_clouddrive_cleanup_restores_stopped_goa_daemon(self):
+        probe = CaptureLock.probe(self)
+        key = '0' * 16
+        with tempfile.TemporaryDirectory() as runtime, tempfile.TemporaryDirectory() as home:
+            runtime_path = Path(runtime)
+            home_path = Path(home)
+            (runtime_path / f'tuna-vm-clouddrive-meta-{key}.json').write_text(
+                json.dumps({'prior_goa_stopped': True}))
+            probe['RUNTIME'] = runtime_path
+            probe['OWNER'] = mock.Mock(pw_dir=str(home_path), pw_uid=os.getuid())
+            probe['media_files_close'] = lambda: None
+            probe['_clouddrive_standin_pids'] = lambda _k: []
+            probe['scene'] = lambda: {'windows': []}
+            state = {'owner': None, 'activated': False}
+
+            def fake_as_user(*args, **kwargs):
+                if args == ('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                            'org.freedesktop.DBus', 'StartServiceByName', 'su', 'org.gnome.OnlineAccounts', '0'):
+                    state['activated'] = True
+                    state['owner'] = ':1.88'
+                    return mock.Mock(returncode=0, stdout='u 1\n')
+                if args == ('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                            'org.freedesktop.DBus', 'GetNameOwner', 's', 'org.gnome.OnlineAccounts'):
+                    if state['owner']:
+                        return mock.Mock(returncode=0, stdout=f's "{state["owner"]}"\n')
+                    return mock.Mock(returncode=1, stdout='')
+                if args[:7] == ('busctl', '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                'org.freedesktop.DBus', 'GetConnectionUnixProcessID'):
+                    return mock.Mock(returncode=0, stdout='u 8888\n')
+                if args[:3] == ('systemctl', '--user', 'cat'):
+                    return mock.Mock(returncode=0, stdout=(
+                        'ExecStart=/usr/bin/tuna-clouddrive\n'
+                        'NoNewPrivileges=yes\nLockPersonality=yes\nRestrictRealtime=yes\n'
+                    ))
+                if args[:3] == ('systemctl', '--user', 'is-active'):
+                    return mock.Mock(returncode=3, stdout='inactive\n')
+                return mock.Mock(returncode=0, stdout='')
+
+            orig_read_text = Path.read_text
+
+            def fake_read_text(path_obj, *args, **kwargs):
+                if str(path_obj) == '/proc/1/mountinfo':
+                    return '36 1 8:1 / / rw - ext4 /dev/sda1 rw\n'
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            probe['as_user'] = fake_as_user
+            with mock.patch.object(Path, 'read_text', fake_read_text):
+                res = probe['clouddrive_cleanup'](key)
+            self.assertTrue(state['activated'])
+            self.assertTrue(res['prior_goa_stopped'])
+            self.assertEqual(res['goa_owner'], ':1.88')
+            self.assertEqual(res['goa_pid'], 8888)
+            self.assertFalse((runtime_path / f'tuna-vm-clouddrive-meta-{key}.json').exists())
 
 
 if __name__ == '__main__':

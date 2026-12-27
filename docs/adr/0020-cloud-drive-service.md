@@ -1572,19 +1572,20 @@ open call, not a file on disk.
    above).
 2. Done: a file watch that wakes the timer, so that a local change syncs soon
    (When a sync runs, above).
-3. Done: placeholders on disk, and the document portal. Sub-slices 3a-1 to
-   3g-2b under [Placeholders on disk](#placeholders-on-disk) are implemented.
+3. Placeholders on disk, and the document portal. Sub-slices 3a-1 to 3g-2a
+   under [Placeholders on disk](#placeholders-on-disk) are done; 3g-2b's
+   `V-CLOUDDRIVE-MOUNT` gate is added, not yet run in `marlin-vm-integration`.
    The service mounts drive folders only with `--placeholders` (the packaged
    unit is unchanged; runtime VM observations in `3g-2b` remain *unverified*
    until CI's `marlin-vm-integration` run records them).
-4. Emblems and conflict notifications in Files (next).
+4. Emblems and conflict notifications in Files.
 5. OneDrive and Google Drive. rclone is still the candidate, and its open
    questions below come first.
 
 ## Placeholders on disk
 
 **Decided; sub-slices 3a-1, 3a-2a, 3a-2b, 3b, 3c, 3d-1, 3d-2a,
-3d-2b-1, 3d-2b-2a, 3d-2b-2b, 3e-1, 3e-2a, 3e-2b, 3f, 3g-1, 3g-2a and 3g-2b are implemented.** This is the design
+3d-2b-1, 3d-2b-2a, 3d-2b-2b, 3e-1, 3e-2a, 3e-2b, 3f, 3g-1 and 3g-2a are implemented, and 3g-2b's VM gate is added (not yet run).** This is the design
 of next slice 3. Of what follows, only the public root and content folder apart,
 size and time in listings, the catalogue and its file, a mount of them
 ([`mount`](../../crates/clouddrive/src/mount.rs)), what keeps programs from
@@ -2173,21 +2174,26 @@ the evidence.
   describe. The mock server answers each connection on a thread of its own,
   so that a held download stops no other request, and holds a `GET` for 180
   seconds at most.
-- 3g-2b (done, `V-CLOUDDRIVE-MOUNT`, `scripts/lib/vm_app_integration.py` and
-  `packaging/marlin/vm-lane/tuna-vm-app-integration`): in the booted stock
+- 3g-2b (gate added, not yet run; `V-CLOUDDRIVE-MOUNT`, `scripts/lib/vm_app_integration.py`
+  and `packaging/marlin/vm-lane/tuna-vm-app-integration`): for the booted stock
   Marlin session (`marlin-vm-integration`), checks that
   `tuna-clouddrive.service` is inactive by default with its hardened shipped
   unit and `/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf`,
-  copies that example drop-in, runs `systemctl --user daemon-reload`, starts
-  the GOA/WebDAV stand-in and `tuna-clouddrive.service`, verifies
-  `~/Nextcloud` mounts via `fusermount3` without downloading online-only files
-  on mount, opens `~/Nextcloud` in real Nautilus, triggers directory listing and
-  Files search while recording what Files, thumbnailers, LocalSearch and the
-  WebDAV stand-in access in `app-integration/clouddrive-mount.json`, verifies
-  listing/browsing alone does not download every online-only file while opening
-  `unread.txt` downloads and reads its expected content, and cleans up
-  afterwards. Runtime VM observations are *unverified* until CI's
-  `marlin-vm-integration` run records them.
+  copies that example drop-in, runs `systemctl --user daemon-reload`, verifies
+  `systemctl --user show` reports `NoNewPrivileges=no`, `LockPersonality=no`,
+  `RestrictRealtime=no` and `--placeholders` in `ExecStart`, stops any
+  running `goa-daemon`, starts the GOA/WebDAV stand-in (verifying it owns
+  `org.gnome.OnlineAccounts`) and `tuna-clouddrive.service`, verifies
+  `~/Nextcloud` mounts via `fusermount3` with `.nomedia` and zero `GET`s on
+  mount, opens `~/Nextcloud` in real Nautilus, navigates via `Ctrl+L` to
+  `docs/` and back, triggers Files search (`Ctrl+F`) while asserting zero
+  `GET` requests and an empty content folder and only recording thumbnailers,
+  LocalSearch units/processes, open FDs on the mount and journal lines in
+  `app-integration/clouddrive-mount.json`, verifies opening `unread.txt`
+  downloads and reads its expected content, and cleans up afterwards
+  (including restoring `goa-daemon` via D-Bus activation if stopped). The gate
+  has not yet run in `marlin-vm-integration`, and thumbnailers and LocalSearch
+  are only recorded, not asserted.
 
 ### Crate, runtime and packages
 
@@ -2247,7 +2253,7 @@ container pods of `desktop-proofs` have no `/dev/fuse`.
 | 3f (done) | Packages' `fuse3`, the example drop-in, the notification of a failed mount | `the_drop_in_turns_placeholders_on`, `a_failed_mount_keeps_the_real_folder`, `a_mounted_folder_that_cannot_be_mounted_again_is_told_once` | `G-CLOUDDRIVE-MOUNT-DEB` |
 | 3g-1 (done) | The Flatpak half of the VM test above: a sandboxed app chooses, reads and saves in a mounted drive through the portals, across a restart, and offline | `tuna-clouddrive-flatpak-proof`, with the helper tests in `scripts/tests/test_clouddrive_flatpak_proof.py` | `G-CLOUDDRIVE-MOUNT-FLATPAK` |
 | 3g-2a (done) | A `--filesystem=home` app, already running, across a kill and restart of the service; the chooser and the document portal during a held download | `tuna-clouddrive-flatpak-proof`, with the helper tests in `scripts/tests/test_clouddrive_flatpak_proof.py`, `a_held_download_stalls_no_other_request` and the examples' unit tests | `G-CLOUDDRIVE-MOUNT-FLATPAK-LIVE` |
-| 3g-2b (done) | What Files, thumbnailers and LocalSearch open in a mounted drive, in a stock session with the packaged service and the example drop-in (runtime VM observations *unverified* until CI runs `marlin-vm-integration`) | `scripts/lib/vm_app_integration.py`, `packaging/marlin/vm-lane/tuna-vm-app-integration`, and unit tests in `scripts/tests/test_vm_app_integration.py` | `V-CLOUDDRIVE-MOUNT` |
+| 3g-2b (gate added, not yet run) | What Files, thumbnailers and LocalSearch open in a mounted drive, in a stock session with the packaged service and the example drop-in (asserts the unit, drop-in, FUSE mount, Nautilus navigation/search with zero `GET`s, explicit read and cleanup; only records thumbnailers and LocalSearch; not yet run in `marlin-vm-integration`) | `scripts/lib/vm_app_integration.py`, `packaging/marlin/vm-lane/tuna-vm-app-integration`, and unit tests in `scripts/tests/test_vm_app_integration.py` | `V-CLOUDDRIVE-MOUNT` |
 
 With the option, an existing real folder is entered, and a mounted one is moved
 back when its account is disabled, removed or has no drive (3e-2b). If a move or

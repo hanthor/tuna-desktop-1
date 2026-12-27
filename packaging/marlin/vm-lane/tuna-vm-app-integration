@@ -2638,6 +2638,10 @@ def clouddrive_state_path(key):
     return RUNTIME / f"tuna-vm-clouddrive-{key}.json"
 
 
+def clouddrive_meta_path(key):
+    return RUNTIME / f"tuna-vm-clouddrive-meta-{key}.json"
+
+
 def clouddrive_requests_path(key):
     return RUNTIME / f"tuna-vm-clouddrive-{key}.requests.jsonl"
 
@@ -2932,6 +2936,8 @@ def clouddrive_standin_worker(key):
         publish()
 
     def on_name_lost(_conn, _name):
+        if not state["ready"]:
+            state["error"] = "name_lost"
         state["bus_acquired"] = False
         publish()
         loop.quit()
@@ -2939,7 +2945,9 @@ def clouddrive_standin_worker(key):
     owner_id = Gio.bus_own_name(
         Gio.BusType.SESSION,
         "org.gnome.OnlineAccounts",
-        Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+        (Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT
+         | Gio.BusNameOwnerFlags.REPLACE
+         | Gio.BusNameOwnerFlags.DO_NOT_QUEUE),
         on_bus_acquired,
         on_name_acquired,
         on_name_lost,
@@ -3014,18 +3022,88 @@ def _clouddrive_standin_pids(key):
 
 
 def _goa_bus_owner():
-    res = as_user("busctl", "--user", "get-name-owner", "org.gnome.OnlineAccounts", check=False)
+    res = as_user(
+        "busctl", "--user", "call",
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "GetNameOwner", "s", "org.gnome.OnlineAccounts",
+        check=False,
+    )
     if res.returncode != 0:
         return None
     parts = res.stdout.strip().split()
-    return parts[-1].strip('"') if parts else None
+    return parts[-1].strip('"') if len(parts) >= 2 and parts[0] == "s" else None
+
+
+def _bus_owner_pid(owner):
+    if not owner:
+        return None
+    pid_out = as_user(
+        "busctl", "--user", "call",
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "GetConnectionUnixProcessID", "s", owner,
+        check=False,
+    )
+    if pid_out.returncode != 0:
+        return None
+    parts = pid_out.stdout.strip().split()
+    return int(parts[-1]) if len(parts) >= 2 and parts[0] == "u" else None
+
+
+def user_clouddrive_nautilus():
+    """Session user: open Nautilus locations and visible editable text entries."""
+    state = user_media_state("")
+    search_texts = []
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi, GLib
+        Atspi.set_timeout(1000, 1000)
+        desktop = Atspi.get_desktop(0)
+        deadline = time.monotonic() + 3.0
+        nautilus_pids = set(ime_pids(lambda proc: pathlib.Path(os.readlink(proc / "exe")).name == "nautilus"))
+        apps = [desktop.get_child_at_index(i) for i in range(min(desktop.get_child_count(), 64))]
+        pending = [
+            (a, 0) for a in apps
+            if a is not None and (
+                a.get_process_id() in nautilus_pids
+                or (a.get_name() or "").lower() in ("nautilus", "org.gnome.nautilus", "files")
+            )
+        ]
+        visited = 0
+        while pending and visited < 1000 and time.monotonic() < deadline:
+            node, depth = pending.pop()
+            visited += 1
+            try:
+                states = node.get_state_set()
+                if depth and not states.contains(Atspi.StateType.SHOWING):
+                    continue
+                role = node.get_role()
+                if role in (Atspi.Role.TEXT, Atspi.Role.ENTRY) and states.contains(Atspi.StateType.EDITABLE):
+                    iface = node.get_text_iface()
+                    count = Atspi.Text.get_character_count(iface)
+                    if isinstance(count, int) and 0 < count <= 256:
+                        text = Atspi.Text.get_text(iface, 0, count)
+                        if text:
+                            search_texts.append(text)
+                children = [node.get_child_at_index(i) for i in range(min(node.get_child_count(), 256))]
+            except GLib.Error:
+                continue
+            pending.extend((c, depth + 1) for c in children if c is not None)
+    except Exception:
+        pass
+    return {"locations": state["locations"], "search_texts": search_texts}
 
 
 def _nautilus_state():
     current = scene()
     windows = [w["id"] for w in current.get("windows") or () if w.get("app_id") == FILES_APP]
-    user = user_json("user-media-state", "")
-    return {"windows": windows, "locations": user["locations"], "focused": current.get("focused")}
+    user = user_json("user-clouddrive-nautilus", "")
+    return {
+        "windows": windows,
+        "locations": user["locations"],
+        "search_texts": user.get("search_texts", []),
+        "focused": current.get("focused"),
+    }
 
 
 def user_clouddrive_read(relpath):
@@ -3081,21 +3159,40 @@ def clouddrive_start(key):
     prior_goa_stopped = False
     owner = _goa_bus_owner()
     if owner:
-        pid_out = as_user("busctl", "--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                          "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", owner, check=False)
-        if pid_out.returncode == 0:
-            pid = int(pid_out.stdout.strip().split()[-1])
+        pid = _bus_owner_pid(owner)
+        if pid is not None:
             exe = os.readlink(f"/proc/{pid}/exe")
             if "goa-daemon" in pathlib.Path(exe).name:
                 os.kill(pid, signal.SIGTERM)
                 wait_for(lambda: _goa_bus_owner() is None, 10, "existing goa-daemon did not exit")
                 prior_goa_stopped = True
 
+    meta_path = clouddrive_meta_path(key)
+    meta_tmp = meta_path.with_suffix(".tmp")
+    fd = os.open(meta_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"prior_goa_stopped": prior_goa_stopped}, stream)
+    meta_tmp.replace(meta_path)
+
     spawn_user(sys.executable, __file__, "--clouddrive-standin", key)
-    standin = wait_for(
-        lambda: (lambda s: s if s.get("ready") and s.get("bus_acquired") else None)(
-            owned_json(clouddrive_state_path(key))) if clouddrive_state_path(key).exists() else None,
-        20, "GOA/WebDAV stand-in never acquired org.gnome.OnlineAccounts")
+
+    def standin_ready():
+        state_path = clouddrive_state_path(key)
+        if not state_path.exists():
+            return None
+        s = owned_json(state_path)
+        if s.get("error"):
+            raise RuntimeError(f"GOA/WebDAV stand-in failed: {s['error']}")
+        return s if s.get("ready") and s.get("bus_acquired") else None
+
+    standin = wait_for(standin_ready, 20, "GOA/WebDAV stand-in never acquired org.gnome.OnlineAccounts")
+    goa_owner = _goa_bus_owner()
+    goa_owner_pid = _bus_owner_pid(goa_owner)
+    if not goa_owner or goa_owner_pid != standin.get("pid"):
+        raise RuntimeError(
+            f"org.gnome.OnlineAccounts owner is {goa_owner!r} (pid {goa_owner_pid}), "
+            f"expected stand-in pid {standin.get('pid')}"
+        )
 
     as_user("systemctl", "--user", "start", CLOUDDRIVE_SERVICE, timeout=30)
     drive = _clouddrive_dir()
@@ -3134,6 +3231,8 @@ def clouddrive_start(key):
         "thumbnails_before": _clouddrive_thumbnails(),
         "service_show": service_show,
         "standin": standin,
+        "goa_owner": goa_owner,
+        "goa_owner_pid": goa_owner_pid,
         "prior_goa_stopped": prior_goa_stopped,
     }
 
@@ -3142,12 +3241,13 @@ def clouddrive_browse(key):
     nonce(key)
     drive = _clouddrive_dir()
     real_drive = os.path.realpath(drive)
+    drive_uris = {drive.as_uri().rstrip("/"), pathlib.Path(real_drive).as_uri().rstrip("/")}
     spawn_user("nautilus", str(drive), extra=("GDK_BACKEND=wayland",))
 
     def ready():
         state = _nautilus_state()
-        saw_loc = any(loc.rstrip("/").endswith("/Nextcloud") for loc in state["locations"])
-        if state["windows"] and state["focused"] in state["windows"] and (saw_loc or len(state["windows"]) == 1):
+        saw_loc = any(loc.rstrip("/") in drive_uris for loc in state["locations"])
+        if state["windows"] and state["focused"] in state["windows"] and saw_loc:
             return state
         return None
 
@@ -3178,7 +3278,7 @@ def clouddrive_observe(key, seconds_arg, mount_count_arg):
                     seen_procs[(comm, exe)] = raw_cmd[:200]
                 for fd_entry in (proc / "fd").iterdir():
                     target = os.readlink(fd_entry)
-                    if any(target.startswith(p) for p in prefixes):
+                    if any(target == p or target.startswith(p + "/") for p in prefixes):
                         open_fds.add((comm, exe, target))
             except OSError:
                 continue
@@ -3194,11 +3294,15 @@ def clouddrive_observe(key, seconds_arg, mount_count_arg):
         ln[:300] for ln in journal_res.stdout.splitlines()
         if any(k in ln.lower() for k in ("clouddrive", "nautilus", "localsearch", "tracker", "glycin", "thumbnail", "fusermount", "nextcloud"))
     ][-60:]
-    saw_drive = bool(nautilus["windows"]) and any("Nextcloud" in loc for loc in nautilus["locations"])
+    saw_drive = bool(nautilus["windows"]) and any(
+        "Nextcloud" in loc or loc.startswith("x-nautilus-search://")
+        for loc in nautilus["locations"]
+    )
     return {
         "nautilus_saw_drive": saw_drive,
         "windows": nautilus["windows"],
         "locations": nautilus["locations"],
+        "search_texts": nautilus.get("search_texts", []),
         "requests": requests,
         "browse_requests": browse_requests,
         "content_files": _clouddrive_content_files(),
@@ -3234,6 +3338,13 @@ def clouddrive_cleanup(key):
     errors = []
     drive = _clouddrive_dir()
     real_drive = os.path.realpath(drive)
+    meta_path = clouddrive_meta_path(key)
+    prior_goa_stopped = False
+    if meta_path.exists():
+        try:
+            prior_goa_stopped = bool(json.loads(meta_path.read_text(encoding="utf-8")).get("prior_goa_stopped"))
+        except (OSError, ValueError) as error:
+            errors.append(f"meta: {error}")
 
     try:
         media_files_close()
@@ -3290,9 +3401,28 @@ def clouddrive_cleanup(key):
                      pathlib.Path(OWNER.pw_dir, ".local/share/tuna-clouddrive"),
                      pathlib.Path(OWNER.pw_dir, ".local/state/tuna-clouddrive")):
             shutil.rmtree(path, ignore_errors=True)
-    for path in (clouddrive_state_path(key), clouddrive_requests_path(key),
-                 clouddrive_state_path(key).with_suffix(".tmp")):
+    for path in (clouddrive_state_path(key), clouddrive_meta_path(key), clouddrive_requests_path(key),
+                 clouddrive_state_path(key).with_suffix(".tmp"),
+                 clouddrive_meta_path(key).with_suffix(".tmp")):
         path.unlink(missing_ok=True)
+
+    if prior_goa_stopped and _goa_bus_owner() is None:
+        act = as_user(
+            "busctl", "--user", "call",
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "StartServiceByName", "su", "org.gnome.OnlineAccounts", "0",
+            check=False, timeout=15,
+        )
+        if act.returncode != 0:
+            errors.append(f"restore goa-daemon: {act.stderr.strip() or f'exit {act.returncode}'}")
+        else:
+            try:
+                wait_for(_goa_bus_owner, 10, "goa-daemon did not re-acquire org.gnome.OnlineAccounts")
+            except RuntimeError as error:
+                errors.append(str(error))
+
+    goa_owner_after = _goa_bus_owner()
+    goa_pid_after = _bus_owner_pid(goa_owner_after)
 
     cat = as_user("systemctl", "--user", "cat", CLOUDDRIVE_SERVICE, check=False)
     directives = dict(unit_directives(cat.stdout)) if cat.returncode == 0 else {}
@@ -3313,6 +3443,9 @@ def clouddrive_cleanup(key):
         "nautilus_windows": [w["id"] for w in scene().get("windows") or () if w.get("app_id") == FILES_APP],
         "standin_alive": bool(_clouddrive_standin_pids(key)),
         "unit_restored": unit_restored,
+        "prior_goa_stopped": prior_goa_stopped,
+        "goa_owner": goa_owner_after,
+        "goa_pid": goa_pid_after,
     }
 
 
@@ -3341,6 +3474,9 @@ def main():
         return
     if len(sys.argv) == 3 and sys.argv[1] == "user-clouddrive-read":
         print(json.dumps(user_clouddrive_read(sys.argv[2])))
+        return
+    if len(sys.argv) == 2 and sys.argv[1] == "user-clouddrive-nautilus":
+        print(json.dumps(user_clouddrive_nautilus()))
         return
     if len(sys.argv) in (2, 3) and sys.argv[1] == "user-ime-engine":
         print(json.dumps(user_ime_engine(*sys.argv[2:])))

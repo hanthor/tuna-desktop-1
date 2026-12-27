@@ -265,22 +265,53 @@ def clouddrive_mount_problems(started):
         problems.append(f"mount/initial sync sent GET requests for online-only files: {gets}")
     if started.get("content_files"):
         problems.append(f"content folder not empty on mount: {started.get('content_files')}")
+    service_show = started.get("service_show") or {}
+    for option in ("NoNewPrivileges", "LockPersonality", "RestrictRealtime"):
+        if service_show.get(option) != "no":
+            problems.append(f"drop-in did not set {option}=no: {service_show.get(option)}")
+    if "--placeholders" not in (service_show.get("ExecStart") or ""):
+        problems.append(f"drop-in did not add --placeholders to ExecStart: {service_show.get('ExecStart')}")
+    standin_pid = (started.get("standin") or {}).get("pid")
+    if not started.get("goa_owner") or not standin_pid or started.get("goa_owner_pid") != standin_pid:
+        problems.append(
+            f"org.gnome.OnlineAccounts not owned by stand-in pid {standin_pid}: "
+            f"owner={started.get('goa_owner')} pid={started.get('goa_owner_pid')}"
+        )
     return problems
 
 
-def clouddrive_browse_problems(observed):
-    """Real Nautilus opened ~/Nextcloud and browsing/searching did not download every file."""
+def clouddrive_browse_problems(observed, *, browse=None, docs=None, back=None,
+                               drive_dir="/home/tuna-test/Nextcloud"):
+    """Real Nautilus opened ~/Nextcloud, navigated docs/ and back, searched, and downloaded nothing."""
     problems = []
+    drive_uri = f"file://{drive_dir.rstrip('/')}"
+    docs_uri = f"{drive_uri}/docs"
+    if browse is not None:
+        if not browse.get("windows") or not any(loc.rstrip("/") == drive_uri for loc in browse.get("locations") or ()):
+            problems.append(f"Nautilus did not open {drive_uri}: {browse.get('locations')}")
+    if docs is not None:
+        if not docs.get("windows") or not any(loc.rstrip("/") == docs_uri for loc in docs.get("locations") or ()):
+            problems.append(f"Nautilus Ctrl+L navigation to docs failed: {docs.get('locations')}")
+    if back is not None:
+        locs = [loc.rstrip("/") for loc in back.get("locations") or ()]
+        if not back.get("windows") or drive_uri not in locs or docs_uri in locs:
+            problems.append(f"Nautilus Ctrl+L navigation back to Nextcloud failed: {back.get('locations')}")
     if not observed.get("nautilus_saw_drive"):
         problems.append("Nautilus did not open and report ~/Nextcloud")
-    get_paths = sorted({
-        r["path"] for r in observed.get("browse_requests") or ()
-        if r.get("method") == "GET" and r.get("status") == 200 and r.get("path")
-    })
-    if set(CLOUDDRIVE_SAMPLES) <= set(get_paths):
-        problems.append(f"listing/browsing downloaded every online-only file: {get_paths}")
-    if CLOUDDRIVE_TARGET in get_paths:
-        problems.append(f"listing/browsing already downloaded {CLOUDDRIVE_TARGET}: {get_paths}")
+    search_loc = any(loc.startswith("x-nautilus-search://") for loc in observed.get("locations") or ())
+    search_entry = any("readme" in t.lower() for t in observed.get("search_texts") or ())
+    if not (search_loc or search_entry):
+        problems.append(
+            f"Nautilus Ctrl+F search did not become active: locations={observed.get('locations')} "
+            f"search_texts={observed.get('search_texts')}"
+        )
+    browse_gets = [r for r in observed.get("browse_requests") or () if r.get("method") == "GET"]
+    if browse_gets:
+        problems.append(f"listing/browsing/search sent GET requests without opening a file: {browse_gets}")
+    if observed.get("content_files"):
+        problems.append(f"content folder not empty after listing/browsing/search: {observed.get('content_files')}")
+    if (observed.get("localsearch") or {}).get("nomedia_present") is False:
+        problems.append(".nomedia missing from ~/Nextcloud during browsing")
     return problems
 
 
@@ -319,6 +350,8 @@ def clouddrive_cleanup_problems(cleaned):
         problems.append("GOA/WebDAV stand-in stayed alive after cleanup")
     if cleaned.get("unit_restored") is False:
         problems.append("tuna-clouddrive.service did not revert to shipped hardening after daemon-reload")
+    if cleaned.get("prior_goa_stopped") and not cleaned.get("goa_owner"):
+        problems.append("org.gnome.OnlineAccounts was left without an owner after stopping goa-daemon")
     return problems
 
 
@@ -3970,6 +4003,14 @@ class Lane:
         self.save("protocol-clients.json", evidence)
         return failures
 
+    def _await_clouddrive_nautilus(self, key, predicate, timeout=10):
+        deadline = time.monotonic() + timeout
+        state = self.app("app-clouddrive-nautilus", key)
+        while not predicate(state) and time.monotonic() < deadline:
+            time.sleep(0.5)
+            state = self.app("app-clouddrive-nautilus", key)
+        return state
+
     def run_clouddrive_mount(self):
         """V-CLOUDDRIVE-MOUNT: stock session packaged unit, example drop-in,
         ~/Nextcloud FUSE mount, real Nautilus browsing/search observation, and
@@ -3987,22 +4028,27 @@ class Lane:
             if not failures:
                 browse = evidence["browse"] = self.app("app-clouddrive-browse", key, timeout=90)
                 self.frame("clouddrive-nautilus.png")
-                drive_dir = browse.get("drive_dir") or "/home/tuna-test/Nextcloud"
+                drive_dir = (browse.get("drive_dir") or "/home/tuna-test/Nextcloud").rstrip("/")
+                drive_uri = f"file://{drive_dir}"
+                docs_uri = f"{drive_uri}/docs"
                 # Navigate to docs/ and back via Ctrl+L, then trigger Files search.
-                time.sleep(1.5)
+                time.sleep(0.5)
                 self.qmp.keys("ctrl", "l")
                 time.sleep(0.4)
                 self.qmp.keys("ctrl", "a")
                 type_path(self.qmp, f"{drive_dir}/docs")
                 self.qmp.keys("ret")
-                time.sleep(1.5)
-                evidence["docs_nautilus"] = self.app("app-clouddrive-nautilus", key)
+                docs_nautilus = evidence["docs_nautilus"] = self._await_clouddrive_nautilus(
+                    key, lambda s: any(loc.rstrip("/") == docs_uri for loc in s.get("locations") or ()))
                 self.qmp.keys("ctrl", "l")
                 time.sleep(0.4)
                 self.qmp.keys("ctrl", "a")
                 type_path(self.qmp, drive_dir)
                 self.qmp.keys("ret")
-                time.sleep(1.5)
+                back_nautilus = evidence["back_nautilus"] = self._await_clouddrive_nautilus(
+                    key,
+                    lambda s: (any(loc.rstrip("/") == drive_uri for loc in s.get("locations") or ())
+                               and not any(loc.rstrip("/") == docs_uri for loc in s.get("locations") or ())))
                 self.qmp.keys("ctrl", "f")
                 time.sleep(0.4)
                 type_path(self.qmp, "readme")
@@ -4011,7 +4057,8 @@ class Lane:
                     "app-clouddrive-observe", key, str(CLOUDDRIVE_OBSERVE_SECONDS), str(mount_count), timeout=60)
                 self.frame("clouddrive-nautilus-search.png")
                 self.qmp.keys("esc")
-                failures.extend(clouddrive_browse_problems(observed))
+                failures.extend(clouddrive_browse_problems(
+                    observed, browse=browse, docs=docs_nautilus, back=back_nautilus, drive_dir=drive_dir))
             if not failures:
                 before_count = len(evidence["observed"].get("requests") or ())
                 read_res = evidence["read"] = self.app("app-clouddrive-read", key, CLOUDDRIVE_TARGET, timeout=60)
@@ -4023,7 +4070,7 @@ class Lane:
                 try:
                     cleaned = evidence["cleanup"] = self.app("app-clouddrive-cleanup", key, timeout=60)
                     failures.extend(clouddrive_cleanup_problems(cleaned))
-                except (AppError, OSError, RuntimeError, ValueError) as error:
+                except (AppError, OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
                     failures.append(f"cleanup: {error}")
             self.save("clouddrive-mount.json", evidence)
         return failures
@@ -5590,7 +5637,7 @@ def run(qmp, connect, out, record, display_bus):
                "; ".join(clouddrive)[:900] if clouddrive else
                "tuna-clouddrive.service is inactive by default with hardened unit and example placeholders.conf; "
                "with the copied drop-in and GOA/WebDAV stand-in ~/Nextcloud mounts via fusermount3 with zero GETs on "
-               "mount, real Nautilus browsing/search is recorded without downloading every online-only file, and "
+               "mount, real Nautilus browsing/search runs without downloading any online-only file, and "
                "explicitly opening unread.txt downloads and reads its expected content "
                "(app-integration/clouddrive-mount.json, clouddrive-nautilus*.png)")
         # After the GTK input gates: it changes the session's global IBus
