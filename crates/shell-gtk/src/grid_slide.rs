@@ -99,6 +99,92 @@ pub fn plan(
     })
 }
 
+/// What a held swipe draws for the app grid at `shown` (`(state - 1).clamp(0, 1)`):
+/// GNOME 51's app display becomes visible above the window picker and
+/// slides up from below the monitor at full opacity (`255`). Under
+/// Reduced Motion (no motion) it fades in place instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeHold {
+    pub visible: bool,
+    pub opacity: f64,
+    pub dy: f64,
+}
+
+/// What a held swipe draws for the app grid `shown` of the way in
+/// (0 window picker, 1 app grid) on a grid `height` tall under `policy`.
+pub fn swipe_hold(shown: f64, height: f64, policy: Motion) -> SwipeHold {
+    let shown = shown.clamp(0.0, 1.0);
+    let visible = shown > 0.0;
+    if policy.allows_motion() {
+        SwipeHold {
+            visible,
+            opacity: 1.0,
+            dy: crate::grid_animation::swipe_slide(shown, height),
+        }
+    } else {
+        SwipeHold {
+            visible,
+            opacity: shown,
+            dy: 0.0,
+        }
+    }
+}
+
+/// How a swipe's release or fade finishes the app grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeSettle {
+    pub slide: bool,
+    pub from_opacity: f64,
+    pub to_opacity: f64,
+    pub from_dy: f64,
+    pub to_dy: f64,
+}
+
+impl SwipeSettle {
+    pub fn at(&self, t: f64) -> (f64, f64) {
+        (
+            lerp(self.from_opacity, self.to_opacity, t),
+            lerp(self.from_dy, self.to_dy, t),
+        )
+    }
+}
+
+/// How a swipe release finishes the app grid (`shown` true: app grid,
+/// false: window picker) from `drawn` (`(opacity, dy)` if visible).
+/// Under full motion the grid slides out-cubic at full opacity (or
+/// finishes any part-fade); without motion it fades in place.
+pub fn swipe_settle(
+    shown: bool,
+    policy: Motion,
+    drawn: Option<(f64, f64)>,
+    height: f64,
+) -> SwipeSettle {
+    if policy.allows_motion() {
+        let (from_opacity, from_dy) = drawn.unwrap_or((1.0, height));
+        let to_opacity = if !shown && from_opacity < 1.0 {
+            0.0
+        } else {
+            1.0
+        };
+        SwipeSettle {
+            slide: true,
+            from_opacity,
+            to_opacity,
+            from_dy,
+            to_dy: if shown { 0.0 } else { height },
+        }
+    } else {
+        let from_opacity = drawn.map_or(0.0, |(opacity, _)| opacity);
+        SwipeSettle {
+            slide: false,
+            from_opacity,
+            to_opacity: if shown { 1.0 } else { 0.0 },
+            from_dy: 0.0,
+            to_dy: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Run {
     from: f64,
@@ -367,5 +453,85 @@ mod tests {
         assert!(!landed);
         assert_eq!(half, slide_at(568.0, 0.0, 125.0, Motion::default()).0);
         assert_eq!(slide_at(568.0, 0.0, 500.0, slow), (0.0, true));
+    }
+
+    /// GNOME 51.2's `app_grid_swipe` (`app-grid-swipe-return`, run
+    /// 52026252748, image
+    /// f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74,
+    /// 1280x800): `app_display` is visible at full opacity (`255`) at
+    /// `held[0]` (`state = 1.2`, `y = 686.3984`) and `held[1]`
+    /// (`state = 1.4`, `y = 572.8008`), and returns to `y = 800.0` at
+    /// full opacity (`255`) over `400 ms` `EASE_OUT_CUBIC`.
+    #[test]
+    fn a_held_app_grid_swipe_and_release_match_the_gnome_51_capture() {
+        let travel = layout_travel();
+        assert_eq!(travel, 568.0);
+        let shown_top = 800.0 - travel;
+        assert_eq!(shown_top, 232.0);
+        let policy = Motion::default();
+        let held = [(1.2, 686.3984_f64, 255.0_f64), (1.4, 572.8008, 255.0)];
+        let mut last = None;
+        for (state, gnome_y, gnome_opacity) in held {
+            let hold = swipe_hold(state - 1.0, travel, policy);
+            assert!(hold.visible, "state {state}");
+            assert!(
+                (hold.opacity * 255.0 - gnome_opacity).abs() <= 1.0,
+                "state {state}: opacity {}, GNOME {gnome_opacity}",
+                hold.opacity * 255.0
+            );
+            let y = shown_top + hold.dy;
+            assert!(
+                (y - gnome_y).abs() <= 0.1,
+                "state {state}: y {y}, GNOME {gnome_y}"
+            );
+            last = Some((hold.opacity, hold.dy));
+        }
+        let release = swipe_settle(false, policy, last, travel);
+        assert!(release.slide);
+        for ms in [0.0, 100.0, 200.0, 300.0, 400.0] {
+            let t = crate::grid_animation::Curve::OutCubic.at(ms / 400.0);
+            let (opacity, _) = release.at(t);
+            assert!(
+                (opacity * 255.0 - 255.0).abs() <= 1.0,
+                "release at {ms} ms: opacity {}",
+                opacity * 255.0
+            );
+        }
+        let (end_opacity, end_dy) = release.at(1.0);
+        assert!((end_opacity * 255.0 - 255.0).abs() <= 1.0);
+        assert!((shown_top + end_dy - 800.0).abs() <= 0.1);
+    }
+
+    #[test]
+    fn a_held_app_grid_swipe_and_release_follow_the_motion_policy() {
+        let travel = layout_travel();
+        let reduced = derive_motion(Some(true), Some("reduce"), None);
+        let off = derive_motion(Some(false), None, None);
+        for policy in [reduced, off] {
+            let hold = swipe_hold(0.4, travel, policy);
+            assert!(hold.visible);
+            assert_eq!(hold.dy, 0.0, "{policy:?}");
+            assert!((hold.opacity - 0.4).abs() < 1e-9, "{policy:?}");
+            let back = swipe_settle(false, policy, Some((hold.opacity, hold.dy)), travel);
+            assert!(!back.slide, "{policy:?}");
+            assert_eq!(back.at(0.0), (0.4, 0.0));
+            assert_eq!(back.at(1.0), (0.0, 0.0));
+            let forward = swipe_settle(true, policy, Some((hold.opacity, hold.dy)), travel);
+            assert!(!forward.slide, "{policy:?}");
+            assert_eq!(forward.at(0.0), (0.4, 0.0));
+            assert_eq!(forward.at(1.0), (1.0, 0.0));
+        }
+        // Full motion: a fast flick straight to the app grid starts below
+        // the monitor at full opacity, and a part-faded grid still finishes
+        // fading out on return.
+        let full = Motion::default();
+        let flick = swipe_settle(true, full, None, travel);
+        assert!(flick.slide);
+        assert_eq!(flick.at(0.0), (1.0, travel));
+        assert_eq!(flick.at(1.0), (1.0, 0.0));
+        let faded_return = swipe_settle(false, full, Some((0.4, 100.0)), travel);
+        assert!(faded_return.slide);
+        assert_eq!(faded_return.at(0.0), (0.4, 100.0));
+        assert_eq!(faded_return.at(1.0), (0.0, travel));
     }
 }

@@ -4827,6 +4827,209 @@ mod tests {
         }
     }
 
+    /// GNOME 51.2's `app_grid_swipe` (`app-grid-swipe-return`, run
+    /// 52026252748, image
+    /// f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74,
+    /// 1280x800, scale 1): synthetic three-finger `TOUCHPAD_SWIPE` events
+    /// from the settled window picker toward the app grid, held at state
+    /// 1.2 (`t=400`, `overview-app-grid-swipe-held-0.png`) and 1.4
+    /// (`t=600`, `overview-app-grid-swipe-held-1.png`) and released at
+    /// `t=616` back to the window picker. Per hold: sample time (ms),
+    /// tracker progress, GNOME's active card `[x, y, w, h]`, corner radius
+    /// fitted to the top corners of the held PNG (area-cut / row-by-row:
+    /// held-0 TL 10.94/11.06, TR 11.89/11.86; held-1 TL 5.17/5.21, TR
+    /// 4.24/4.37), and the shadow profile over a background of 38 (with
+    /// the inside-corner pixels left by the curve).
+    #[allow(clippy::type_complexity)]
+    const HELD_APP_GRID_SWIPE_FRAMES: [(u32, f64, [f64; 4], f64, [&[i32]; 5], &[i32], &[i32]); 2] = [
+        (
+            400,
+            1.2,
+            [226.793, 104.8789, 782.4141, 469.6406],
+            11.41,
+            [
+                &[31, 32, 33, 34, 35, 36, 37],
+                &[31, 32, 34, 35, 36, 37, 38],
+                &[32, 34, 35, 36, 37, 38],
+                &[36, 36, 37, 38, 38],
+                &[34, 35, 36, 37, 38],
+            ],
+            &[35, 35, 34],
+            &[34, 33, 33],
+        ),
+        (
+            600,
+            1.4,
+            [277.1875, 101.7188, 639.625, 384.3594],
+            4.71,
+            [
+                &[31, 32, 33, 34, 35, 36, 37],
+                &[32, 33, 34, 35, 36, 37, 38],
+                &[32, 34, 35, 36, 37, 38],
+                &[36, 36, 37, 38, 38],
+                &[34, 35, 36, 37, 38],
+            ],
+            &[35],
+            &[34, 33],
+        ),
+    ];
+
+    /// A held three-finger swipe from the window picker toward the app
+    /// grid (`app-grid-swipe-return`, GNOME 51.2 run 52026252748):
+    /// replaying the `BEGIN`/`UPDATE`/`END` events through `TouchpadSwipe`
+    /// and `OverviewMotion` matches GNOME's `tracker_progress`, active card
+    /// rectangle, corner radius (within 0.75 px), shadow profile (within
+    /// two 8-bit levels), and release target/duration (`1.0`, `400 ms`).
+    #[test]
+    fn an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture() {
+        use crate::touchpad_swipe::{Step, TouchpadSwipe, TOUCHPAD_BASE_HEIGHT};
+
+        let events = [
+            ("BEGIN", 0_u32, 0.0_f64),
+            ("UPDATE", 100, -8.0),
+            ("UPDATE", 200, -12.0),
+            ("UPDATE", 300, -24.0),
+            ("UPDATE", 400, -24.0),
+            ("UPDATE", 500, -30.0),
+            ("UPDATE", 600, -30.0),
+            ("END", 616, 0.0),
+        ];
+        let resting = |motion: &OverviewMotion| {
+            motion.resting(0, false, |workspace, app_grid| {
+                if app_grid {
+                    app_grid_layout(output(), 32, &[0, 1], workspace, &[])
+                } else {
+                    layout(output(), 32, &[0, 1], workspace, &[])
+                }
+            })
+        };
+        let mut swipe = TouchpadSwipe::default();
+        let mut motion = OverviewMotion::default();
+        opened(&mut motion);
+        let picker = resting(&motion);
+        motion.step_scene(0.0, &picker, cues(false, false), None, AWAY);
+
+        let mut travel = 0.0;
+        let mut held_seen = 0usize;
+        let mut released = None;
+        for (phase, time, dy) in events {
+            match phase {
+                "BEGIN" => assert!(swipe.begin(3)),
+                "UPDATE" => {
+                    if let Step::Update {
+                        orientation,
+                        delta,
+                        begin,
+                    } = swipe.update(0.0, dy, true, false).unwrap()
+                    {
+                        assert_eq!(orientation, crate::touchpad_swipe::Orientation::Vertical);
+                        if begin {
+                            motion.swipe_begin(time, false);
+                        }
+                        travel += delta;
+                        motion.swipe_update(time, travel, TOUCHPAD_BASE_HEIGHT);
+                    }
+                }
+                "END" => {
+                    assert_eq!(
+                        swipe.end(),
+                        Some(Some(crate::touchpad_swipe::Orientation::Vertical))
+                    );
+                    released = motion.swipe_end(time, false, TOUCHPAD_BASE_HEIGHT, FULL);
+                }
+                _ => unreachable!(),
+            }
+            for &(
+                hold_t,
+                gnome_state,
+                gnome_rect,
+                gnome_radius,
+                profile,
+                inside_above,
+                inside_below,
+            ) in &HELD_APP_GRID_SWIPE_FRAMES
+            {
+                if hold_t != time {
+                    continue;
+                }
+                held_seen += 1;
+                let name = format!("app-grid swipe held at {time} ms");
+                assert!(
+                    (motion.controls_state(false) - gnome_state).abs() <= 0.001,
+                    "{name}: state {}, GNOME {gnome_state}",
+                    motion.controls_state(false)
+                );
+                assert_eq!(motion.progress(), 1.0, "{name}");
+                assert!(
+                    (motion.app_grid_progress().unwrap() - (gnome_state - 1.0)).abs() <= 0.001,
+                    "{name}"
+                );
+                let base = resting(&motion);
+                let scene = motion.scene(&base, None, AWAY, output(), 32, &[]);
+                assert!(scene.thumbnails.is_empty(), "{name}");
+                let card = scene.cards.iter().find(|c| c.active).unwrap();
+                assert_eq!(card.alpha, 1.0, "{name}");
+                let drawn = [
+                    card.rect.loc.x,
+                    card.rect.loc.y,
+                    card.rect.size.w,
+                    card.rect.size.h,
+                ];
+                for (ours, theirs) in drawn.into_iter().zip(gnome_rect) {
+                    assert!(
+                        (f64::from(ours) - theirs).abs() <= 0.9,
+                        "{name}: rect {drawn:?}, GNOME {gnome_rect:?}"
+                    );
+                }
+                let style = scene.card_style(card, 1.0);
+                assert!(
+                    (style.radius - gnome_radius).abs() <= 0.75,
+                    "{name}: radius {}, GNOME {gnome_radius}",
+                    style.radius
+                );
+                assert_eq!(style.corner_radius, 0.0, "{name}");
+                assert_shadow_profile(&name, &scene, card, profile);
+                let template = card_shadow_template(1.0);
+                let (size, margin) = (template.size, template.margin);
+                let level = |x: u32, y: u32| {
+                    let alpha = template.pixels[((y * size + x) * 4 + 3) as usize];
+                    (38.0 * (1.0 - f64::from(alpha) / 255.0)).round() as i32
+                };
+                for (k, (above, below)) in (0..).zip(inside_above.iter().zip(inside_below.iter())) {
+                    let (near, far) = (margin + k, size - margin - 1 - k);
+                    for (x, y, gnome) in [
+                        (near, near, above),
+                        (far, near, above),
+                        (near, far, below),
+                        (far, far, below),
+                    ] {
+                        assert!(
+                            (level(x, y) - gnome).abs() <= 2,
+                            "{name}: {k} px in at {x},{y}: drawn {}, GNOME {gnome}",
+                            level(x, y)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(held_seen, HELD_APP_GRID_SWIPE_FRAMES.len());
+        let (target, duration) = released.unwrap();
+        assert_eq!(target, 1.0);
+        assert!((duration - 400.0).abs() <= 1.0, "release ms {duration}");
+        motion.step_progress(duration, true, FULL);
+        assert_eq!(motion.controls_state(false), 1.0);
+        let settled = resting(&motion);
+        let scene = motion.scene(&settled, None, AWAY, output(), 32, &[]);
+        let card = scene.cards.iter().find(|c| c.active).unwrap();
+        let drawn = [
+            card.rect.loc.x,
+            card.rect.loc.y,
+            card.rect.size.w,
+            card.rect.size.h,
+        ];
+        assert_eq!(drawn, [179, 108, 922, 553]);
+    }
+
     /// GNOME 51's `direction` of
     /// `tests/gnome-reference/overview-transitions.js`.
     fn transitions_capture(direction: &str) -> serde_json::Value {
