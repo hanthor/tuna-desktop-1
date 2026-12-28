@@ -517,6 +517,36 @@ def _seek(d, actor, read, label, button, direction):
     return d.await_state(label, sample, jumped, timeout=10)
 
 
+def _showtime_reopened(d, actor):
+    """Play the source a Showtime window was just given again.
+
+    A window starts only its first source by itself: play_video() pauses,
+    and the source-setup handler that unpauses disconnects after its first
+    run (showtime window.py _setup_pipeline_source). A user presses Play.
+    Keyboard focus keeps the auto-hiding controls revealed, as for Pause below.
+
+    A source that had played for a minute or more before another one
+    replaced it comes back behind the Resume/Start Again choice, with a
+    "Pause" transport and no "Play" (run 52011199767, 1:30 saved,
+    `01322-failed-showtime-reopened-paused.json`): the window had played the
+    fixture through the slow picker checks before the broken file replaced
+    it. A user resumes, and the choice must then be gone.
+    """
+    d.keys("tab")
+    reopened = d.await_state("showtime-reopened-paused", lambda: d.tree(actor),
+                             lambda t: _contains(t, "Resume") or any(
+                                 n["name"] == "Play" and n["sensitive"]
+                                 and n["role"] in ("push button", "button", "toggle button")
+                                 for n in _nodes(t)), timeout=30)
+    if _contains(reopened, "Resume"):
+        _button(d, actor, "Resume")
+        d.await_state("showtime-resumed", lambda: d.tree(actor),
+                      lambda t: _contains(t, "Pause") and not _contains(t, "Start Again"), timeout=30)
+        return
+    _showtime_button(d, actor, "Play")
+    _wait_text(d, actor, "showtime-resumed", "Pause", timeout=30)
+
+
 def _showtime(d, fixtures):
     default = _default_consumer(d, fixtures["video"], "video-default", "org.gnome.Showtime", "Video Player")
     actor = d.start("org.gnome.Showtime", "Video Player")
@@ -527,16 +557,7 @@ def _showtime(d, fixtures):
     evidence["corrupt_source"] = _codec_negative(d, actor, d.fixture + "/media/broken.webm",
                                                  "Unable to Play Video", "showtime-corrupt")
     d.open_file(actor, fixtures["video"], cancel_first=True)
-    # A window starts only its first source by itself: play_video() pauses,
-    # and the source-setup handler that unpauses disconnects after its first
-    # run (showtime window.py _setup_pipeline_source). A user presses Play.
-    # Keyboard focus keeps the auto-hiding controls revealed, as for Pause below.
-    d.keys("tab")
-    d.await_state("showtime-reopened-paused", lambda: d.tree(actor),
-                  lambda t: any(n["name"] == "Play" and n["sensitive"] and n["role"] in ("push button", "button", "toggle button")
-                                for n in _nodes(t)), timeout=30)
-    _showtime_button(d, actor, "Play")
-    _wait_text(d, actor, "showtime-resumed", "Pause", timeout=30)
+    _showtime_reopened(d, actor)
     actor, evidence["service"] = _audio_service_cycle(d, actor, fixtures["video"], "showtime-pulse", "Video Player")
     evidence["ime"] = _no_editable_interface(d, actor,
         "Showtime's native window source and live tree expose video/transport/options without "
