@@ -4793,6 +4793,7 @@ impl Runtime {
             if let Some(outputs) = drm.direct_scanout(self.state.offers_dmabuf_feedback()) {
                 doc["direct_scanout"] = serde_json::json!(outputs);
             }
+            write_overlay_planes_state(&mut doc, drm.overlay_planes());
             if let Some(outputs) = drm.vrr() {
                 doc["vrr"] = serde_json::json!(outputs);
             }
@@ -11441,71 +11442,50 @@ impl Runtime {
                             cursor.remove_sprite();
                         }
                     }
-                    use crate::native_repaint::{Cover, FrameSignature, Tracked};
+                    use crate::native_repaint::{Cover, FrameSignature};
                     let [cursor_images, cursor_surface] =
                         crate::cursor::tracked(&cursor, view.scale, Rectangle::from_size(logical));
-                    // Windows and layers damage only what shows (#503).
-                    let cover = Cover::new(&elements.elements, view.scale);
                     // Which of `passes` holds the windows and layers.
                     const SCENE_PASS: usize = 2;
-                    // Bottom to top, each pass at the scale it draws with.
-                    let passes = [
-                        Tracked::pass(&paper, 1.0),
-                        Tracked::pass(&previews, view.scale),
-                        // A live blur reads what lies under the windows in
-                        // front of it, so with one in the frame nothing is
-                        // culled (#503's cover only when none does).
-                        if !elements.blurs_live() {
-                            Tracked::covered_pass(&elements.elements, view.scale, &cover)
-                        } else {
-                            Tracked::pass(&elements.elements, view.scale)
-                        },
-                        Tracked::pass(&elements.blur_markers, 1.0),
-                        Tracked::pass(&elements.tile, 1.0),
-                        Tracked::pass(&elements.top, view.scale),
-                        elements
-                            .bell
-                            .iter()
-                            .rev()
-                            .map(|(_, e)| Tracked::new(e, 1.0))
-                            .collect(),
-                        elements
-                            .snapshots
-                            .iter()
-                            .rev()
-                            .map(|(_, e, _)| Tracked::new(e, 1.0))
-                            .collect(),
-                        Tracked::pass(&elements.flashes, 1.0),
-                        Tracked::pass(&elements.effects.textures, 1.0),
-                        Tracked::pass(&elements.effects.solids, 1.0),
-                        cursor_images,
-                        cursor_surface,
-                    ];
-                    let signature = FrameSignature {
-                        size: (size.w, size.h),
-                        location: out.loc,
-                        scale: out.scale,
-                        transform: out.transform,
-                        locked,
-                        background,
-                        blank_alpha,
-                        accent,
-                        decor: decor.clone(),
-                        under_tile: elements.under_tile(),
-                        dimmed: elements.dimmed(&previews),
-                        // Night Light gains: a temperature step
-                        // repaints, an unchanged filter sleeps.
-                        effects: self
-                            .night_light
-                            .effect_bits()
-                            .into_iter()
-                            // A calibration session suspends the
-                            // renderer's Night Light on its output alone.
-                            .chain([u32::from(out.tint_fallback)])
-                            .chain(wellbeing.bits())
-                            .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
-                            .collect(),
-                        groups: FrameSignature::groups(&passes, Rectangle::from_size(logical)),
+                    let signature = {
+                        // Windows and layers damage only what shows (#503).
+                        let cover = Cover::new(&elements.elements, view.scale);
+                        // Bottom to top, each pass at the scale it draws with.
+                        let passes = scene_passes(
+                            &paper,
+                            &previews,
+                            &elements,
+                            &cover,
+                            &cursor_images,
+                            &cursor_surface,
+                            view.scale,
+                        );
+                        FrameSignature {
+                            size: (size.w, size.h),
+                            location: out.loc,
+                            scale: out.scale,
+                            transform: out.transform,
+                            locked,
+                            background,
+                            blank_alpha,
+                            accent,
+                            decor: decor.clone(),
+                            under_tile: elements.under_tile(),
+                            dimmed: elements.dimmed(&previews),
+                            // Night Light gains: a temperature step
+                            // repaints, an unchanged filter sleeps.
+                            effects: self
+                                .night_light
+                                .effect_bits()
+                                .into_iter()
+                                // A calibration session suspends the
+                                // renderer's Night Light on its output alone.
+                                .chain([u32::from(out.tint_fallback)])
+                                .chain(wellbeing.bits())
+                                .chain(zoom_plan.iter().flat_map(|plan| plan.signature_bits()))
+                                .collect(),
+                            groups: FrameSignature::groups(&passes, Rectangle::from_size(logical)),
+                        }
                     };
                     let presented_cursor = crate::cursor::presented_surface(
                         &cursor,
@@ -11649,6 +11629,9 @@ impl Runtime {
                             direct.queued(true);
                             direct.flipped(wanted, used);
                         }
+                        if let Some(overlays) = &mut out.overlay_planes {
+                            overlays.direct_scanout();
+                        }
                         out.vrr_queued(&mine);
                         out.trace_wake_submission();
                         out.pending = true;
@@ -11694,6 +11677,28 @@ impl Runtime {
                             continue;
                         }
                     };
+                    let overlay_plan = out.overlay_planes_frame(
+                        gbm,
+                        renderer,
+                        zoom_plan.is_some(),
+                        output_tint.is_some(),
+                        &signature,
+                        SCENE_PASS,
+                        &elements.elements,
+                        view.scale,
+                        &colors,
+                        &elements.blur,
+                    );
+                    let placed_owners = if let Some(plan) = &overlay_plan {
+                        let placed_indices: Vec<usize> = plan
+                            .placed
+                            .iter()
+                            .map(|placement| placement.element)
+                            .collect();
+                        elements.skip_placed(&placed_indices)
+                    } else {
+                        Vec::new()
+                    };
                     let reset = out
                         .last_frame
                         .as_ref()
@@ -11714,12 +11719,24 @@ impl Runtime {
                             output_transform,
                         )
                     });
-                    let damage = crate::native_repaint::damage_region(
-                        tracker,
-                        if reset { 0 } else { usize::from(age) },
-                        &passes,
-                    )
-                    .map_err(|e| RuntimeError::Dispatch(e.to_string()))?;
+                    let damage = {
+                        let primary_cover = Cover::new(&elements.elements, view.scale);
+                        let primary_passes = scene_passes(
+                            &paper,
+                            &previews,
+                            &elements,
+                            &primary_cover,
+                            &cursor_images,
+                            &cursor_surface,
+                            view.scale,
+                        );
+                        crate::native_repaint::damage_region(
+                            tracker,
+                            if reset { 0 } else { usize::from(age) },
+                            &primary_passes,
+                        )
+                        .map_err(|e| RuntimeError::Dispatch(e.to_string()))?
+                    };
                     // A magnified frame repaints whole.
                     let damage = if zoom_plan.is_some() || hdr {
                         vec![Rectangle::from_size(logical)]
@@ -11833,7 +11850,9 @@ impl Runtime {
                                 drew
                             }
                         };
-                        cost = FrameCost::new(&drew, &elements.owners, &damage, size);
+                        let mut frame_cost = FrameCost::new(&drew, &elements.owners, &damage, size);
+                        frame_cost.mark_shown(placed_owners);
+                        cost = frame_cost;
                         self.blur_sources.drew(
                             &out.name,
                             elements.blur_sources(Rectangle::from_size(logical)),
@@ -11861,16 +11880,37 @@ impl Runtime {
                         sync
                     };
                     let queued_flip = take_flip(&out.output);
-                    if let Err(e) = out.surface_mut().queue_buffer(
+                    let (overlays, placed, placed_formats, composited, had_overlays) =
+                        match overlay_plan {
+                            Some(plan) => {
+                                let had = !plan.overlays.is_empty();
+                                (
+                                    plan.overlays,
+                                    plan.placed,
+                                    plan.placed_formats,
+                                    plan.composited,
+                                    had,
+                                )
+                            }
+                            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false),
+                        };
+                    if let Err(e) = out.surface_mut().queue_buffer_with_overlays(
                         Some(sync),
                         Some(crate::native_repaint::scanout_damage_rotated(
                             &damage,
                             output_transform,
                             (logical.w, logical.h),
                         )),
+                        overlays,
                         queued_flip,
                     ) {
                         eprintln!("tuna-compositor: drm: queue_buffer {}: {e}", out.name);
+                        if had_overlays {
+                            if let Some(overlays) = &mut out.overlay_planes {
+                                overlays.commit_failed(&placed_formats, &composited, &e);
+                            }
+                            owed = true;
+                        }
                         out.vrr_commit_failed(&e.to_string());
                         // Never reuse history after an unsubmitted partial update.
                         out.last_frame = None;
@@ -11890,6 +11930,9 @@ impl Runtime {
                     }
                     if let Some(direct) = &mut out.direct_scanout {
                         direct.queued(false);
+                    }
+                    if let Some(overlays) = &mut out.overlay_planes {
+                        overlays.queued(placed, composited);
                     }
                     out.vrr_queued(&mine);
                     out.mode_committed();
@@ -13020,6 +13063,191 @@ impl Scene {
             )
             .collect()
     }
+
+    /// Remove `placed` scene elements from the primary-plane composite and
+    /// return their window owner IDs so `FrameCost` still counts them shown.
+    #[cfg(feature = "drm")]
+    fn skip_placed(&mut self, placed: &[usize]) -> Vec<u64> {
+        if placed.is_empty() {
+            return Vec::new();
+        }
+        let mut blur_indices: Vec<usize> = self.blur.iter().map(|b| b.index).collect();
+        let mut snapshot_indices: Vec<usize> = self.snapshots.iter().map(|(i, ..)| *i).collect();
+        let mut bell_targets: Vec<Option<usize>> = self.bell.iter().map(|(at, _)| *at).collect();
+        let owners = filter_scene_slots(
+            placed,
+            &mut self.elements,
+            &mut self.owners,
+            &mut self.brightness,
+            &mut self.above,
+            &mut blur_indices,
+            &mut snapshot_indices,
+            &mut bell_targets,
+        );
+        for (blur, index) in self.blur.iter_mut().zip(blur_indices) {
+            blur.index = index;
+        }
+        for (snapshot, index) in self.snapshots.iter_mut().zip(snapshot_indices) {
+            snapshot.0 = index;
+        }
+        for (bell, target) in self.bell.iter_mut().zip(bell_targets) {
+            bell.0 = target;
+        }
+        for (_, still) in &mut self.stills {
+            let _ = still;
+        }
+        let skip: Vec<bool> = (0..self.elements.len() + placed.len())
+            .map(|i| placed.contains(&i))
+            .collect();
+        let prefix: Vec<usize> = skip
+            .iter()
+            .scan(0usize, |kept, &s| {
+                let before = *kept;
+                if !s {
+                    *kept += 1;
+                }
+                Some(before)
+            })
+            .collect();
+        self.stills.retain(|(index, _)| !skip[*index]);
+        for (index, _) in &mut self.stills {
+            *index = prefix[*index];
+        }
+        owners
+    }
+}
+
+/// Filter `placed` indices out of a scene's element, owner and brightness
+/// lists, remapping `above`, `blur_indices`, `snapshot_indices` and
+/// `bell_targets` to the remaining indices. Returns the owner IDs of the
+/// removed elements.
+#[cfg(any(feature = "drm", test))]
+#[expect(clippy::too_many_arguments)]
+fn filter_scene_slots<T>(
+    placed: &[usize],
+    elements: &mut Vec<T>,
+    owners: &mut Vec<Option<u64>>,
+    brightness: &mut Vec<f32>,
+    above: &mut usize,
+    blur_indices: &mut [usize],
+    snapshot_indices: &mut [usize],
+    bell_targets: &mut [Option<usize>],
+) -> Vec<u64> {
+    if placed.is_empty() {
+        return Vec::new();
+    }
+    let len = elements.len();
+    let mut skip = vec![false; len];
+    for &index in placed {
+        if let Some(flag) = skip.get_mut(index) {
+            *flag = true;
+        }
+    }
+    let mut prefix = Vec::with_capacity(len + 1);
+    let mut kept = 0usize;
+    for &s in &skip {
+        prefix.push(kept);
+        if !s {
+            kept += 1;
+        }
+    }
+    prefix.push(kept);
+
+    let mut placed_owners = Vec::new();
+    let mut idx = 0usize;
+    elements.retain(|_| {
+        let keep = !skip[idx];
+        idx += 1;
+        keep
+    });
+    let mut idx = 0usize;
+    owners.retain(|owner| {
+        let keep = !skip[idx];
+        if !keep {
+            if let Some(id) = owner {
+                placed_owners.push(*id);
+            }
+        }
+        idx += 1;
+        keep
+    });
+    let mut idx = 0usize;
+    brightness.retain(|_| {
+        let keep = !skip[idx];
+        idx += 1;
+        keep
+    });
+    *above = prefix[(*above).min(len)];
+    for index in blur_indices {
+        *index = prefix[(*index).min(len)];
+    }
+    for index in snapshot_indices {
+        *index = prefix[(*index).min(len)];
+    }
+    for target in bell_targets {
+        *target =
+            target.and_then(|at| (!skip.get(at).copied().unwrap_or(true)).then(|| prefix[at]));
+    }
+    placed_owners
+}
+
+/// Write `overlay_planes` into `TUNA_COMPOSITOR_STATE`, omitting the field
+/// when `TUNA_OVERLAY_PLANES` is not `1` (`outputs` is `None`).
+#[cfg(any(feature = "drm", test))]
+fn write_overlay_planes_state(
+    doc: &mut serde_json::Value,
+    outputs: Option<Vec<serde_json::Value>>,
+) {
+    if let Some(outputs) = outputs {
+        doc["overlay_planes"] = serde_json::json!(outputs);
+    }
+}
+
+/// Build the bottom-to-top render passes for `FrameSignature` and
+/// `OutputDamageTracker`.
+#[cfg(feature = "drm")]
+fn scene_passes<'a>(
+    paper: &'a [BackdropElement],
+    previews: &'a [PreviewElement],
+    elements: &'a Scene,
+    cover: &'a crate::native_repaint::Cover,
+    cursor_images: &[crate::native_repaint::Tracked<'a>],
+    cursor_surface: &[crate::native_repaint::Tracked<'a>],
+    scale: f64,
+) -> [Vec<crate::native_repaint::Tracked<'a>>; 13] {
+    use crate::native_repaint::Tracked;
+    [
+        Tracked::pass(paper, 1.0),
+        Tracked::pass(previews, scale),
+        // A live blur reads what lies under the windows in
+        // front of it, so with one in the frame nothing is
+        // culled (#503's cover only when none does).
+        if !elements.blurs_live() {
+            Tracked::covered_pass(&elements.elements, scale, cover)
+        } else {
+            Tracked::pass(&elements.elements, scale)
+        },
+        Tracked::pass(&elements.blur_markers, 1.0),
+        Tracked::pass(&elements.tile, 1.0),
+        Tracked::pass(&elements.top, scale),
+        elements
+            .bell
+            .iter()
+            .rev()
+            .map(|(_, e)| Tracked::new(e, 1.0))
+            .collect(),
+        elements
+            .snapshots
+            .iter()
+            .rev()
+            .map(|(_, e, _)| Tracked::new(e, 1.0))
+            .collect(),
+        Tracked::pass(&elements.flashes, 1.0),
+        Tracked::pass(&elements.effects.textures, 1.0),
+        Tracked::pass(&elements.effects.solids, 1.0),
+        cursor_images.to_vec(),
+        cursor_surface.to_vec(),
+    ]
 }
 
 /// The flash uses premultiplied white, with changing commit metadata so native
@@ -17262,5 +17490,62 @@ mod cursor_constraint_sync_tests {
         sync_shared(&shared, false, &manager, &comp.state, false);
         assert!(!shared.is_constrained());
         assert!(shared.apply_motion((5.0, 5.0).into()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod overlay_planes_tests {
+    use super::{filter_scene_slots, write_overlay_planes_state};
+
+    #[test]
+    fn scene_skip_placed_filters_elements_remaps_indices_and_returns_owners() {
+        let mut items = vec!["top_layer", "win_a", "win_b", "win_c"];
+        let mut owners = vec![None, Some(10), Some(20), Some(30)];
+        let mut brightness = vec![1.0, 1.0, 1.0, 1.0];
+        let mut above = 2usize;
+        let mut blur_indices = vec![2usize];
+        let mut snapshot_indices = vec![1usize, 3usize];
+        let mut bell_targets = vec![Some(0usize), Some(1usize)];
+
+        let placed_owners = filter_scene_slots(
+            &[1, 3],
+            &mut items,
+            &mut owners,
+            &mut brightness,
+            &mut above,
+            &mut blur_indices,
+            &mut snapshot_indices,
+            &mut bell_targets,
+        );
+
+        assert_eq!(placed_owners, vec![10, 30]);
+        assert_eq!(items, vec!["top_layer", "win_b"]);
+        assert_eq!(owners, vec![None, Some(20)]);
+        assert_eq!(brightness, vec![1.0, 1.0]);
+        assert_eq!(above, 1);
+        assert_eq!(blur_indices, vec![1]);
+        assert_eq!(snapshot_indices, vec![1, 2]);
+        assert_eq!(bell_targets, vec![Some(0), None]);
+    }
+
+    #[test]
+    fn compositor_state_omits_overlay_planes_when_none_and_includes_when_some() {
+        let mut doc = serde_json::json!({});
+        write_overlay_planes_state(&mut doc, None);
+        assert!(doc.get("overlay_planes").is_none());
+
+        let outputs = vec![serde_json::json!({
+            "output": "DP-1",
+            "planes": [10],
+            "in_use": true,
+            "placements": [{"element": 0, "plane": 10}],
+            "frames": 1,
+            "composited_frames": 0,
+            "composited": [],
+        })];
+        write_overlay_planes_state(&mut doc, Some(outputs));
+        assert_eq!(doc["overlay_planes"][0]["output"], "DP-1");
+        assert_eq!(doc["overlay_planes"][0]["in_use"], true);
+        assert_eq!(doc["overlay_planes"][0]["frames"], 1);
     }
 }

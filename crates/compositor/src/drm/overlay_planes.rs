@@ -10,23 +10,32 @@
 //! the renderer draws in front of the scene, and the kernel's atomic test has
 //! the last word on every placement.
 //!
-//! Nothing calls it from the render path yet: the commit of the placed
-//! framebuffers follows in a later slice.
-
-// Until then only the tests call it. `expect` fails the build once the render
-// path does, so that this line is removed with the slice that wires it.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the render path does not call it yet")
-)]
+//! [`OverlayPlanes`] claims the CRTC's overlay planes, imports candidate
+//! dmabufs, tests placements atomically via [`super::ScanoutSurface::test_planes`],
+//! hands [`OverlayPlane`] entries to `GbmBufferedSurface::queue_buffer_with_overlays`,
+//! and reports per-output state for `TUNA_COMPOSITOR_STATE`.
 
 use std::ffi::OsStr;
 
-use smithay::backend::allocator::{format::FormatSet, Format};
+use smithay::backend::allocator::{format::FormatSet, Buffer as _, Format};
+use smithay::backend::drm::gbm::{
+    framebuffer_from_dmabuf, Error as FramebufferError, GbmFramebuffer,
+};
+use smithay::backend::drm::{DrmAccessError, OverlayPlane, PlaneClaim, PlaneConfig, PlaneState};
+use smithay::backend::renderer::element::{Element, Id, RenderElement, UnderlyingStorage};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::Buffer;
+use smithay::reexports::drm::control::plane;
 use smithay::utils::{Buffer as BufferSpace, Physical, Rectangle, Transform};
 
-use super::direct_scanout::{frame_blocker, scannable, Conditions, Fallback};
+use super::direct_scanout::{
+    commit_rejects_buffer, frame_blocker, import_rejects_buffer, scannable, Conditions, Fallback,
+    SurfaceError,
+};
+use crate::background_blur::Behind;
+use crate::color_render::ColorFrame;
 use crate::native_repaint::FrameSignature;
+use crate::scaled_surface::ScaledSurface;
 
 /// Set to `1` to offer client buffers to the KMS overlay planes.
 pub const ENV: &str = "TUNA_OVERLAY_PLANES";
@@ -89,6 +98,19 @@ pub(crate) enum Reason {
     /// A composited element in front of it overlaps it, and the primary
     /// plane lies beneath every overlay.
     Covered,
+}
+
+impl Reason {
+    /// Its name in `TUNA_COMPOSITOR_STATE`.
+    pub(crate) fn state_name(self) -> String {
+        match self {
+            Self::Fallback(reason) => format!("{reason:?}"),
+            Self::NoFreePlane => "NoFreePlane".to_owned(),
+            Self::NoPlaneReadsFormat => "NoPlaneReadsFormat".to_owned(),
+            Self::OffOutput => "OffOutput".to_owned(),
+            Self::Covered => "Covered".to_owned(),
+        }
+    }
 }
 
 /// An element given a plane.
@@ -172,6 +194,7 @@ fn frame_refusal(
 /// Every overlay lies above the primary plane, so an element may only leave
 /// the composite if no composited element in front of it overlaps it, and a
 /// nearer element takes a higher plane than a farther one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn assign(
     conditions: Conditions,
     signature: &FrameSignature,
@@ -179,6 +202,25 @@ pub(crate) fn assign(
     planes: &[Plane],
     candidates: &[Candidate],
     mut accepts: impl FnMut(&Candidate, &Plane, &[Placement]) -> bool,
+) -> Assignment {
+    assign_indexed(
+        conditions,
+        signature,
+        scene,
+        planes,
+        candidates,
+        |_, candidate, plane, placed| accepts(candidate, plane, placed),
+    )
+}
+
+/// Like [`assign`], passing each candidate's index in `candidates` to `accepts`.
+pub(crate) fn assign_indexed(
+    conditions: Conditions,
+    signature: &FrameSignature,
+    scene: usize,
+    planes: &[Plane],
+    candidates: &[Candidate],
+    mut accepts: impl FnMut(usize, &Candidate, &Plane, &[Placement]) -> bool,
 ) -> Assignment {
     let mut out = Assignment::default();
     if let Some(blocker) = frame_refusal(conditions, signature, scene) {
@@ -192,6 +234,7 @@ pub(crate) fn assign(
     let mut composited_above: Vec<Rectangle<i32, Physical>> = Vec::new();
     for (element, candidate) in candidates.iter().enumerate() {
         let placed = place(
+            element,
             candidate,
             signature,
             planes,
@@ -229,12 +272,13 @@ struct Placed<'a> {
 /// The index in `planes` of the highest plane below `ceiling` that takes
 /// `candidate`.
 fn place(
+    element: usize,
     candidate: &Candidate,
     signature: &FrameSignature,
     planes: &[Plane],
     ceiling: usize,
     placed: &Placed<'_>,
-    accepts: &mut impl FnMut(&Candidate, &Plane, &[Placement]) -> bool,
+    accepts: &mut impl FnMut(usize, &Candidate, &Plane, &[Placement]) -> bool,
 ) -> Result<usize, Reason> {
     let dmabuf = eligible(candidate).map_err(Reason::Fallback)?;
     if !Rectangle::from_size(signature.size.into()).contains_rect(candidate.geometry) {
@@ -259,9 +303,458 @@ fn place(
         .enumerate()
         .rev()
         .filter(|(_, plane)| reads(plane))
-        .find(|(_, plane)| accepts(candidate, plane, placed.placements))
+        .find(|(_, plane)| accepts(element, candidate, plane, placed.placements))
         .map(|(index, _)| index)
         .ok_or(Reason::Fallback(Fallback::Refused))
+}
+
+struct ClaimedPlane {
+    info: Plane,
+    handle: plane::Handle,
+    _claim: PlaneClaim,
+}
+
+/// Result of planning KMS overlay planes for one frame.
+pub(crate) struct FramePlan {
+    pub overlays: Vec<OverlayPlane>,
+    pub placed: Vec<Placement>,
+    pub placed_formats: Vec<(usize, u32, Format)>,
+    pub composited: Vec<(usize, Reason)>,
+}
+
+/// One output's KMS overlay planes (#3503, ADR 0031), behind `TUNA_OVERLAY_PLANES=1`.
+pub struct OverlayPlanes {
+    name: String,
+    claimed: Vec<ClaimedPlane>,
+    planes: Vec<Plane>,
+    active: Vec<Placement>,
+    frames: u64,
+    composited_frames: u64,
+    composited: Vec<(usize, Reason)>,
+    refused: Vec<(u32, Format)>,
+    scene_key: Vec<(Id, Rectangle<i32, Physical>, Format)>,
+    skip_next_frame: bool,
+    last_failure: Option<Fallback>,
+}
+
+impl OverlayPlanes {
+    pub(crate) fn from_env(name: &str, surface: &super::ScanoutSurface) -> Option<Self> {
+        enabled(std::env::var_os(ENV).as_deref()).then(|| {
+            let mut out = Self::new(name);
+            out.reclaim(surface);
+            out
+        })
+    }
+
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            claimed: Vec::new(),
+            planes: Vec::new(),
+            active: Vec::new(),
+            frames: 0,
+            composited_frames: 0,
+            composited: Vec::new(),
+            refused: Vec::new(),
+            scene_key: Vec::new(),
+            skip_next_frame: false,
+            last_failure: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(name: &str, planes: Vec<Plane>) -> Self {
+        let mut out = Self::new(name);
+        out.planes = planes;
+        out
+    }
+
+    /// Release all claimed overlay planes (output switched off or dropped).
+    pub(crate) fn release_claims(&mut self) {
+        self.claimed.clear();
+        self.planes.clear();
+        self.stopped();
+    }
+
+    /// Claim available overlay planes on `surface`'s CRTC, sorted lowest `zpos` first.
+    pub(crate) fn reclaim(&mut self, surface: &super::ScanoutSurface) {
+        self.release_claims();
+        self.refused.clear();
+        self.scene_key.clear();
+        self.last_failure = None;
+        let drm = surface.surface();
+        if drm.is_legacy() {
+            return;
+        }
+        let mut candidates: Vec<_> = drm
+            .planes()
+            .overlay
+            .iter()
+            .filter_map(|info| {
+                drm.claim_plane(info.handle).map(|claim| {
+                    (
+                        info.zpos.unwrap_or(0),
+                        u32::from(info.handle),
+                        ClaimedPlane {
+                            info: Plane {
+                                id: u32::from(info.handle),
+                                formats: info.formats.clone(),
+                            },
+                            handle: info.handle,
+                            _claim: claim,
+                        },
+                    )
+                })
+            })
+            .collect();
+        candidates.sort_by_key(|(zpos, id, _)| (*zpos, *id));
+        self.claimed = candidates.into_iter().map(|(_, _, plane)| plane).collect();
+        self.planes = self
+            .claimed
+            .iter()
+            .map(|plane| plane.info.clone())
+            .collect();
+    }
+
+    /// Decide and atomically test overlay placements for the current frame.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn frame(
+        &mut self,
+        surface: &super::ScanoutSurface,
+        gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
+        renderer: &mut GlesRenderer,
+        conditions: Conditions,
+        signature: &FrameSignature,
+        pass: usize,
+        elements: &[ScaledSurface],
+        scale: f64,
+        colors: &ColorFrame,
+        blurred: &[Behind],
+    ) -> FramePlan {
+        let mut buffers: Vec<Option<Buffer>> = vec![None; elements.len()];
+        let candidates: Vec<Candidate> = elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| {
+                let has_blur = blurred.iter().any(|blur| blur.index == index);
+                let dmabuf = if has_blur || element.brightness() != 1.0 {
+                    None
+                } else if let Some(UnderlyingStorage::Wayland(buffer)) =
+                    element.underlying_storage(renderer)
+                {
+                    smithay::wayland::dmabuf::get_dmabuf(buffer)
+                        .ok()
+                        .map(|dmabuf| {
+                            buffers[index] = Some(buffer.clone());
+                            let size = dmabuf.size();
+                            Dmabuf {
+                                format: dmabuf.format(),
+                                size: (size.w, size.h),
+                                source: element.src(),
+                                y_inverted: dmabuf.y_inverted(),
+                            }
+                        })
+                } else {
+                    None
+                };
+                Candidate {
+                    geometry: element.geometry(scale.into()),
+                    dmabuf,
+                    color_managed: colors.manages(element.id()),
+                    alpha: element.alpha(),
+                    transform: element.transform(),
+                }
+            })
+            .collect();
+
+        if std::mem::take(&mut self.skip_next_frame) {
+            let reason = self.last_failure.unwrap_or(Fallback::Failed);
+            return FramePlan {
+                overlays: Vec::new(),
+                placed: Vec::new(),
+                placed_formats: Vec::new(),
+                composited: (0..candidates.len())
+                    .map(|element| (element, Reason::Fallback(reason)))
+                    .collect(),
+            };
+        }
+
+        if let Some(blocker) = frame_refusal(conditions, signature, pass) {
+            if blocker != Fallback::CrtcUnlit {
+                self.refused.clear();
+                self.scene_key.clear();
+            }
+            return FramePlan {
+                overlays: Vec::new(),
+                placed: Vec::new(),
+                placed_formats: Vec::new(),
+                composited: (0..candidates.len())
+                    .map(|element| (element, Reason::Fallback(blocker)))
+                    .collect(),
+            };
+        }
+
+        let new_key: Vec<_> = elements
+            .iter()
+            .zip(&candidates)
+            .filter_map(|(element, candidate)| {
+                eligible(candidate)
+                    .ok()
+                    .map(|dmabuf| (element.id().clone(), candidate.geometry, dmabuf.format))
+            })
+            .collect();
+        if new_key != self.scene_key {
+            self.refused.clear();
+            self.scene_key = new_key;
+        }
+
+        let mut imported: Vec<Option<Result<GbmFramebuffer, Fallback>>> =
+            (0..candidates.len()).map(|_| None).collect();
+        let name = &self.name;
+        let claimed = &self.claimed;
+        let refused = &mut self.refused;
+        let last_failure = &mut self.last_failure;
+        let plane_handle = |id: u32| {
+            claimed
+                .iter()
+                .find(|plane| plane.info.id == id)
+                .map(|plane| plane.handle)
+        };
+
+        let assignment = assign_indexed(
+            conditions,
+            signature,
+            pass,
+            &self.planes,
+            &candidates,
+            |index, candidate, plane, placements_so_far| {
+                let Some(dmabuf_info) = candidate.dmabuf else {
+                    return false;
+                };
+                let format = dmabuf_info.format;
+                if refused.contains(&(plane.id, format)) {
+                    return false;
+                }
+                if imported[index].is_none() {
+                    let result = match buffers[index]
+                        .as_ref()
+                        .and_then(|buffer| smithay::wayland::dmabuf::get_dmabuf(buffer).ok())
+                    {
+                        Some(dmabuf) => framebuffer_from_dmabuf(
+                            surface.surface().device_fd(),
+                            gbm,
+                            dmabuf,
+                            false,
+                            false,
+                        )
+                        .map_err(|error| {
+                            let (FramebufferError::Import(source)
+                            | FramebufferError::Drm(DrmAccessError { source, .. })) = &error;
+                            let rejected = import_rejects_buffer(source);
+                            if rejected || *last_failure != Some(Fallback::Failed) {
+                                eprintln!(
+                                    "tuna-compositor: drm: {name}: overlay import of {format:?}: {error}: {source}; compositing"
+                                );
+                            }
+                            if rejected {
+                                if !refused.contains(&(plane.id, format)) {
+                                    refused.push((plane.id, format));
+                                }
+                                Fallback::Refused
+                            } else {
+                                *last_failure = Some(Fallback::Failed);
+                                Fallback::Failed
+                            }
+                        }),
+                        None => Err(Fallback::NoDmabuf),
+                    };
+                    imported[index] = Some(result);
+                }
+                let Some(Ok(candidate_fb)) = imported[index].as_ref() else {
+                    return false;
+                };
+                let Some(candidate_handle) = plane_handle(plane.id) else {
+                    return false;
+                };
+
+                let mut states = Vec::with_capacity(placements_so_far.len() + 1);
+                for prev in placements_so_far {
+                    let Some(Some(Ok(prev_fb))) = imported.get(prev.element) else {
+                        return false;
+                    };
+                    let Some(prev_handle) = plane_handle(prev.plane) else {
+                        return false;
+                    };
+                    let prev_cand = &candidates[prev.element];
+                    let Some(prev_dmabuf) = prev_cand.dmabuf else {
+                        return false;
+                    };
+                    states.push(PlaneState {
+                        handle: prev_handle,
+                        config: Some(PlaneConfig {
+                            src: prev_dmabuf.source,
+                            dst: prev_cand.geometry,
+                            transform: Transform::Normal,
+                            alpha: 1.0,
+                            damage_clips: None,
+                            fb: *prev_fb.as_ref(),
+                            fence: None,
+                        }),
+                    });
+                }
+                states.push(PlaneState {
+                    handle: candidate_handle,
+                    config: Some(PlaneConfig {
+                        src: dmabuf_info.source,
+                        dst: candidate.geometry,
+                        transform: Transform::Normal,
+                        alpha: 1.0,
+                        damage_clips: None,
+                        fb: *candidate_fb.as_ref(),
+                        fence: None,
+                    }),
+                });
+
+                match surface.test_planes(states) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        let rejected = commit_rejects_buffer(&error);
+                        if rejected {
+                            if !refused.contains(&(plane.id, format)) {
+                                refused.push((plane.id, format));
+                                eprintln!(
+                                    "tuna-compositor: drm: {name}: overlay plane {} of {format:?}: {error}; compositing",
+                                    plane.id
+                                );
+                            }
+                        } else if *last_failure != Some(Fallback::Failed) {
+                            *last_failure = Some(Fallback::Failed);
+                            eprintln!(
+                                "tuna-compositor: drm: {name}: overlay plane {} test failed: {error}; compositing",
+                                plane.id
+                            );
+                        }
+                        false
+                    }
+                }
+            },
+        );
+
+        let mut overlays = Vec::with_capacity(assignment.placed.len());
+        let mut placed_formats = Vec::with_capacity(assignment.placed.len());
+        for placement in &assignment.placed {
+            let Some(handle) = plane_handle(placement.plane) else {
+                continue;
+            };
+            let Some(Ok(fb)) = imported[placement.element].take() else {
+                continue;
+            };
+            let Some(buffer) = buffers[placement.element].take() else {
+                continue;
+            };
+            let candidate = &candidates[placement.element];
+            let Some(dmabuf) = candidate.dmabuf else {
+                continue;
+            };
+            placed_formats.push((placement.element, placement.plane, dmabuf.format));
+            overlays.push(OverlayPlane {
+                handle,
+                src: dmabuf.source,
+                dst: candidate.geometry,
+                transform: Transform::Normal,
+                alpha: 1.0,
+                fb,
+                keep_alive: Box::new(buffer),
+            });
+        }
+
+        FramePlan {
+            overlays,
+            placed: assignment.placed,
+            placed_formats,
+            composited: assignment.composited,
+        }
+    }
+
+    /// A frame was queued onto the output's `GbmBufferedSurface`.
+    pub(crate) fn queued(&mut self, placed: Vec<Placement>, composited: Vec<(usize, Reason)>) {
+        self.active = placed;
+        if self.active.is_empty() {
+            self.composited_frames += 1;
+        } else {
+            self.frames += 1;
+            self.last_failure = None;
+        }
+        self.composited = composited;
+    }
+
+    /// Direct scanout took the whole frame on the primary plane.
+    pub(crate) fn direct_scanout(&mut self) {
+        self.active.clear();
+        self.composited.clear();
+        self.skip_next_frame = false;
+    }
+
+    /// Active overlay scanout stopped (output off, VT switch, GPU reset).
+    pub(crate) fn stopped(&mut self) {
+        self.active.clear();
+        self.skip_next_frame = false;
+    }
+
+    /// The primary + overlay commit failed: fall back to full compositing and
+    /// refuse rejected `(plane, format)` pairs for this scene.
+    pub(crate) fn commit_failed(
+        &mut self,
+        placed_formats: &[(usize, u32, Format)],
+        composited: &[(usize, Reason)],
+        error: &SurfaceError,
+    ) {
+        self.active.clear();
+        let rejected = commit_rejects_buffer(error);
+        let fallback = if rejected {
+            for &(_, plane, format) in placed_formats {
+                if !self.refused.contains(&(plane, format)) {
+                    self.refused.push((plane, format));
+                }
+            }
+            Fallback::Refused
+        } else {
+            self.skip_next_frame = true;
+            Fallback::Failed
+        };
+        if rejected || self.last_failure != Some(fallback) {
+            eprintln!(
+                "tuna-compositor: drm: {}: overlay commit failed: {error}; falling back to compositing",
+                self.name
+            );
+        }
+        self.last_failure = Some(fallback);
+        let mut combined = composited.to_vec();
+        for &(element, _, _) in placed_formats {
+            combined.push((element, Reason::Fallback(fallback)));
+        }
+        combined.sort_by_key(|(element, _)| *element);
+        self.composited = combined;
+    }
+
+    /// Per-output snapshot for `TUNA_COMPOSITOR_STATE`.
+    pub(crate) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "output": self.name,
+            "planes": self.planes.iter().map(|plane| plane.id).collect::<Vec<_>>(),
+            "in_use": !self.active.is_empty(),
+            "placements": self.active.iter().map(|placement| serde_json::json!({
+                "element": placement.element,
+                "plane": placement.plane,
+            })).collect::<Vec<_>>(),
+            "frames": self.frames,
+            "composited_frames": self.composited_frames,
+            "composited": self.composited.iter().map(|(element, reason)| serde_json::json!({
+                "element": element,
+                "reason": reason.state_name(),
+            })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -711,5 +1204,102 @@ mod tests {
             |_, _, _| true,
         );
         assert_eq!(found.placed.len(), 1);
+    }
+
+    #[test]
+    fn overlay_planes_snapshot_reports_placements_counts_and_composited_reasons() {
+        let mut overlays =
+            OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
+        assert_eq!(
+            overlays.snapshot(),
+            serde_json::json!({
+                "output": "DP-1",
+                "planes": [10, 11],
+                "in_use": false,
+                "placements": [],
+                "frames": 0,
+                "composited_frames": 0,
+                "composited": [],
+            })
+        );
+
+        overlays.queued(
+            vec![Placement {
+                element: 0,
+                plane: 11,
+            }],
+            vec![(1, Reason::NoFreePlane), (2, Reason::Covered)],
+        );
+        assert_eq!(
+            overlays.snapshot(),
+            serde_json::json!({
+                "output": "DP-1",
+                "planes": [10, 11],
+                "in_use": true,
+                "placements": [{"element": 0, "plane": 11}],
+                "frames": 1,
+                "composited_frames": 0,
+                "composited": [
+                    {"element": 1, "reason": "NoFreePlane"},
+                    {"element": 2, "reason": "Covered"},
+                ],
+            })
+        );
+
+        // A composited frame clears active placements and counts composited_frames.
+        overlays.queued(Vec::new(), vec![(0, Reason::Fallback(Fallback::Locked))]);
+        assert_eq!(
+            overlays.snapshot(),
+            serde_json::json!({
+                "output": "DP-1",
+                "planes": [10, 11],
+                "in_use": false,
+                "placements": [],
+                "frames": 1,
+                "composited_frames": 1,
+                "composited": [{"element": 0, "reason": "Locked"}],
+            })
+        );
+
+        // Stopping clears in_use and placements while keeping counts.
+        overlays.queued(
+            vec![Placement {
+                element: 0,
+                plane: 10,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(overlays.snapshot()["in_use"], true);
+        overlays.stopped();
+        assert_eq!(overlays.snapshot()["in_use"], false);
+        assert_eq!(overlays.snapshot()["placements"], serde_json::json!([]));
+        assert_eq!(overlays.snapshot()["frames"], 2);
+    }
+
+    #[test]
+    fn overlay_planes_commit_failure_records_refusal_and_falls_back() {
+        use std::io;
+        let mut overlays =
+            OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
+        let refused_err = SurfaceError::GbmError(io::Error::from_raw_os_error(libc::EINVAL));
+        overlays.commit_failed(&[(0, 11, ARGB)], &[(1, Reason::NoFreePlane)], &refused_err);
+        assert_eq!(overlays.refused, [(11, ARGB)]);
+        assert!(!overlays.skip_next_frame);
+        assert_eq!(
+            overlays.snapshot()["composited"],
+            serde_json::json!([
+                {"element": 0, "reason": "Refused"},
+                {"element": 1, "reason": "NoFreePlane"},
+            ])
+        );
+
+        // Transient failure skips overlays on the next frame so it composites in full.
+        let transient_err = SurfaceError::GbmError(io::Error::from_raw_os_error(libc::EBUSY));
+        overlays.commit_failed(&[(0, 10, ARGB)], &[], &transient_err);
+        assert!(overlays.skip_next_frame);
+        assert_eq!(
+            overlays.snapshot()["composited"],
+            serde_json::json!([{"element": 0, "reason": "Failed"}])
+        );
     }
 }
