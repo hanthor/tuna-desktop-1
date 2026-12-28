@@ -30,7 +30,9 @@
 //! fullscreen client buffer scans that buffer out instead of compositing it
 //! ([`direct_scanout`], #1045). With `TUNA_VRR=1` an output that shows
 //! nothing but one fullscreen window uses variable refresh rate ([`vrr`],
-//! #2659).
+//! #2659). With `TUNA_OVERLAY_PLANES=1` the same decision for non-fullscreen
+//! clients: which buffers the KMS overlay planes may show ([`overlay_planes`],
+//! #3503, ADR 0031).
 
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::Fourcc;
@@ -69,6 +71,7 @@ pub mod lease;
 pub mod libinput;
 pub mod libwacom;
 pub mod main_loop_stall;
+pub mod overlay_planes;
 pub mod privacy;
 pub mod tablet;
 pub mod touch;
