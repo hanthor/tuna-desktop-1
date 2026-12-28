@@ -64,6 +64,10 @@ PICKER_SERVICES = {"provider": "org.gnome.Nautilus"}
 # V-PICKER-FLATPAK: the Flatpak FileChooser caller and its binary's name.
 DOCUMENTS_APP = "org.tuna.VmDocuments"
 DOCUMENTS_CLIENT = "tuna-vm-documents-client"
+# V-SETTINGS-APPS: the visible Flatpak app and its notification schema path.
+SETTINGS_APPS_APP = "org.tuna.VmApps"
+SETTINGS_APPS_NOTIFY_PATH = "/org/gnome/desktop/notifications/application/org-tuna-vmapps/"
+SETTINGS_APPS_NOTIFY_SCHEMA = f"org.gnome.desktop.notifications.application:{SETTINGS_APPS_NOTIFY_PATH}"
 # V-IME: the nested proof's IBus engine (scripts/lib/tuna-ibus-test-engine.py)
 # and the installed programs it composes through.
 IME_ENGINE = "/usr/libexec/tuna-ibus-test-engine"
@@ -952,6 +956,8 @@ def flatpak(action, *args):
         return {"clients": sandbox_clients()}
     if action == "x11-install":
         return flatpak_install(X11_APP)
+    if action == "apps-install":
+        return flatpak_install(SETTINGS_APPS_APP)
     if action in ("x11-sandboxed", "x11-forged"):
         command = (["flatpak", "run", X11_APP, X11_CLASS] if action == "x11-sandboxed"
                    else [XCB_CLIENT, X11_APP])
@@ -2541,6 +2547,62 @@ def consent_permissions(*command):
     return value
 
 
+def user_settings_apps_store(action="get", background=None, notifications=None):
+    """Session user: read or restore the PermissionStore and GSettings keys
+    backed by GNOME Settings > Apps for SETTINGS_APPS_APP."""
+    from gi.repository import Gio, GLib
+    store = "org.freedesktop.impl.portal.PermissionStore"
+    entry = ("background", "background")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def ask(method, signature, *arguments):
+        return bus.call_sync(store, "/org/freedesktop/impl/portal/PermissionStore", store, method,
+                             GLib.Variant(signature, arguments), None, Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+    def read_bg():
+        try:
+            found = ask("Lookup", "(ss)", *entry)[0]
+        except GLib.Error as error:
+            if Gio.DBusError.get_remote_error(error) != "org.freedesktop.portal.Error.NotFound":
+                raise
+            found = {}
+        return list(found[SETTINGS_APPS_APP]) if SETTINGS_APPS_APP in found else None
+
+    if action == "restore":
+        if background == "none":
+            if read_bg() is not None:
+                ask("DeletePermission", "(sss)", *entry, SETTINGS_APPS_APP)
+        elif background in ("yes", "no"):
+            ask("SetPermission", "(sbsas)", entry[0], True, entry[1], SETTINGS_APPS_APP, [background])
+        else:
+            raise ValueError("invalid background permission value")
+        if notifications == "":
+            subprocess.run(["gsettings", "reset", SETTINGS_APPS_NOTIFY_SCHEMA, "enable"],
+                           check=True, capture_output=True, text=True, timeout=10)
+        elif notifications in ("true", "false"):
+            subprocess.run(["gsettings", "set", SETTINGS_APPS_NOTIFY_SCHEMA, "enable", notifications],
+                           check=True, capture_output=True, text=True, timeout=10)
+        else:
+            raise ValueError("invalid notification value")
+    elif action != "get":
+        raise ValueError("unknown settings-apps store action")
+
+    enable = subprocess.run(["gsettings", "get", SETTINGS_APPS_NOTIFY_SCHEMA, "enable"],
+                            check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    dconf_val = subprocess.run(["dconf", "read", f"{SETTINGS_APPS_NOTIFY_PATH}enable"],
+                               check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    return {"app": SETTINGS_APPS_APP, "background": read_bg(),
+            "notifications_enable": enable, "notifications_dconf": dconf_val}
+
+
+def settings_apps_store(action, *args):
+    if action == "get" and not args:
+        return consent_permissions("user-settings-apps-store", "get")
+    if action == "restore" and len(args) == 2 and args[0] in ("none", "yes", "no") and args[1] in ("", "true", "false"):
+        return consent_permissions("user-settings-apps-store", "restore", args[0], args[1])
+    raise ValueError("unknown settings-apps store request")
+
+
 # ---- V-CLOUDDRIVE-MOUNT ----------------------------------------------------
 
 CLOUDDRIVE_SERVICE = "tuna-clouddrive.service"
@@ -3489,6 +3551,9 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "user-consent-forget":
         print(json.dumps(user_consent_permissions(sys.argv[2])))
         return
+    if len(sys.argv) in (3, 5) and sys.argv[1] == "user-settings-apps-store":
+        print(json.dumps(user_settings_apps_store(*sys.argv[2:])))
+        return
     if len(sys.argv) == 3 and sys.argv[1] in ("user-media-settings", "user-media-state"):
         helper = user_media_settings if sys.argv[1].endswith("-settings") else user_media_state
         print(json.dumps(helper(sys.argv[2])))
@@ -3607,6 +3672,8 @@ def main():
         result = ime(action.removeprefix("app-ime-"), sys.argv[2])
     elif action == "app-client-permissions":
         result = consent_permissions("user-consent-permissions")
+    elif action == "app-settings-apps-store":
+        result = settings_apps_store(*sys.argv[2:])
     elif action.startswith("app-client-"):
         result = held_client(action.removeprefix("app-client-"), *sys.argv[2:])
     elif action.startswith("app-media-"):
