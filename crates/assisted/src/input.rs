@@ -353,7 +353,7 @@ impl Control {
 
     /// Passes one message to the sink, if control is on. What the tables, the
     /// held limit or the state do not admit is dropped.
-    fn apply(&self, message: InputMessage) {
+    pub(crate) fn apply(&self, message: InputMessage) {
         let mut inner = self.lock();
         if inner.state != State::On {
             // In flight at the end: discarded, and not an error.

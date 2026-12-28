@@ -314,10 +314,14 @@ failed the sink-replacement test; removing the `stream_taken` refusal and the se
 `read` together failed the second-stream test. Both tests were added after the first review found
 them uncovered. No red run was made before the first code, so a second pass did one for each check.
 It disabled each check of the control state, the stream gating, the length and table validation, the
-rate, held-key and overrun bounds, and every release (50 changes, one at a time) and ran the 19 gate
+rate, held-key and overrun bounds, and every release (50 changes, one at a time) and ran the gate
 tests. Every change but two failed at least one test, after the tests for 9 changes that first passed were
 tightened (a grant or refusal with no request, a second stream or grant, a release of a code not held,
-the host's own reset code, and a host's answers in the wrong place). Two checks stay without a failing
-test, because the stream limit makes them unreachable: the refusal of a second stream beside the first
-in `input::read`, and the discarding of a message that was read as control ended in `Control::apply`.
-Both are defence in depth behind the grant's one stream and the epoch check.
+the host's own reset code, and a host's answers in the wrong place). The two that did not were
+reachable, which a review of the first pass called unreachable by mistake. After a grant, an end and a
+grant the host's limit is 2, because it is only raised, so a helper can open two streams and the
+second reaches the refusal in `input::read`; `a_second_input_stream_beside_the_first_ends_the_session`
+covers it, and replacing that arm with `pending()` fails it and no other. A message read as control
+ends can reach `Control::apply` with control off, so `control_ending_resets_the_input_stream_and_discards_what_is_in_flight`
+calls `apply` then and checks that nothing is passed or counted; without the discard it fails. So every
+check disabled in this method, one at a time, now fails at least one of the 20 gate tests.

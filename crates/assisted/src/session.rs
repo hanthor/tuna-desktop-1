@@ -1,10 +1,16 @@
 //! The connection of a pairing, kept open as a session (ADR 0028, step 1).
 //!
-//! Its bidirectional stream carries only control messages, each one byte in
-//! pairing's framing: no input, clipboard or file. The host may also send
-//! frames, on the one unidirectional stream (step 4a). Nothing in this module
-//! captures anything.
-//! `org.tunaos.Assist1` holds one for each pairing it makes (step 2).
+//! Its bidirectional stream carries control messages, each one byte in
+//! pairing's framing: `alive`, `viewing`, `keyframe` and the endings, and the
+//! control ones of ADR 0030, step 1 (`control-request`, `control-stop`,
+//! `control-granted`, `control-refused`, `control-ended`). No clipboard or
+//! file. The host may also send frames, on a unidirectional stream (step 4a).
+//! After a `control-granted` the helper may open one unidirectional stream of
+//! input, for which the host raises its stream limit by one, and which it reads
+//! into an [`InputSink`] (see [`crate::input`]). Nothing in this module
+//! captures anything, and nothing reaches a portal, libei or a compositor.
+//! `org.tunaos.Assist1` holds one for each pairing it makes (step 2), and does
+//! not use the control or the input yet (ADR 0030, steps 2a to 4).
 //!
 //! An ending is told to the peer as the code the connection is closed with, so
 //! it needs no message of its own and a blocked stream cannot hold it up.
@@ -1787,6 +1793,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_input_stream_beside_the_first_ends_the_session() {
+        // Grant, end, grant: the host's limit only rises, so it now allows two
+        // streams, and this grant has taken none.
+        let (mut session, mut peer) = linked(Role::Host, CALM, 1 << 16).await;
+        peer.frame(&[CONTROL_REQUEST]).await;
+        assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
+        assert!(session.send(Notice::ControlGranted));
+        hears(&mut peer.recv, CONTROL_GRANTED).await;
+        assert!(session.send(Notice::ControlEnded));
+        hears(&mut peer.recv, CONTROL_ENDED).await;
+        peer.frame(&[CONTROL_REQUEST]).await;
+        assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
+        assert!(session.send(Notice::ControlGranted));
+        hears(&mut peer.recv, CONTROL_GRANTED).await;
+        // Both streams open, as the limit is two. The host takes the first and
+        // sees the second while it reads it.
+        let mut first = timeout(WAIT, peer.connection.open_uni())
+            .await
+            .expect("the first credit")
+            .unwrap();
+        let mut second = timeout(WAIT, peer.connection.open_uni())
+            .await
+            .expect("the second credit")
+            .unwrap();
+        put(&mut first, InputMessage::Motion { x: 1, y: 2 }).await;
+        put(&mut second, InputMessage::Motion { x: 3, y: 4 }).await;
+        assert_eq!(ended(&mut session).await, SessionEnd::Here(Cause::Protocol));
+        closes(&session, &peer, Cause::Protocol).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_malformed_or_over_long_input_message_ends_the_session() {
         let over_long = [0, MAX_INPUT_LEN as u8 + 1];
         let cases: [&[u8]; 4] = [&over_long, &[0, 1, 9], &[0, 4, 1, 0, 30, 2], &[0, 2, 4, 1]];
@@ -2090,6 +2127,16 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(session.ended.is_none());
+        // A message that was read just before the end reaches `apply` with
+        // control off: the stream is reset, so only a direct call shows it is
+        // discarded, and not counted as dropped.
+        session.control.apply(InputMessage::Motion { x: 9, y: 9 });
+        session.control.apply(InputMessage::Key {
+            code: 30,
+            pressed: true,
+        });
+        assert_eq!(recorder.count(), 1);
+        assert_eq!(session.input_dropped(), 0);
         // A later grant has its own stream, and the old one gave nothing.
         peer.frame(&[CONTROL_REQUEST]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
