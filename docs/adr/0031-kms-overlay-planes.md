@@ -39,8 +39,15 @@ default.
   it without a GPU.
 - The frame-wide exclusions are `direct_scanout::frame_blocker`, shared with
   `direct_scanout::plan`: unlit CRTC, lock screen, magnifier, HDR composition,
-  tint, blanking and rotation. An element is also kept in the composite when it
-  is colour managed, has no whole dmabuf, is cropped, scaled, upside down, of an
+  tint, blanking and rotation. `assign` adds two more frame-wide refusals: any
+  dimmed element (modal dim, size-change snapshots), and anything the renderer
+  draws in front of the scene (a later pass, or the tile preview between its
+  elements), because an overlay plane would hide it. `decor` lies beneath the
+  windows and the Night Light `effects` are `tinted`, so neither refuses. The
+  caller passes the index of the scene's pass and each element's alpha and
+  buffer transform. An element is also kept in the composite when it
+  is colour managed, is not fully opaque, has a buffer transform, has no whole
+  dmabuf, is cropped, scaled, upside down, of an
   unnamed or YUV layout, reaches outside the output, is covered by a composited
   element in front of it, is in a layout no overlay plane lists, is left
   without a plane, or is turned down by the atomic test. Each has its own

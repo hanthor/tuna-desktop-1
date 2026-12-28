@@ -6,8 +6,9 @@
 //! which element goes on which plane. Whatever it does not place is
 //! composited into the primary plane as before. The same conditions that rule
 //! out direct scanout rule this out for the whole frame
-//! ([`direct_scanout::frame_blocker`]), and the kernel's atomic test has the
-//! last word on every placement.
+//! ([`direct_scanout::frame_blocker`]), as do a dimmed element and anything
+//! the renderer draws in front of the scene, and the kernel's atomic test has
+//! the last word on every placement.
 //!
 //! Nothing calls it from the render path yet: the commit of the placed
 //! framebuffers follows in a later slice.
@@ -22,7 +23,7 @@
 use std::ffi::OsStr;
 
 use smithay::backend::allocator::{format::FormatSet, Format};
-use smithay::utils::{Buffer as BufferSpace, Physical, Rectangle};
+use smithay::utils::{Buffer as BufferSpace, Physical, Rectangle, Transform};
 
 use super::direct_scanout::{frame_blocker, scannable, Conditions, Fallback};
 use crate::native_repaint::FrameSignature;
@@ -62,6 +63,12 @@ pub(crate) struct Candidate {
     pub dmabuf: Option<Dmabuf>,
     /// The surface's colours are converted for the output.
     pub color_managed: bool,
+    /// How opaque the renderer draws it: an overlay plane shows the buffer
+    /// as it is, so only `1.0` may leave the composite.
+    pub alpha: f32,
+    /// The buffer transform the renderer applies, which a plane may only
+    /// apply as `Normal` here.
+    pub transform: Transform,
 }
 
 /// Why an element is composited.
@@ -106,12 +113,50 @@ fn eligible(candidate: &Candidate) -> Result<Dmabuf, Fallback> {
         return Err(Fallback::ColorManaged);
     }
     let dmabuf = candidate.dmabuf.ok_or(Fallback::NoDmabuf)?;
+    if candidate.alpha < 1.0 {
+        return Err(Fallback::Translucent);
+    }
     let whole = Rectangle::from_size((f64::from(dmabuf.size.0), f64::from(dmabuf.size.1)).into());
     let unscaled = dmabuf.size == (candidate.geometry.size.w, candidate.geometry.size.h);
-    if dmabuf.y_inverted || dmabuf.source != whole || !unscaled || !scannable(dmabuf.format) {
+    if candidate.transform != Transform::Normal
+        || dmabuf.y_inverted
+        || dmabuf.source != whole
+        || !unscaled
+        || !scannable(dmabuf.format)
+    {
         return Err(Fallback::Buffer);
     }
     Ok(dmabuf)
+}
+
+/// What keeps the renderer from leaving any of `signature`'s scene to a
+/// plane: the frame-wide conditions of direct scanout, and what the renderer
+/// draws in a way an overlay plane would hide or cannot do. Overlay planes
+/// lie above the primary plane, so a window on one is drawn over whatever the
+/// renderer puts in front of it.
+///
+/// - `dimmed` (modal dim, size-change snapshots, overview thumbnails) is the
+///   renderer's brightness.
+/// - A pass after `scene`, or the tile preview between the scene's elements
+///   (`under_tile`), is drawn in front of windows.
+///
+/// `decor` is drawn beneath the windows, on the primary plane, and `effects`
+/// are the Night Light gains that `conditions.tinted` already refuses, so
+/// neither stops a placement.
+fn frame_refusal(
+    conditions: Conditions,
+    signature: &FrameSignature,
+    scene: usize,
+) -> Option<Fallback> {
+    frame_blocker(conditions, signature).or_else(|| {
+        if !signature.dimmed.is_empty() {
+            Some(Fallback::Dimmed)
+        } else if signature.under_tile != 0 || !signature.nothing_over(scene) {
+            Some(Fallback::DrawnOver)
+        } else {
+            None
+        }
+    })
 }
 
 /// Give the elements of `candidates` (front to back) planes out of `planes`
@@ -121,18 +166,22 @@ fn eligible(candidate: &Candidate) -> Result<Dmabuf, Fallback> {
 /// scalers and `zpos` are joint: the test has to cover the primary plane and
 /// every overlay already chosen, not the element alone.
 ///
+/// `scene` is the index of the pass in `signature.groups` that the candidates
+/// are the elements of. The caller, which builds both, supplies it.
+///
 /// Every overlay lies above the primary plane, so an element may only leave
 /// the composite if no composited element in front of it overlaps it, and a
 /// nearer element takes a higher plane than a farther one.
 pub(crate) fn assign(
     conditions: Conditions,
     signature: &FrameSignature,
+    scene: usize,
     planes: &[Plane],
     candidates: &[Candidate],
     mut accepts: impl FnMut(&Candidate, &Plane, &[Placement]) -> bool,
 ) -> Assignment {
     let mut out = Assignment::default();
-    if let Some(blocker) = frame_blocker(conditions, signature) {
+    if let Some(blocker) = frame_refusal(conditions, signature, scene) {
         out.composited = (0..candidates.len())
             .map(|element| (element, Reason::Fallback(blocker)))
             .collect();
@@ -229,6 +278,8 @@ mod tests {
         hdr: false,
         tinted: false,
     };
+    /// The pass of the signature's groups that holds the candidates.
+    const SCENE: usize = 0;
     const ARGB: Format = Format {
         code: Fourcc::Argb8888,
         modifier: Modifier::Linear,
@@ -270,11 +321,13 @@ mod tests {
                 y_inverted: false,
             }),
             color_managed: false,
+            alpha: 1.0,
+            transform: Transform::Normal,
         }
     }
 
     fn run(planes: &[Plane], candidates: &[Candidate]) -> Assignment {
-        assign(LIT, &signature(), planes, candidates, |_, _, _| true)
+        assign(LIT, &signature(), SCENE, planes, candidates, |_, _, _| true)
     }
 
     #[test]
@@ -381,6 +434,7 @@ mod tests {
             let found = assign(
                 LIT,
                 &signature(),
+                SCENE,
                 &planes,
                 &[window(x, 300, 200)],
                 |_, _, _| {
@@ -409,6 +463,7 @@ mod tests {
         let found = assign(
             LIT,
             &signature(),
+            SCENE,
             &planes,
             &candidates,
             |candidate, plane, placed| {
@@ -426,9 +481,14 @@ mod tests {
         // a bandwidth budget would allow, however many planes are offered.
         let planes = [plane(10, &[ARGB]), plane(11, &[ARGB])];
         let candidates = [window(0, 300, 200), window(400, 300, 200)];
-        let found = assign(LIT, &signature(), &planes, &candidates, |_, _, placed| {
-            placed.is_empty()
-        });
+        let found = assign(
+            LIT,
+            &signature(),
+            SCENE,
+            &planes,
+            &candidates,
+            |_, _, placed| placed.is_empty(),
+        );
         assert_eq!(
             found.placed,
             [Placement {
@@ -445,6 +505,7 @@ mod tests {
         let refused = assign(
             LIT,
             &signature(),
+            SCENE,
             &planes,
             &[window(0, 300, 200)],
             |_, _, _| false,
@@ -457,6 +518,7 @@ mod tests {
         let lower = assign(
             LIT,
             &signature(),
+            SCENE,
             &planes,
             &[window(0, 300, 200)],
             |_, plane, _| plane.id == 10,
@@ -489,6 +551,22 @@ mod tests {
         let mut yuv = window(0, 300, 200);
         yuv.dmabuf.as_mut().unwrap().format.code = Fourcc::Nv12;
         cases.push((yuv, Fallback::Buffer));
+        let mut fading = window(0, 300, 200);
+        fading.alpha = 0.5;
+        cases.push((fading, Fallback::Translucent));
+        for transform in [
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped180,
+        ] {
+            // A 180 degree buffer is as large as the window: only the
+            // transform tells it from a plain one.
+            let mut turned = window(0, 300, 200);
+            turned.transform = transform;
+            cases.push((turned, Fallback::Buffer));
+        }
         for (case, (candidate, reason)) in cases.into_iter().enumerate() {
             let found = run(&planes, &[candidate]);
             assert!(found.placed.is_empty(), "{case}");
@@ -538,7 +616,14 @@ mod tests {
         ];
         for (conditions, signature, reason) in cases {
             // The test says yes to anything: the frame decides.
-            let found = assign(conditions, &signature, &planes, &candidates, |_, _, _| true);
+            let found = assign(
+                conditions,
+                &signature,
+                SCENE,
+                &planes,
+                &candidates,
+                |_, _, _| true,
+            );
             assert!(found.placed.is_empty(), "{reason:?}");
             assert_eq!(
                 found.composited,
@@ -553,10 +638,78 @@ mod tests {
         let mut shm = window(0, 300, 200);
         shm.dmabuf = None;
         let mut asked = 0;
-        assign(LIT, &signature(), &planes, &[shm], |_, _, _| {
+        assign(LIT, &signature(), SCENE, &planes, &[shm], |_, _, _| {
             asked += 1;
             true
         });
         assert_eq!(asked, 0);
+    }
+
+    /// A placed window on a plane, in a frame whose signature `change` alters.
+    fn frame_with(change: impl FnOnce(&mut FrameSignature)) -> Assignment {
+        let mut frame = signature();
+        change(&mut frame);
+        let planes = [plane(10, &[ARGB]), plane(11, &[ARGB])];
+        let candidates = [window(0, 300, 200), window(400, 300, 200)];
+        // The kernel says yes to anything: the frame decides.
+        assign(LIT, &frame, SCENE, &planes, &candidates, |_, _, _| true)
+    }
+
+    fn element() -> crate::native_repaint::ElementSignature {
+        use crate::native_repaint::{ElementSignature, Tracked};
+        use smithay::backend::renderer::element::solid::SolidColorBuffer;
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        use smithay::backend::renderer::element::Kind;
+        let buffer = SolidColorBuffer::new((10, 10), Color32F::BLACK);
+        let element =
+            SolidColorRenderElement::from_buffer(&buffer, (0, 0), 1.0, 1.0, Kind::Unspecified);
+        ElementSignature::capture(&Tracked::new(&element, 1.0))
+    }
+
+    #[test]
+    fn a_dimmed_element_composites_the_whole_frame() {
+        let found = frame_with(|frame| frame.dimmed = vec![(Id::new(), 0.5f32.to_bits())]);
+        assert!(found.placed.is_empty());
+        assert_eq!(
+            found.composited,
+            [
+                (0, Reason::Fallback(Fallback::Dimmed)),
+                (1, Reason::Fallback(Fallback::Dimmed))
+            ]
+        );
+    }
+
+    #[test]
+    fn what_the_renderer_draws_in_front_of_the_scene_composites_the_whole_frame() {
+        // A pass after the scene (the top layer, a flash, the effects).
+        let over = frame_with(|frame| frame.groups = vec![Vec::new(), vec![element()]]);
+        // The tile preview between the scene's elements.
+        let tile = frame_with(|frame| frame.under_tile = 1);
+        for found in [over, tile] {
+            assert!(found.placed.is_empty());
+            assert_eq!(
+                found.composited,
+                [
+                    (0, Reason::Fallback(Fallback::DrawnOver)),
+                    (1, Reason::Fallback(Fallback::DrawnOver))
+                ]
+            );
+        }
+        // The scene's own pass and empty passes after it stop nothing.
+        let scene = frame_with(|frame| frame.groups = vec![vec![element()], Vec::new()]);
+        assert_eq!(scene.placed.len(), 2);
+        // A pass beneath the scene lies under the planes too.
+        let mut beneath = signature();
+        beneath.groups = vec![vec![element()], vec![element()]];
+        let planes = [plane(10, &[ARGB])];
+        let found = assign(
+            LIT,
+            &beneath,
+            1,
+            &planes,
+            &[window(0, 300, 200)],
+            |_, _, _| true,
+        );
+        assert_eq!(found.placed.len(), 1);
     }
 }
