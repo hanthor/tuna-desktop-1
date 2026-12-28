@@ -218,8 +218,8 @@ step edit-menu super+s
 said "quick settings that can be edited" edit-menu "Take Screenshot" "button."
 tab_to edit-tile "Dark Style"
 said "a toggle that can be edited" edit-tile "Dark Style"
-step edit-menu-open shift+F10
-said "its menu" edit-menu-open "Move Earlier"
+step edit-menu-open Menu
+said "its menu" edit-menu-open "Move Earlier."
 step edit-close Escape Escape
 said "Escape goes back" edit-close "Beta button"
 gsettings set $QUICK editable false

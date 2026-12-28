@@ -413,11 +413,11 @@ class RunaSpeech(unittest.TestCase):
         self.assertEqual(install(self.steps), gtk.replace("orca-speech-artifacts", "speech-report"))
 
     def test_an_editable_toggle_opens_its_menu_by_keyboard(self):
-        """Quick settings are edited in place: a toggle's menu opens with Shift+F10 and Escape leaves it."""
+        """Quick settings are edited in place: a toggle's menu opens with the Menu key and Escape leaves it."""
         script = (ROOT / "runa/speech").read_text()
-        steps = re.search(r"^tab_to edit-tile .*?^step edit-close Escape$", script, re.M | re.S)
+        steps = re.search(r"^tab_to edit-tile .*?^step edit-close Escape", script, re.M | re.S)
         self.assertIsNotNone(steps)
-        self.assertIn("step edit-menu-open shift+F10", steps.group(0))
+        self.assertIn("step edit-menu-open Menu", steps.group(0))
         self.assertNotIn("Edit Quick Settings", script)
 
     def test_the_reply_banner_keeps_its_buttons_on_ubuntu(self):
