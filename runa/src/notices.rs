@@ -450,10 +450,11 @@ fn card(m: &MenuState, n: &Notice) -> El {
         .focusable(true)
         .on_key(move |m: &mut MenuState, key, _| closes(m, key, &[id]));
     let card = shell::message_coming(card);
-    match n.has_default {
-        true => m.does(card.role("button"), Cmd::Invoke(id, "default".into())),
-        false => card.role("article"),
-    }
+    let used = match n.has_default {
+        true => Cmd::Invoke(id, "default".into()),
+        false => Cmd::Activate(id),
+    };
+    m.does(card.role("button"), used)
 }
 
 fn player(m: &MenuState, p: &Player) -> El {
