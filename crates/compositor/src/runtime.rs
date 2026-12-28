@@ -10172,7 +10172,12 @@ impl Runtime {
                         );
                     }
                     self.manager.set_animation_settings(settings);
+                    let mode_settings = self.manager.mode_animation_settings();
+                    self.manager
+                        .workspace_slide_mut()
+                        .set_switch_animation(mode_settings.workspace_switch, mode_settings.time);
                     self.animation_keys = Some(keys);
+                    self.publish_state();
                 }
                 self.strip_swipe_niri = strip.touchpad_swipe.as_deref() != Some("gnome");
                 let fingers = strip
@@ -10311,6 +10316,10 @@ impl Runtime {
                 self.manager.set_mosaic(raw.previous == LayoutMode::Mosaic);
             }
             self.manager.set_layout_mode(&mut self.state, raw.mode);
+            let mode_settings = self.manager.mode_animation_settings();
+            self.manager
+                .workspace_slide_mut()
+                .set_switch_animation(mode_settings.workspace_switch, mode_settings.time);
             self.active_at = now;
             self.publish_state();
         }

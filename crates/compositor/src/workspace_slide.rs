@@ -1237,9 +1237,15 @@ impl WorkspaceSlide {
                 "record": self.record.as_ref().map(SlideRecord::json),
             })
         });
+        let switch_animation = match self.switch.0 {
+            Animation::Off => "off",
+            Animation::Easing { .. } => "easing",
+            Animation::Spring { .. } => "spring",
+        };
         serde_json::json!({
             "edge_feedback": self.edge_feedback,
             "right_to_left": self.right_to_left,
+            "switch_animation": switch_animation,
             "in_flight": flight,
             "history": self.finished.iter().map(SlideRecord::json).collect::<Vec<_>>(),
         })
@@ -2156,6 +2162,7 @@ mod tests {
         };
 
         let (mut slide, target) = swipe_halfway(MotionPolicy::default(), spring);
+        assert_eq!(slide.snapshot(t0)["switch_animation"], "spring");
         assert_eq!(target, Some(1));
         assert!((slide.velocity(t0) - 10.0).abs() < 1e-9);
         assert!((slide.value(t0).unwrap() - 0.5).abs() < 1e-9);
@@ -2202,9 +2209,30 @@ mod tests {
 
         // `off` settles at once.
         let (slide, target) = swipe_halfway(MotionPolicy::default(), Animation::Off);
+        assert_eq!(slide.snapshot(t0)["switch_animation"], "off");
         assert_eq!(target, Some(1));
         assert!(!slide.running());
         assert_eq!(slide.snapshot(t0)["history"][0]["duration_ms"], 0.0);
+
+        // Exact stiffness=500 flick (matching G-SCROLL-SWIPE-SPRING): 240 units
+        // in 20 ms -> velocity 12 units/ms, remaining 0.2 slot -> 516 ms spring
+        // settle (vs 100 ms under GNOME easing).
+        let spring_500 = Animation::Spring {
+            damping_ratio: 1.0,
+            stiffness: 500.0,
+            epsilon: 0.0001,
+        };
+        let mut flick = WorkspaceSlide::default();
+        assert_eq!(flick.snapshot(t0)["switch_animation"], "easing");
+        flick.set_switch_animation(spring_500, 0.25);
+        flick.observe(0, &[0, 1], STACK, MotionPolicy::default(), false, t0);
+        flick.begin_swipe(0, &[0, 1], STACK, MotionPolicy::default(), 43710, t0);
+        flick.update_swipe(-150.0, 43710);
+        flick.update_swipe(-90.0, 43730);
+        assert_eq!(flick.end_swipe(false, 43730, t0), Some(1));
+        let flick_record = flick.snapshot(t0)["in_flight"]["record"].clone();
+        assert_eq!(flick_record["velocity"], 12.0);
+        assert_eq!(flick_record["duration_ms"], 516.0);
     }
 
     #[test]
