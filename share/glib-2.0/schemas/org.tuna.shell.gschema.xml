@@ -194,6 +194,14 @@
     </key>
   </schema>
   <schema id="org.tuna.shell.strip" path="/org/tuna/shell/strip/">
+    <key name="show-bar-indicators" type="b">
+      <default>false</default>
+      <summary>Show the new-window position and focus mode in the top bar</summary>
+      <description>
+        niri shows neither. When on, the scrolling layout adds two top-bar
+        buttons whose menus set open-window-position and center-focused-column.
+      </description>
+    </key>
     <key name="focus-indicator" enum="org.tuna.shell.FocusIndicator">
       <default>'paperwm'</default>
       <summary>How the focused column is marked</summary>

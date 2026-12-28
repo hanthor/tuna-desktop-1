@@ -219,6 +219,11 @@
 - cargo:runtime::open_position_follow_tests::a_stale_key_does_not_undo_a_cycle
 - cargo:strip_position::tests::indicator_reads_both_keys
 - cargo:strip_position::tests::indicator_shows_only_in_scroll_mode
+- proof:G-STRIP-INDICATORS
+- cargo:strip_choices::tests::choosing_writes_the_key_and_refuses_unknown_values
+- cargo:strip_choices::tests::every_option_is_a_value_of_its_key
+- cargo:strip_menu::tests::a_row_sets_its_value_of_the_key
+- cargo:strip_menu::tests::the_focus_mode_menu_offers_its_own_values
 - cargo:strip_position::tests::every_position_has_its_own_icon_and_tooltip
 - cargo:take_mode_drops_taken_windows_as_columns
 - cargo:take_mode_drops_in_place_and_clears_on_mode_change
@@ -321,7 +326,7 @@
 
 **Evidence:**
 
-a Tuna Desktop extra with niri 26.04 as its reference (`docs/niri-parity.md`): 16px gaps on every side, columns tiled on every edge (no CSD shadow; X11 columns through `_GTK_EDGE_CONSTRAINTS`, so a frames-client frame drops its shadow too), new columns right of the focused one by default (Super+Shift+W cycles PaperWM's open-window-position right, left, start, end, below, above, the last two joining the focused column; asserted by scripts/tuna-scroll-proof; Super+T takes the focused window, Super+Ctrl+T adds another and Super+T drops them as columns right of the focused one, asserted by scripts/tuna-scroll-proof; the cycle is written to `org.tuna.shell.strip open-window-position`, which the compositor follows live and the top panel's indicator in `crates/shell-gtk/src/strip_position.rs` shows, with a per-position icon and tooltip, only in scroll mode; asserted by scripts/tuna-scroll-proof's `open-window-position written left`), the view scrolling the least that shows the focused column whole (niri's default), niri's 4px #7fc8ff focus ring;
+a Tuna Desktop extra with niri 26.04 as its reference (`docs/niri-parity.md`): 16px gaps on every side, columns tiled on every edge (no CSD shadow; X11 columns through `_GTK_EDGE_CONSTRAINTS`, so a frames-client frame drops its shadow too), new columns right of the focused one by default (Super+Shift+W cycles PaperWM's open-window-position right, left, start, end, below, above, the last two joining the focused column; asserted by scripts/tuna-scroll-proof; Super+T takes the focused window, Super+Ctrl+T adds another and Super+T drops them as columns right of the focused one, asserted by scripts/tuna-scroll-proof; the cycle is written to `org.tuna.shell.strip open-window-position`, which the compositor follows live and the top panel's indicator in `crates/shell-gtk/src/strip_position.rs` shows, with a per-position icon and tooltip, only in scroll mode and with `show-bar-indicators` on (off by default, as niri has no such indicator); the indicator is its own top-bar button whose menu sets the key; asserted by scripts/tuna-scroll-proof's `open-window-position written left`), the view scrolling the least that shows the focused column whole (niri's default), niri's 4px #7fc8ff focus ring;
 the view glides to its target on niri's default view-movement spring (critically damped, stiffness 800, epsilon 0.0001; `crates/compositor/src/spring.rs`), settling in about 0.4 s, while clients are configured once at the target and only drawn positions animate, windows moving and changing height inside a column on the same spring;
 columns hold several windows: Super+Shift+[ / Super+Shift+] consume a lone window into the bottom of the neighboring column or expel a shared one into a new column on that side keeping the column's width, Super+I / Super+O take the next column's top window and send the bottom one out (niri's actions; niri binds them to Mod+[ / Mod+] / Mod+, / Mod+., which PaperWM's keys took in #1989; GNOME 51 binds none of these chords), Super+Up/Down move focus inside a shared column and Shift moves the window;
 the shell control protocol focuses, moves and resizes the focused column and reports the columns (`StripAction`, `StripLayout`; #2014);
