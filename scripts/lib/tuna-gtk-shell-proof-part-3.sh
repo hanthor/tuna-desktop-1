@@ -2899,6 +2899,8 @@ strip_swipe begin 0 0 41000
 strip_swipe update 0 -150 41010
 cstate ".workspace_slide.in_flight | .following and .axis == \"vertical\" and .target_dx == 0 and .target_dy != 0 and $swipe_half_way" "three fingers half way up" ||
     fail G-SCROLL-SWIPE "150 units up did not hold the vertical slide half way: $(jq -c '.workspace_slide.in_flight' "$CSTATE")"
+cstate '.focus_indicator == "paperwm" and .selection_rect[1] < .focused_rect[1] - 100 and .selection_rect[0] == .focused_rect[0]' "selection slides with its workspace" ||
+    fail G-SCROLL-SWIPE "the PaperWM selection stayed behind the sliding workspace: $(jq -c '{selection_rect, focused_rect}' "$CSTATE")"
 strip_swipe update 0 -90 41020
 strip_swipe end 0 0 41600
 cstate ".active_workspace != $swipe_ws and .session_mode == \"scroll\" and (.overview_open | not)" "three fingers up" ||
@@ -2919,7 +2921,7 @@ cstate '.overview_open and .session_mode == "scroll"' "four fingers up" ||
     fail G-SCROLL-SWIPE "a four-finger up swipe did not open the overview in scroll mode"
 xdotool key Escape
 cstate '.overview_open == false' "overview closed after four fingers" || fail G-SCROLL-SWIPE "overview did not close"
-pass G-SCROLL-SWIPE "scroll mode's three-finger swipe moves the strip with niri's snapping and switches workspaces vertically, 300 units each; four fingers open the overview"
+pass G-SCROLL-SWIPE "scroll mode's three-finger swipe moves the strip with niri's snapping and switches workspaces vertically, 300 units each, the selection sliding with its workspace; four fingers open the overview"
 # strip-swipe-fingers (#2028): the sideways swipe that scrolls the strip.
 # With any other count, or 'disabled', GNOME's workspace tracker takes the
 # swipe and the strip stays where it is. That swipe slides sideways, GNOME's
