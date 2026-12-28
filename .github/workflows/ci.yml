@@ -695,6 +695,7 @@ jobs:
       - run: python3 scripts/tests/test_try_tuna_signature_gate.py
       # Every `cosign-release` is the one the verifier requires (#366).
       - run: python3 scripts/tests/test_cosign_pin.py
+      - run: shellcheck -S warning scripts/try-tuna-desktop scripts/try-tuna-desktop.sh
       - run: python3 scripts/lib/keyring-owner-proof-tests.py
       - run: python3 scripts/lib/keyring-sx-aes-tests.py
       - run: python3 scripts/lib/tray-absence-proof-tests.py
@@ -2801,7 +2802,7 @@ jobs:
             && grep -q '^test result: ok. 6 passed' "$RUNNER_TEMP/assist/app-bus.log" \
             && env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a env GDK_BACKEND=x11 TUNA_REQUIRE_DISPLAY=1 \
               cargo test --locked -p tuna-assist-app --test window -- --exact \
-              only_an_explicit_press_of_view_only_allows > "$RUNNER_TEMP/assist/app-window.log" 2>&1 \
+              window_widgets_on_a_real_display > "$RUNNER_TEMP/assist/app-window.log" 2>&1 \
             && grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/assist/app-window.log" \
             && env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a env GDK_BACKEND=x11 TUNA_REQUIRE_DISPLAY=1 \
               cargo test --locked -p tuna-assist-app --test delay -- --exact \
@@ -2845,11 +2846,11 @@ jobs:
             && grep -q '^test result: ok. 5 passed' "$RUNNER_TEMP/assist/viewer-bus.log" \
             && env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a env GDK_BACKEND=x11 TUNA_REQUIRE_DISPLAY=1 \
               cargo test --locked -p tuna-assist-app --test window -- --exact \
-              the_helper_chooses_a_host_and_types_a_code_before_connecting > "$RUNNER_TEMP/assist/viewer-window.log" 2>&1 \
+              window_widgets_on_a_real_display > "$RUNNER_TEMP/assist/viewer-window.log" 2>&1 \
             && grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/assist/viewer-window.log" \
             && env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a env GDK_BACKEND=x11 TUNA_REQUIRE_DISPLAY=1 \
               cargo test --locked -p tuna-assist-app --test window -- --exact \
-              the_picture_is_drawn_and_cleared_with_the_screen > "$RUNNER_TEMP/assist/viewer-picture.log" 2>&1 \
+              window_widgets_on_a_real_display > "$RUNNER_TEMP/assist/viewer-picture.log" 2>&1 \
             && grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/assist/viewer-picture.log"; then
             cat "$RUNNER_TEMP"/assist/viewer*.log
             printf '%s\n' 'G-ASSIST-VIEWER-LOGIC pass Against a stand-in org.tunaos.Assist1 on a private bus, the helper app opens the frame pipe before it lists hosts and picks none, calls Pair only for the host and code the person chose, never views a session that ended before Pair returned, decodes the vp8enc frames of the pipe into pictures and clears the picture when the session ends or a frame is refused; the code stays out of Debug output; on an X display Connect is insensitive until a host is chosen and a code typed, a contested host has a warning, the picture is drawn in a gtk4::Picture and cleared with the screen. No real service or accessibility journey is involved' >> "$RUNNER_TEMP/assist/assertions.txt"

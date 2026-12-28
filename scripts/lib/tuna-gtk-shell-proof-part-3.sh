@@ -6218,18 +6218,16 @@ swipe_timed update -90 40010
 cstate '.touchpad_swipe.active and .overview_open and .overview_progress == 1 and .overview_state > 1.299 and .overview_state < 1.301 and (.layers | any(.namespace == "tuna-shell-appgrid"))' "app grid held part way" ||
     fail G-SWIPE-APPGRID "a held swipe up from the window picker did not draw the app grid part way"
 snapshot_state "$CSTATE" "$ARTIFACTS/swipe-appgrid-held.json"
-# The shell's grid slides up with the fingers while it fades in (GNOME's
-# app display rises from below the monitor, overviewControls.js:113-134):
-# held 0.3 of the way it is partly opaque and partly shifted down. The
-# compositor logs the live opacity with three decimals and it lands a few
-# thousandths off 0.300 (0.302 on CI 50644455366), so the gate allows
-# 0.29-0.31 around 0.3 instead of matching the literal.
+# The shell's grid slides up with the fingers at full opacity (GNOME 51.2's
+# app display rises from below the monitor at opacity 255 in
+# app-grid-swipe-return, overviewControls.js:113-134): held 0.3 of the way
+# it is fully opaque and partly shifted down.
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-held opacity=" ||
     fail G-SWIPE-APPGRID "the shell's grid was not drawn part way while the swipe held it"
 grid_swipe_held="$(tail -c +"$((grid_swipe_mark + 1))" "$LOG" | grep "grid-anim grid-swipe-held " | tail -1)"
 [ -n "$grid_swipe_held" ] ||
     fail G-SWIPE-APPGRID "the shell's grid was not drawn part way while the swipe held it"
-echo "$grid_swipe_held" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["opacity"] >= 0.29 && v["opacity"] <= 0.31 && v["dy"] > 0 && v["dy"] < v["height"]) }' ||
+echo "$grid_swipe_held" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["opacity"] >= 0.99 && v["dy"] > 0 && v["dy"] < v["height"]) }' ||
     fail G-SWIPE-APPGRID "a held swipe did not draw the grid part way up from below the monitor"
 swipe_timed update -60 40020
 cstate '.touchpad_swipe.active and .overview_state > 1.499 and .overview_state < 1.501' "app grid follows" ||
@@ -6253,11 +6251,26 @@ cstate '.touchpad_swipe.active and .overview_state > 1.699 and .overview_state <
 swipe_timed update 600 41020
 cstate '.touchpad_swipe.active and .overview_state == 1 and .overview_open' "app grid bound" ||
     fail G-SWIPE-APPGRID "a swipe down from the app grid went past the window picker"
-swipe_timed end 0 41030
+# Bring the fingers back up part way and let go with no velocity left (the
+# history keeps only the last 150 ms, so one sample leaves none): the grid is
+# held 0.4 of the way in, and 1.4 is nearer the picker than the app grid.
+swipe_timed update -120 41400
+cstate '.touchpad_swipe.active and .overview_state > 1.399 and .overview_state < 1.401 and (.layers | any(.namespace == "tuna-shell-appgrid"))' "app grid held part way back" ||
+    fail G-SWIPE-APPGRID "the swipe did not hold the app grid part way after coming back up"
+swipe_timed end 0 41410
 cstate '.overview_open and .overview_state == 1 and (.overview_app_grid | not)' "back to the picker" ||
     fail G-SWIPE-APPGRID "the swipe down did not come back to the window picker"
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-out" ||
     fail G-SWIPE-APPGRID "the shell's grid did not leave on the swipe's release"
+# The release slides the grid back below the monitor at full opacity (GNOME
+# 51.2's app display stays at 255 in app-grid-swipe-return): it leaves from
+# where the fingers held it, opaque and part way down (0.6 of the grid's
+# height at state 1.4), and ends a grid's height down, still opaque.
+grid_swipe_release="$(tail -c +"$((grid_swipe_mark + 1))" "$LOG" | grep "grid-anim grid-swipe-release shown=false " | tail -1)"
+[ -n "$grid_swipe_release" ] ||
+    fail G-SWIPE-APPGRID "the shell's grid did not trace the swipe's release back to the window picker"
+echo "$grid_swipe_release" | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } exit !(v["height"] > 0 && v["from_opacity"] >= 0.99 && v["to_opacity"] >= 0.99 && v["from_dy"] > 0 && v["from_dy"] < v["height"] && v["to_dy"] == v["height"]) }' ||
+    fail G-SWIPE-APPGRID "the release did not slide the grid back down from where it was held at full opacity"
 log_wait "$grid_swipe_mark" "grid-anim grid-swipe-rest shown=false" ||
     fail G-SWIPE-APPGRID "the grid did not settle hidden after the swipe down"
 cstate '(.layers | any(.namespace == "tuna-shell-appgrid")) | not' "grid hidden" ||

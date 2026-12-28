@@ -834,9 +834,15 @@ fn mount_of_a_new_account_folder_survives_a_restart() {
 }
 
 /// Whether `path` is a mount, which is on another file system than its parent.
+/// A path that is gone is no mount: the folder is removed when its mount is
+/// detached, and the tests ask about it after that (the old `unwrap` panicked
+/// on the missing path instead of answering).
 fn is_mount(path: &Path) -> bool {
     let parent = path.parent().unwrap();
-    fs::metadata(path).unwrap().dev() != fs::metadata(parent).unwrap().dev()
+    match (fs::metadata(path), fs::metadata(parent)) {
+        (Ok(meta), Ok(parent)) => meta.dev() != parent.dev(),
+        _ => false,
+    }
 }
 
 #[test]
@@ -979,10 +985,16 @@ impl Followed {
     }
 
     /// The account is switched off: the folder is closed and moved back.
+    /// The wait is for the folder being back as a real folder, not merely
+    /// no longer a mount: between the unmount and the move back the folder
+    /// is gone, and a wait that only asks "not a mount" returns in that
+    /// gap, before its files are readable again.
     fn switch_off(&self) {
         self.goa.switch_files("a", false);
         wait_until("moved back", || {
-            self.folders() == 0 && !is_mount(&self.root)
+            self.folders() == 0
+                && !is_mount(&self.root)
+                && fs::read_to_string(self.root.join("a.txt")).ok().as_deref() == Some("one")
         });
     }
 

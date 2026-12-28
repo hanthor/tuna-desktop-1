@@ -2822,6 +2822,9 @@ impl Runtime {
         if let Some(saver) = &self.login_screen_saver {
             return saver.alpha(Instant::now());
         }
+        if self.lock.blank_suppressed() {
+            return 0.0;
+        }
         self.blank.alpha(self.lock.idle_ms(self.lock_now_ms()))
     }
 
@@ -8417,7 +8420,7 @@ impl Runtime {
                     self.lock.timeout_ms().saturating_sub(idle),
                 ));
             }
-            if self.blank.idle_ms > 0 {
+            if self.blank.idle_ms > 0 && !self.lock.blank_suppressed() {
                 if idle < self.blank.idle_ms {
                     due(Duration::from_millis(self.blank.idle_ms - idle));
                 } else if idle < self.blank.idle_ms.saturating_add(self.blank.fade_ms) {
@@ -8897,14 +8900,13 @@ impl Runtime {
         }
         self.queue_close_dialogs();
         // A lock-screen notification (#348): screenShield.js
-        // `_wakeUpScreen` lights the shield's lightboxes off. The idle
-        // shield starts a fresh stretch, but Mutter's idle monitor saw no
-        // user activity, and the lock stays latched. The lifted fade is
-        // drawn: a blanked, locked loop otherwise sleeps (#1122).
+        // `_wakeUpScreen` lights the shield's lightboxes off without
+        // faking user activity, keeping the lightbox off until the next
+        // real user activity and idle cycle. The lock stays latched, and
+        // `active_at` wakes the loop to draw the lifted fade (#1122).
         if outcome.wake_up_screen && self.is_locked() {
             self.transitions.wake_up_screen();
-            self.lock.note_input(self.lock_now_ms());
-            self.idle_since = Instant::now();
+            self.lock.wake_up_screen();
             self.active_at = Instant::now();
         }
         if let Some(request) = self.state.take_shortcut_consent_update() {

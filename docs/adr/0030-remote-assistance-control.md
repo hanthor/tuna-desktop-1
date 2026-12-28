@@ -312,5 +312,12 @@ The review of this step is an agent's, as for ADR 0028, and not an independent a
 Findings of the review so far, from mutation checks: removing the release in `Control::set_sink`
 failed the sink-replacement test; removing the `stream_taken` refusal and the second-stream branch in
 `read` together failed the second-stream test. Both tests were added after the first review found
-them uncovered. No red run was made before the first code, so not every other test is known to fail
-without the code it covers.
+them uncovered. No red run was made before the first code, so a second pass did one for each check.
+It disabled each check of the control state, the stream gating, the length and table validation, the
+rate, held-key and overrun bounds, and every release (50 changes, one at a time) and ran the 19 gate
+tests. Every change but two failed at least one test, after the tests for 9 changes that first passed were
+tightened (a grant or refusal with no request, a second stream or grant, a release of a code not held,
+the host's own reset code, and a host's answers in the wrong place). Two checks stay without a failing
+test, because the stream limit makes them unreachable: the refusal of a second stream beside the first
+in `input::read`, and the discarding of a message that was read as control ended in `Control::apply`.
+Both are defence in depth behind the grant's one stream and the epoch check.

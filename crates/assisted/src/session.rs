@@ -715,7 +715,12 @@ pub(crate) mod tests {
             wire::read(&mut recv).await.unwrap();
             (connection, send, recv)
         };
-        let ((connection, send, recv), accepted) = tokio::join!(dial, accept);
+        // One bound on every wait of the handshake and the first stream: a
+        // stalled one fails this test and does not hold the test binary.
+        let ((connection, send, recv), accepted) =
+            timeout(WAIT, async { tokio::join!(dial, accept) })
+                .await
+                .expect("the handshake and the first stream to finish");
         let session = Session::start(
             role,
             Link {
@@ -1444,6 +1449,10 @@ pub(crate) mod tests {
         lifetime: Duration::from_secs(60),
     };
 
+    /// How long a stream that must not open is waited for. Its limit is in the
+    /// handshake's parameters, so a stream that the host allowed opens at once.
+    const PROBE: Duration = Duration::from_millis(100);
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Seen {
         Key(u16, bool),
@@ -1512,6 +1521,24 @@ pub(crate) mod tests {
         (session, peer, input, recorder)
     }
 
+    /// Writes `message` five times every 10 ms, about 500 a second, until
+    /// control ends or `OVERRUN_LIMIT` and some grace have passed. Each write
+    /// is bounded: a stream nobody reads must fail the test, not hang it.
+    async fn flood(session: &Session, input: &mut SendStream, message: &[u8]) {
+        let began = Instant::now();
+        while session.control.is_on() && began.elapsed() < OVERRUN_LIMIT + Duration::from_secs(2) {
+            for _ in 0..5 {
+                let written = timeout(WAIT, input.write_all(message))
+                    .await
+                    .expect("a write to the input stream");
+                if written.is_err() {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn wait_for(mut done: impl FnMut() -> bool) {
         timeout(WAIT, async {
             while !done() {
@@ -1566,6 +1593,10 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn control_messages_are_accepted_in_their_places() {
         let (mut session, mut peer) = linked(Role::Host, CALM, 1 << 16).await;
+        // Nothing is answered before a request.
+        assert!(!session.send(Notice::ControlGranted));
+        assert!(!session.send(Notice::ControlRefused));
+        assert!(!session.send(Notice::ControlEnded));
         // A stop while control is off is ignored: it can cross `control-ended`.
         peer.frame(&[CONTROL_STOP]).await;
         peer.frame(&[CONTROL_REQUEST]).await;
@@ -1599,10 +1630,13 @@ pub(crate) mod tests {
         let granted: &[(Role, &[&[u8]])] = &[
             // A request while one waits, or while control is on.
             (Role::Host, &[&[CONTROL_REQUEST], &[CONTROL_REQUEST]]),
-            // What only the host says.
+            // What only the host says, with or without a request waiting.
             (Role::Host, &[&[CONTROL_GRANTED]]),
             (Role::Host, &[&[CONTROL_REFUSED]]),
             (Role::Host, &[&[CONTROL_ENDED]]),
+            (Role::Host, &[&[CONTROL_REQUEST], &[CONTROL_GRANTED]]),
+            (Role::Host, &[&[CONTROL_REQUEST], &[CONTROL_REFUSED]]),
+            (Role::Host, &[&[CONTROL_REQUEST], &[CONTROL_ENDED]]),
             // What only the helper says.
             (Role::Helper, &[&[CONTROL_REQUEST]]),
             (Role::Helper, &[&[CONTROL_STOP]]),
@@ -1623,11 +1657,22 @@ pub(crate) mod tests {
             );
             closes(&session, &peer, Cause::Protocol).await;
         }
-        // A request while control is on.
-        let (mut session, mut peer, _input, _) = controlled().await;
-        peer.frame(&[CONTROL_REQUEST]).await;
-        assert_eq!(ended(&mut session).await, SessionEnd::Here(Cause::Protocol));
-        closes(&session, &peer, Cause::Protocol).await;
+        // A request, or what only the host says, while control is on.
+        for message in [
+            CONTROL_REQUEST,
+            CONTROL_GRANTED,
+            CONTROL_REFUSED,
+            CONTROL_ENDED,
+        ] {
+            let (mut session, mut peer, _input, _) = controlled().await;
+            peer.frame(&[message]).await;
+            assert_eq!(
+                ended(&mut session).await,
+                SessionEnd::Here(Cause::Protocol),
+                "{message}"
+            );
+            closes(&session, &peer, Cause::Protocol).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1637,6 +1682,10 @@ pub(crate) mod tests {
         assert!(!session.send(Notice::ControlStop));
         assert!(session.send(Notice::ControlRequest));
         assert!(!session.send(Notice::ControlRequest));
+        // The host's answers are not the helper's to give.
+        assert!(!session.send(Notice::ControlGranted));
+        assert!(!session.send(Notice::ControlRefused));
+        assert!(!session.send(Notice::ControlEnded));
         hears(&mut peer.recv, CONTROL_REQUEST).await;
         peer.frame(&[CONTROL_REFUSED]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlRefused);
@@ -1661,7 +1710,7 @@ pub(crate) mod tests {
         peer.frame(&[CONTROL_REQUEST]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
         // No answer for a while, as before a timeout.
-        sleep(Duration::from_millis(700)).await;
+        sleep(Duration::from_millis(250)).await;
         assert!(session.send(Notice::ControlRefused));
         hears(&mut peer.recv, CONTROL_REFUSED).await;
         // The view is still up: the session answers and sends on.
@@ -1671,14 +1720,14 @@ pub(crate) mod tests {
         hears(&mut peer.recv, VIEWING).await;
         assert!(session.ended.is_none());
         // And a stream cannot be opened: nothing was granted.
-        let opened = timeout(Duration::from_millis(300), peer.connection.open_uni()).await;
+        let opened = timeout(PROBE, peer.connection.open_uni()).await;
         assert!(opened.is_err(), "a refusal left a stream allowed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn no_input_stream_opens_without_a_grant_and_one_opened_after_the_end_ends_it() {
         let (mut session, mut peer) = linked(Role::Host, CALM, 1 << 16).await;
-        let opened = timeout(Duration::from_millis(300), peer.connection.open_uni()).await;
+        let opened = timeout(PROBE, peer.connection.open_uni()).await;
         assert!(opened.is_err(), "the host allowed a stream before a grant");
         // The grant raises the limit by one, after the connection is up.
         peer.frame(&[CONTROL_REQUEST]).await;
@@ -1720,9 +1769,13 @@ pub(crate) mod tests {
         put(&mut second, InputMessage::Motion { x: 3, y: 4 }).await;
         assert_eq!(ended(&mut session).await, SessionEnd::Here(Cause::Protocol));
         closes(&session, &peer, Cause::Protocol).await;
+        drop((session, peer, input, second));
 
         // Beside the first, which is reset as the second is opened.
         let (mut session, peer, mut input, _) = controlled().await;
+        // The grant gave one stream: no second while the first is open.
+        let beside = timeout(PROBE, peer.connection.open_uni()).await;
+        assert!(beside.is_err(), "a grant allowed two streams");
         input.reset(VarInt::from_u32(1)).unwrap();
         let mut second = timeout(WAIT, peer.connection.open_uni())
             .await
@@ -1783,6 +1836,15 @@ pub(crate) mod tests {
             },
             InputMessage::Scroll { dx: 0, dy: -2 },
             InputMessage::Scroll { dx: 100, dy: 0 },
+            // A release of what is not held.
+            InputMessage::Key {
+                code: 31,
+                pressed: false,
+            },
+            InputMessage::Button {
+                code: 0x111,
+                pressed: false,
+            },
             InputMessage::Motion { x: 65535, y: 3 },
         ] {
             put(&mut input, message).await;
@@ -1800,7 +1862,7 @@ pub(crate) mod tests {
                 Seen::Motion(65535, 3),
             ]
         );
-        assert_eq!(session.input_dropped(), 4);
+        assert_eq!(session.input_dropped(), 6);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1823,16 +1885,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_two_second_overrun_ends_control_and_not_the_view() {
         let (mut session, mut peer, mut input, _recorder) = controlled().await;
-        let began = Instant::now();
         // About 500 a second, for longer than the limit.
-        while session.control.is_on() && began.elapsed() < OVERRUN_LIMIT + Duration::from_secs(3) {
-            for _ in 0..5 {
-                if input.write_all(&[0, 5, 3, 0, 1, 0, 1]).await.is_err() {
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+        flood(&session, &mut input, &[0, 5, 3, 0, 1, 0, 1]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlOverrun);
         hears(&mut peer.recv, CONTROL_ENDED).await;
         assert!(!session.control.is_on());
@@ -1939,12 +1993,14 @@ pub(crate) mod tests {
         assert!(session.send(Notice::ControlEnded));
         assert_eq!(released(&recorder), RELEASES);
         hears(&mut peer.recv, CONTROL_ENDED).await;
+        drop((session, peer, _input));
 
         // The helper stops it.
         let (mut session, mut peer, _input, recorder) = holding().await;
         peer.frame(&[CONTROL_STOP]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlStopped);
         assert_eq!(released(&recorder), RELEASES);
+        drop((session, peer, _input));
 
         // The input stream finishes while control is on.
         let (session, _peer, mut input, recorder) = holding().await;
@@ -1952,18 +2008,11 @@ pub(crate) mod tests {
         wait_for(|| recorder.count() == 7).await;
         assert_eq!(released(&recorder), RELEASES);
         assert!(session.control.is_on());
+        drop((session, _peer, input));
 
         // An overrun.
         let (mut session, _peer, mut input, recorder) = holding().await;
-        let began = Instant::now();
-        while session.control.is_on() && began.elapsed() < Duration::from_secs(6) {
-            for _ in 0..5 {
-                if input.write_all(&[0, 3, 4, 0, 0]).await.is_err() {
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+        flood(&session, &mut input, &[0, 3, 4, 0, 0]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlOverrun);
         assert_eq!(recorder.seen()[recorder.count() - 3..], RELEASES);
     }
@@ -1975,18 +2024,21 @@ pub(crate) mod tests {
         session.end();
         assert_eq!(ended(&mut session).await, SessionEnd::Here(Cause::Stopped));
         assert_eq!(released(&recorder), RELEASES);
+        drop((session, _peer, _input));
 
         // The peer closes the connection.
         let (mut session, peer, _input, recorder) = holding().await;
         peer.connection.close(VarInt::from_u32(1), b"");
         assert_eq!(ended(&mut session).await, SessionEnd::There(Cause::Stopped));
         assert_eq!(released(&recorder), RELEASES);
+        drop((session, peer, _input));
 
         // A protocol error.
         let (mut session, mut peer, _input, recorder) = holding().await;
         peer.frame(&[99]).await;
         assert_eq!(ended(&mut session).await, SessionEnd::Here(Cause::Protocol));
         assert_eq!(released(&recorder), RELEASES);
+        drop((session, peer, _input));
 
         // Silence.
         let timing = Timing {
@@ -2000,7 +2052,10 @@ pub(crate) mod tests {
         assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
         assert!(session.send(Notice::ControlGranted));
         hears(&mut peer.recv, CONTROL_GRANTED).await;
-        let mut input = peer.connection.open_uni().await.unwrap();
+        let mut input = timeout(WAIT, peer.connection.open_uni())
+            .await
+            .expect("the stream limit raised by the grant")
+            .unwrap();
         put(
             &mut input,
             InputMessage::Key {
@@ -2022,15 +2077,31 @@ pub(crate) mod tests {
         let told = timeout(WAIT, input.stopped())
             .await
             .expect("the stream to be reset");
-        assert!(matches!(told, Ok(Some(_))), "{told:?}");
+        // The host's own code, not the one a dropped stream is reset with.
+        assert!(
+            matches!(told, Ok(Some(code)) if code == VarInt::from_u32(1)),
+            "{told:?}"
+        );
         // What was already on its way is not an error, and is not passed on.
         let _ = input.write_all(&[0, 4, 1, 0, 30, 1]).await;
-        sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(100)).await;
         assert_eq!(recorder.count(), 1);
         assert!(timeout(Duration::from_millis(100), session.event())
             .await
             .is_err());
         assert!(session.ended.is_none());
+        // A later grant has its own stream, and the old one gave nothing.
+        peer.frame(&[CONTROL_REQUEST]).await;
+        assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
+        assert!(session.send(Notice::ControlGranted));
+        hears(&mut peer.recv, CONTROL_GRANTED).await;
+        let mut again = timeout(WAIT, peer.connection.open_uni())
+            .await
+            .expect("the credit of the second grant")
+            .unwrap();
+        put(&mut again, InputMessage::Motion { x: 5, y: 6 }).await;
+        wait_for(|| recorder.count() == 2).await;
+        assert_eq!(recorder.seen()[1], Seen::Motion(5, 6));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2061,7 +2132,10 @@ pub(crate) mod tests {
         assert_eq!(event(&mut host).await, SessionEvent::ControlRequested);
         assert!(host.send(Notice::ControlGranted));
         assert_eq!(event(&mut helper).await, SessionEvent::ControlGranted);
-        let mut input = helper.open_input().await.expect("the input stream");
+        let mut input = timeout(WAIT, helper.open_input())
+            .await
+            .expect("the input stream to open")
+            .expect("the input stream");
         input
             .send(InputMessage::Key {
                 code: 30,

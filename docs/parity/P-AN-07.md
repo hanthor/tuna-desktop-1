@@ -25,6 +25,7 @@
 - cargo:overview::tests::the_shadow_fills_the_picker_cards_rounded_corners_as_gnome_51
 - cargo:overview::tests::the_app_grid_card_radius_matches_the_gnome_51_capture
 - cargo:overview::tests::a_held_swipe_draws_the_card_as_the_gnome_51_capture
+- cargo:overview::tests::an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture
 - cargo:overview_card::tests::shadow_geometry_does_not_change_with_the_cards_size
 - cargo:the_app_grid_swap_matches_the_gnome_51_capture
 - cargo:the_app_grid_swap_previews_match_the_gnome_51_capture
@@ -85,6 +86,8 @@
 - cargo:grid_slide::tests::the_app_grid_takes_no_input_over_the_dash
 - cargo:layer::tests::the_top_bar_and_its_menus_stack_above_the_overview
 - cargo:grid_slide::tests::a_hide_never_raises_the_opacity
+- cargo:grid_slide::tests::a_held_app_grid_swipe_and_release_match_the_gnome_51_capture
+- cargo:grid_slide::tests::a_held_app_grid_swipe_and_release_slide_under_every_motion_policy
 - cargo:layer::tests::a_surface_with_an_open_menu_stacks_above_the_dash
 - cargo:search_fade::tests::the_search_fades_match_the_gnome_51_capture
 - cargo:search_fade::tests::the_search_fades_over_show_apps_match_the_gnome_51_capture
@@ -258,14 +261,21 @@ As a drag begins GNOME places the preview from its scale's `new-frame` handler, 
 `the_window_drag_dash_fade_matches_the_gnome_51_capture` holds the GTK shell's dash opacity to the capture within one byte level, both ways; the restore was ease-out-quad and is now ease-in-quad, as GNOME's.
 The capture's values are written into those two tests; no reference file is committed.
 Neither test compares pixels.
-The 750 ms revert of an accepted drop that changes nothing is not yet sampled: `overview-drag.js` now has a `drag-revert` direction (it drags the preview again and releases it over another preview of its workspace, whose workspace is made to accept the drop untouched; GNOME sets the actor back at once, eases its opacity over 750 ms and fades the dash back only when that ends, so the sampler completes the held transition and samples to 900 ms), and `scripts/tuna-overview-drag-reference` requires it, but no `gnome-reference-capture` run with mode `overview-drag` has recorded it yet and Tuna is not compared to it.
+The 750 ms revert of an accepted drop that changes nothing is not yet sampled: `overview-drag.js` now has a `drag-revert` direction (it drags the preview again and releases it over another preview of its workspace, whose workspace is made to accept the drop untouched; GNOME sets the actor back at once, eases its opacity over 750 ms and fades the dash back only when that ends, so the sampler completes the held transition and samples to 950 ms — the overview's labels and buttons take 200 ms more), and `scripts/tuna-overview-drag-reference` requires it, but no reference has been published yet: the first `gnome-reference-capture` run with mode `overview-drag` (52026871822) recorded the raw capture and the distiller rejected it, because the window ended at 900 ms while those trailing transitions run to 950 ms. Tuna is not compared to it.
 The dash's item and label transitions are compared too (below); paired GNOME 51 captures of the panel remain missing for the capture lane ([#499](https://github.com/tuna-os/tuna-desktop/issues/499)).
 The panel cannot be sampled this way: GNOME fades its background with a CSS transition whose timeline a script cannot reach (`tests/gnome-reference/overview-hover-panel.js`).
 
 Remaining GNOME 51 comparisons and captures, dash first:
 
-- a held swipe between the window picker and app grid (card corner radius and shadow);
 - the revert of an accepted drop that changes nothing (750 ms): the `drag-revert` capture is implemented and awaits a `gnome-reference-capture` run with mode `overview-drag`, then a comparison.
+
+A held three-finger swipe from the window picker toward the app grid (`app_grid_swipe`, `app-grid-swipe-return`) is captured on GNOME 51.2 (run 52026252748, image `f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74`, artifact `gnome51-overview-transitions`, not committed; 1280x800, scale 1): synthetic `TOUCHPAD_SWIPE` events from the settled window picker held at state 1.2 (`t=400`, `overview-app-grid-swipe-held-0.png`, card `[226.793, 104.8789, 782.4141, 469.6406]`) and 1.4 (`t=600`, `overview-app-grid-swipe-held-1.png`, card `[277.1875, 101.7188, 639.625, 384.3594]`) and released at `t=616` back to state 1 over 400 ms.
+`an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture` replays those events through `TouchpadSwipe` and `OverviewMotion`: `tracker_progress` (1.2 and 1.4), active card rectangle (within 0.9 px), corner radius (`scene.card_style(card, 1.0).radius` within 0.75 px of the top corners fitted to `overview-app-grid-swipe-held-{0,1}.png`: 10.94/11.89 px at 1.2 and 5.17/4.24 px at 1.4), shadow profile and inside-corner levels (within two 8-bit levels over the background of 38), release (`end_progress` 1, `duration_ms` 400) and settled card (`[179, 108, 922, 553]`) all match with no compositor code change.
+In the GTK shell (`crates/shell-gtk/src/grid_slide.rs`, `overview.rs`), GNOME's `app_display` is visible (`true`), slides up from below the monitor (`y = 686.3984` at 1.2 and `572.8008` at 1.4, matching `232 + swipe_slide(shown, 568)` = `686.4` and `572.8`) at full opacity (`255` at both holds and on release back to `y = 800`), while `search_results` stays hidden (`visible: false`, `opacity: 0`).
+Tuna's `hold_grid` and `settle_grid` previously faded opacity with `shown` (`0.2` and `0.4`) and to `0` on return; under full motion `swipe_hold` and `swipe_settle` now keep full opacity (`1.0`) while sliding, pinned by `grid_slide::tests::a_held_app_grid_swipe_and_release_match_the_gnome_51_capture`.
+The grid slides with the fingers and on release under every motion policy, as before, because following the fingers is not an animation (P-IN-02); only the opacity depends on the policy. Reduced Motion and animations off keep the earlier fade with `shown` and to `0` on return, as the capture was taken at default motion and does not speak to them (`grid_slide::tests::a_held_app_grid_swipe_and_release_slide_under_every_motion_policy`).
+`G-SWIPE-APPGRID` expects `opacity >= 0.99` mid-swipe and reads the release trace (`grid-swipe-release`): the swipe comes back up to state 1.4 and is let go with no velocity, so the grid leaves a full-opacity hold part way down (`0 < from_dy < height`) at full opacity and ends `height` px down on the window picker (`to_dy == height`).
+Neither test compares rendered Tuna pixels against GNOME's frames.
 
 The dash's item add and remove and its hover label are captured on GNOME 51.2 (`scripts/tuna-gnome-reference --overview-dash`, run 51888072513, image `1cdd3aa1ee0a95dd2dbc72058a9634104af4dcf9d238092d137ce7b7f2405988`), at 64 px icons:
 

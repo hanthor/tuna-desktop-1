@@ -1,9 +1,12 @@
 # CI-only paired DEV fixtures on the actual Published104870/index29097 base.
-# Both members install the same current source package and fixture dependencies;
-# only the fixture account's saved session differs. Stock GNOME/GDM bytes and
-# every original package version must survive unchanged. This is not shipped.
+# Both members install the same current source package and fixture dependencies.
+# They differ in the fixture account's saved session and in the environment.d
+# settings below. Stock GNOME/GDM bytes and every original package version must
+# survive unchanged. This is not shipped.
 # The pair compares motion, which Tuna turns off in a software-rendered guest
 # unless TUNA_FORCE_ANIMATIONS is set; GNOME does not read it.
+# The Tuna member alone also sets TUNA_HW_CURSOR (#1931, ADR 0015); GNOME does
+# not read it.
 ARG BASE_IMAGE=ghcr.io/tuna-os/marlin@sha256:104870f1a05fa0a75649ee4ed9952027b29ab12e53af83931ae69e8636e44c3f
 FROM ${BASE_IMAGE}
 SHELL ["/bin/bash", "-euxo", "pipefail", "-c"]
@@ -55,6 +58,9 @@ RUN case "$REFERENCE_SESSION" in gnome|tuna) ;; *) exit 1 ;; esac \
     && mkdir -p /usr/lib/environment.d \
     && echo TUNA_FORCE_ANIMATIONS=1 \
        > /usr/lib/environment.d/90-tuna-vm-reference.conf \
+    && if [ "$REFERENCE_SESSION" = tuna ]; then \
+         echo TUNA_HW_CURSOR=1 > /usr/lib/environment.d/91-tuna-vm-hw-cursor.conf; \
+       fi \
     && systemctl mask serial-getty@ttyS0.service \
     && systemctl add-wants multi-user.target qemu-guest-agent.service \
     && rm /tmp/tuna.pkg.tar.zst /tmp/tuna-package-info

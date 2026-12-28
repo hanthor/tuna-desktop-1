@@ -265,6 +265,10 @@ class PackagePolicy(unittest.TestCase):
                 ('usr/share/mime/packages/org.tuna.CloudDrive.xml', 'share/mime/packages/org.tuna.CloudDrive.xml'),
                 ('usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini',
                  'share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini'),
+                # 3f: the placeholders example ships as documentation, and
+                # scripts/tuna-release installs it at this path.
+                ('usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf',
+                 'share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf'),
                 ('usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml',
                  'share/glib-2.0/schemas/org.tuna.shell.gschema.xml'),
                 ('usr/share/gnome-control-center/keybindings/50-tuna-shell.xml',
@@ -301,7 +305,7 @@ class PackagePolicy(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.tools) + ':' + os.environ['PATH'], FIXTURE=str(self.stage))
         self.tool('dpkg-deb', '''case "$1" in
 -c) find "$FIXTURE" -type f | while read -r path; do echo "-rwxr-xr-x $path"; done ;;
--f) case "$3" in Version) echo 0.1.0 ;; Depends) echo 'libgtk4-layer-shell0 (>= 1.1), libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.4), libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4), libpam0g, gsettings-desktop-schemas, gnome-settings-daemon-common, python3, colord, gnome-color-manager' ;; Recommends) echo 'geoclue-2.0, ibus' ;; Replaces|Conflicts|Provides) echo roost ;; esac ;;  # tuna-rename: keep
+-f) case "$3" in Version) echo 0.1.0 ;; Depends) echo 'libgtk4-layer-shell0 (>= 1.1), libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.4), libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4), libpam0g, gsettings-desktop-schemas, gnome-settings-daemon-common, python3, colord, gnome-color-manager' ;; Recommends) echo 'geoclue-2.0, ibus, gstreamer1.0-tools, fuse3' ;; Replaces|Conflicts|Provides) echo roost ;; esac ;;  # tuna-rename: keep
 -x) cp -pR "$FIXTURE/." "$3/" ;;
 --ctrl-tarfile) tar --owner=0 --group=0 -C "$FIXTURE" -cf - ./conffiles ;;
 --fsys-tarfile) tar --owner=0 --group=0 -C "$FIXTURE" -cf - ./usr ./etc ;;
@@ -609,7 +613,7 @@ esac''')
 
     def test_missing_geoclue_recommendation_rejected(self):
         path = self.tools / 'dpkg-deb'
-        path.write_text(path.read_text().replace("'geoclue-2.0, ibus'", "'ibus'"))
+        path.write_text(path.read_text().replace("'geoclue-2.0, ibus, gstreamer1.0-tools, fuse3'", "'ibus, gstreamer1.0-tools, fuse3'"))
         self.assertNotEqual(self.check(), 0)
 
     def test_missing_or_non_executable_geoclue_helper_rejected(self):

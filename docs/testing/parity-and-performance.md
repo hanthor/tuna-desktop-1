@@ -215,6 +215,23 @@ The grid is then shown and hidden again with a landscape and a portrait window
 open (`app-grid-show-windows`, `app-grid-hide-windows`), which also record each
 window's frame and, at each sample, its preview's window rectangle and opacity.
 These two directions have not been captured yet.
+It also holds a three-finger touchpad swipe from the window picker towards the app
+grid (`app_grid_swipe`, `app-grid-swipe-return`), which `swipe-motion.js` does not.
+The input is synthetic, as there: events handed to the overview's own swipe tracker
+(natural scrolling set and read back), resting at about state 1.2 and 1.4 for a
+frame each, then released back to the window picker. It records the tracker's
+progress, the overview state and the card, app display, thumbnails and search
+results at each hold, the release and the settled picker. Run 52026252748
+(GNOME 51.2, image
+`f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74`, artifact
+`gnome51-overview-transitions`, not committed) captured it:
+`an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture`
+(`crates/compositor/src/overview.rs`) checks the compositor's held progress,
+card rectangle, corner radius and shadow levels against the held PNGs, and
+release target/duration;
+`a_held_app_grid_swipe_and_release_match_the_gnome_51_capture`
+(`crates/shell-gtk/src/grid_slide.rs`) checks `app_display` visibility, y
+offset and full opacity (`255`) at both holds and on release.
 `scripts/tuna-overview-transitions-reference` distils it and rejects a failed or
 incomplete capture, a direction that never moved and a preview that is missing,
 comes or goes, or never moves. The
@@ -238,7 +255,8 @@ The sampled values from run 51787792910 are written into
 virtual pointer, drags it, and releases it over the wallpaper (`drag-begin`,
 `drag-cancel`), then drags it again and releases it over another preview of its
 workspace, which accepts the drop without moving the window (`drag-revert`, the
-750 ms revert, sampled to 900 ms with the dash's fade back that follows it),
+750 ms revert, sampled to 950 ms with the dash's fade back and the overview
+labels' and buttons' 200 ms return that follow it),
 sampling the preview, the dash and the thumbnails strip the same way.
 `scripts/tuna-overview-drag-reference` distils it, and the
 `gnome-reference-capture` workflow runs both with mode `overview-drag`. The

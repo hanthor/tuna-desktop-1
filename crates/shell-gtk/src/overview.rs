@@ -3746,8 +3746,9 @@ impl OverviewUi {
     /// GNOME's overview swipe across the app grid at controls `state` (0
     /// desktop, 1 window picker, 2 app grid; overviewControls.js:757-797):
     /// while the fingers hold it above the window picker the grid shows
-    /// that far along (`_updateAppDisplayVisibility`, :576-586; drawn
-    /// with the grid's own fade). The release (`settle_ms`) sets Show Apps
+    /// that far along (`_updateAppDisplayVisibility`, :576-586; sliding
+    /// with the fingers under every motion policy, at full opacity under
+    /// full motion and fading in without it). The release (`settle_ms`) sets Show Apps
     /// for the app grid (`gestureEnd`, :781-786) and eases the grid there
     /// out-cubic over the compositor's settle time.
     pub fn follow_swipe(ui: &Rc<RefCell<Self>>, state: f64, settle_ms: Option<f64>) {
@@ -3872,8 +3873,13 @@ impl OverviewUi {
         let Some(content) = self.grid.child() else {
             return;
         };
-        if shown > 0.0 && !self.grid.is_visible() {
-            content.set_opacity(0.0);
+        let hold = crate::grid_slide::swipe_hold(
+            shown,
+            self.grid_height(),
+            crate::grid_animation::motion(),
+        );
+        if hold.visible && !self.grid.is_visible() {
+            content.set_opacity(hold.opacity);
             content.set_can_target(false);
             self.grid.set_visible(true);
         }
@@ -3882,14 +3888,14 @@ impl OverviewUi {
             self.grid_slide.stop();
             self.grid_search_fade.stop();
             content.set_can_focus(true);
-            content.set_opacity(shown);
-            let dy = crate::grid_animation::swipe_slide(shown, self.grid_height());
-            set_grid_slide(&content, dy);
+            content.set_opacity(hold.opacity);
+            set_grid_slide(&content, hold.dy);
             crate::grid_animation::trace(
                 "grid-swipe-held",
                 format_args!(
-                    "opacity={:.3} dy={dy:.1} height={:.1}",
+                    "opacity={:.3} dy={:.1} height={:.1}",
                     content.opacity(),
+                    hold.dy,
                     self.grid_height()
                 ),
             );
@@ -4326,7 +4332,25 @@ impl OverviewUi {
         } else {
             "grid-swipe-out"
         };
-        self.ease_grid_slide(shown, name, total, true, move |elapsed| {
+        let drawn = self
+            .grid
+            .child()
+            .filter(|_| self.grid.is_visible())
+            .map(|content| (content.opacity(), grid_slide(&content)));
+        let settle =
+            crate::grid_slide::swipe_settle(shown, anim::motion(), drawn, self.grid_height());
+        anim::trace(
+            "grid-swipe-release",
+            format_args!(
+                "shown={shown} from_opacity={:.3} to_opacity={:.3} from_dy={:.1} to_dy={:.1} height={:.1}",
+                settle.from_opacity,
+                settle.to_opacity,
+                settle.from_dy,
+                settle.to_dy,
+                self.grid_height()
+            ),
+        );
+        self.ease_grid_slide(shown, name, total, settle, true, move |elapsed| {
             if settle_ms > 0.0 {
                 anim::Curve::OutCubic.at(elapsed / settle_ms)
             } else {
@@ -4344,18 +4368,31 @@ impl OverviewUi {
         total: f64,
         at: impl Fn(f64) -> f64 + 'static,
     ) {
-        self.ease_grid_slide(shown, name, total, false, at);
+        let from_opacity = self
+            .grid
+            .child()
+            .filter(|_| self.grid.is_visible())
+            .map_or(0.0, |content| content.opacity());
+        let settle = crate::grid_slide::SwipeSettle {
+            slide: false,
+            from_opacity,
+            to_opacity: if shown { 1.0 } else { 0.0 },
+            from_dy: 0.0,
+            to_dy: 0.0,
+        };
+        self.ease_grid_slide(shown, name, total, settle, false, at);
     }
 
-    /// `ease_grid`; with `slide` (a swipe's release) the fade's curve also
-    /// takes the grid from where the fingers left it to below the monitor
-    /// (hidden) or its place.
+    /// `ease_grid`; with `settle.slide` (a swipe's release) the curve
+    /// also takes the grid from where the fingers left it to below the
+    /// monitor (hidden) or its place.
     fn ease_grid_slide(
         &self,
         shown: bool,
         name: &'static str,
         total: f64,
-        slide: bool,
+        settle: crate::grid_slide::SwipeSettle,
+        trace_rest: bool,
         at: impl Fn(f64) -> f64 + 'static,
     ) {
         self.apps_shown.set(shown);
@@ -4366,24 +4403,12 @@ impl OverviewUi {
             self.grid.set_visible(shown);
             return;
         };
-        let from = if self.grid.is_visible() {
-            content.opacity()
-        } else {
-            0.0
-        };
-        let to = if shown { 1.0 } else { 0.0 };
         self.grid_slide.stop();
         // A fade does not slide: whatever a slide left drawn goes home at
         // once.
-        if !slide {
+        if !settle.slide {
             set_grid_slide(&content, 0.0);
         }
-        let from_dy = grid_slide(&content);
-        let to_dy = if slide && !shown {
-            self.grid_height()
-        } else {
-            0.0
-        };
         if shown {
             self.grid.set_visible(true);
         }
@@ -4395,10 +4420,10 @@ impl OverviewUi {
             let grid = self.grid.downgrade();
             move |elapsed: f64| {
                 if let Some(content) = grid.upgrade().and_then(|grid| grid.child()) {
-                    let t = at(elapsed);
-                    content.set_opacity(crate::grid_animation::lerp(from, to, t));
-                    if slide {
-                        set_grid_slide(&content, crate::grid_animation::lerp(from_dy, to_dy, t));
+                    let (opacity, dy) = settle.at(at(elapsed));
+                    content.set_opacity(opacity);
+                    if settle.slide {
+                        set_grid_slide(&content, dy);
                     }
                 }
             }
@@ -4415,7 +4440,7 @@ impl OverviewUi {
                     }
                 }
                 let content = grid.upgrade().and_then(|grid| grid.child());
-                if let (true, Some(content)) = (slide, content) {
+                if let (true, Some(content)) = (trace_rest, content) {
                     crate::grid_animation::trace(
                         "grid-swipe-rest",
                         format_args!(

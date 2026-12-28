@@ -27,6 +27,7 @@ pub struct SessionLock {
     locked: bool,
     last_input_ms: u64,
     timeout_ms: u64,
+    blank_woken: bool,
 }
 
 impl SessionLock {
@@ -37,6 +38,7 @@ impl SessionLock {
             locked: false,
             last_input_ms: 0,
             timeout_ms,
+            blank_woken: false,
         }
     }
 
@@ -65,6 +67,7 @@ impl SessionLock {
     /// only: stale or reordered stamps are ignored. Never (un)locks.
     pub fn note_input(&mut self, timestamp_ms: u64) {
         self.last_input_ms = self.last_input_ms.max(timestamp_ms);
+        self.blank_woken = false;
     }
 
     /// An inhibitor's removal starts a fresh idle stretch even after a long
@@ -90,6 +93,7 @@ impl SessionLock {
     pub fn check_timeout(&mut self, now_ms: u64) -> bool {
         if !self.locked && self.idle_ms(now_ms) >= self.timeout_ms {
             self.locked = true;
+            self.blank_woken = false;
             return true;
         }
         false
@@ -97,7 +101,10 @@ impl SessionLock {
 
     /// Engage the lock at once (control-command set path). Idempotent.
     pub fn lock(&mut self) {
-        self.locked = true;
+        if !self.locked {
+            self.locked = true;
+            self.blank_woken = false;
+        }
     }
 
     /// Clear the lock (session-auth path, owned by the unlock task)
@@ -105,7 +112,21 @@ impl SessionLock {
     /// does not relock on the next check.
     pub fn unlock(&mut self, now_ms: u64) {
         self.locked = false;
+        self.blank_woken = false;
         self.last_input_ms = self.last_input_ms.max(now_ms);
+    }
+
+    /// Wake the lock-screen idle lightbox without faking user input, keeping
+    /// it suppressed until the next real user input or unlock.
+    pub fn wake_up_screen(&mut self) {
+        if self.locked {
+            self.blank_woken = true;
+        }
+    }
+
+    /// Whether the idle-fade lightbox is currently suppressed by a lock-screen wake.
+    pub fn blank_suppressed(&self) -> bool {
+        self.locked && self.blank_woken
     }
 }
 
@@ -236,6 +257,71 @@ mod tests {
     fn content_hidden_only_while_locked() {
         assert!(content_visible(false));
         assert!(!content_visible(true));
+    }
+
+    #[test]
+    fn wake_up_screen_suppresses_blanking_only_while_locked_until_input_or_unlock() {
+        let blank = IdleBlank::parse("2000\n10000\n");
+        let mut lock = SessionLock::new(1_000);
+        lock.note_input(500);
+
+        // Unlocked: waking does nothing and leaves last_input_ms untouched.
+        lock.wake_up_screen();
+        assert!(!lock.blank_suppressed());
+        assert!(!lock.is_locked());
+        assert_eq!(lock.last_input_ms(), 500);
+
+        // Locking clears/keeps suppression off and idle fades as normal.
+        assert!(lock.check_timeout(1_500));
+        assert!(lock.is_locked());
+        assert!(!lock.blank_suppressed());
+        assert_eq!(blank.alpha(lock.idle_ms(12_500)), 1.0);
+
+        // Notification wake while locked suppresses blanking without faking
+        // user input or unlocking, and an idempotent lock() keeps it.
+        lock.wake_up_screen();
+        assert!(lock.is_locked());
+        assert!(lock.blank_suppressed());
+        assert_eq!(lock.last_input_ms(), 500);
+        lock.lock();
+        assert!(lock.blank_suppressed());
+
+        // Time passing past idle-delay keeps suppression active until real input.
+        assert_eq!(lock.idle_ms(20_000), 19_500);
+        assert!(lock.blank_suppressed());
+
+        // Real input clears suppression without unlocking; the next idle fades again.
+        lock.note_input(20_000);
+        assert!(lock.is_locked());
+        assert!(!lock.blank_suppressed());
+        assert_eq!(lock.last_input_ms(), 20_000);
+        assert_eq!(blank.alpha(lock.idle_ms(21_999)), 0.0);
+        assert_eq!(blank.alpha(lock.idle_ms(27_000)), 0.75);
+        assert_eq!(blank.alpha(lock.idle_ms(32_000)), 1.0);
+
+        // Wake again, then unlock: suppression is cleared and a later lock fades again.
+        lock.wake_up_screen();
+        assert!(lock.blank_suppressed());
+        lock.unlock(33_000);
+        assert!(!lock.is_locked());
+        assert!(!lock.blank_suppressed());
+        lock.lock();
+        assert!(!lock.blank_suppressed());
+        assert_eq!(blank.alpha(lock.idle_ms(45_000)), 1.0);
+    }
+
+    #[test]
+    fn inhibitor_activity_clears_wake_suppression_only_when_idle_resets() {
+        let mut lock = SessionLock::new(1_000);
+        lock.lock();
+        lock.wake_up_screen();
+        assert!(lock.blank_suppressed());
+
+        assert!(!lock.inhibitor_activity(false, false, 5_000));
+        assert!(lock.blank_suppressed());
+
+        assert!(lock.inhibitor_activity(false, true, 6_000));
+        assert!(!lock.blank_suppressed());
     }
 }
 

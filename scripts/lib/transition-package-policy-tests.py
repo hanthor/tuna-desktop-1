@@ -45,6 +45,7 @@ CLOUDDRIVE_ENTRY = 'usr/share/applications/org.tuna.CloudDrive.desktop'
 CLOUDDRIVE_OPENER = 'usr/share/applications/org.tuna.CloudDrive.Open.desktop'
 CLOUDDRIVE_MIME = 'usr/share/mime/packages/org.tuna.CloudDrive.xml'
 CLOUDDRIVE_PROVIDER = 'usr/share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini'
+CLOUDDRIVE_PLACEHOLDERS = 'usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf'
 SHELL_SCHEMA = 'usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml'
 SHELL_KEYS = 'usr/share/gnome-control-center/keybindings/50-tuna-shell.xml'
 DICTATION_SCHEMA = 'usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml'
@@ -162,6 +163,9 @@ int main(int argc, char **argv) {
                            (CLOUDDRIVE_OPENER, (ROOT / 'share/applications/org.tuna.CloudDrive.Open.desktop').read_text()),
                            (CLOUDDRIVE_MIME, (ROOT / 'share/mime/packages/org.tuna.CloudDrive.xml').read_text()),
                            (CLOUDDRIVE_PROVIDER, (ROOT / 'share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini').read_text()),
+                           # 3f: the placeholders example ships as documentation, and
+                           # scripts/tuna-release installs it at this path.
+                           (CLOUDDRIVE_PLACEHOLDERS, (ROOT / 'share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf').read_text()),
                            (SHELL_SCHEMA, (ROOT / 'share/glib-2.0/schemas/org.tuna.shell.gschema.xml').read_text()),
                            (SHELL_KEYS, (ROOT / 'share/gnome-control-center/keybindings/50-tuna-shell.xml').read_text()),
                            (DICTATION_SCHEMA, (ROOT / 'share/glib-2.0/schemas/org.tuna.dictation.gschema.xml').read_text()),
@@ -174,7 +178,7 @@ Architecture: amd64
 Maintainer: Tuna fixture <fixture@example.invalid>
 Description: disposable archive policy fixture
 Depends: libgtk4-layer-shell0 (>= 1.1), libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.4), libgweather-4-0t64 (>= 4.4) | libgweather-4-0 (>= 4.4), libpam0g, gsettings-desktop-schemas, gnome-settings-daemon-common, python3, colord, gnome-color-manager
-Recommends: geoclue-2.0
+Recommends: geoclue-2.0, fuse3
 Replaces: roost
 Conflicts: roost
 Provides: roost

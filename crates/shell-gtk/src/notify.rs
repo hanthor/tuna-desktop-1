@@ -1562,8 +1562,10 @@ impl NotifyUi {
     /// default action, else its installed app opens (never for a notice of
     /// the shell's own) and takes the other notifications it sent with
     /// `Notify` away, unless they are resident (notificationDaemon.js
-    /// `source.open()`). Returns whether the notification now goes, for
-    /// the caller to remove, or else to refresh. One already gone or a
+    /// `source.open()`); without an installed app, it clears the other
+    /// non-resident `Notify` notifications from the same sending process
+    /// and app name when known. Returns whether the notification now goes,
+    /// for the caller to remove, or else to refresh. One already gone or a
     /// locked session does nothing.
     fn activate(&self, id: u64) -> bool {
         if self.locked.get() {
@@ -1573,15 +1575,34 @@ impl NotifyUi {
             let n = center.history().iter().find(|n| n.id == id)?;
             let app = (!n.shell_owned() && !n.app_id().is_empty()).then(|| n.app_id().to_owned());
             let has_default = n.actions().iter().any(|a| a.id == "default");
-            // Only a `Notify` one gets here with an app: the
-            // org.gtk.Notifications ones all have a default action.
-            let others: Vec<u64> = center
-                .history()
-                .iter()
-                .filter(|o| o.id != id && Some(o.app_id()) == app.as_deref())
-                .filter(|o| !o.resident() && !o.shell_owned() && o.gtk().is_none())
-                .map(|o| o.id)
-                .collect();
+            let others: Vec<u64> = if has_default || n.shell_owned() || n.gtk().is_some() {
+                Vec::new()
+            } else if let Some(app_id) = app.as_deref() {
+                // Only a `Notify` one gets here with an app: the
+                // org.gtk.Notifications ones all have a default action.
+                center
+                    .history()
+                    .iter()
+                    .filter(|o| o.id != id && o.app_id() == app_id)
+                    .filter(|o| !o.resident() && !o.shell_owned() && o.gtk().is_none())
+                    .map(|o| o.id)
+                    .collect()
+            } else if let Some(pid) = n.sender_pid() {
+                center
+                    .history()
+                    .iter()
+                    .filter(|o| {
+                        o.id != id
+                            && o.app_id().is_empty()
+                            && o.sender_pid() == Some(pid)
+                            && o.app() == n.app()
+                    })
+                    .filter(|o| !o.resident() && !o.shell_owned() && o.gtk().is_none())
+                    .map(|o| o.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Some((has_default, app, n.resident(), others))
         });
         let Some((has_default, app, resident, others)) = found else {
@@ -1590,15 +1611,17 @@ impl NotifyUi {
         if has_default {
             // A default action already used leaves nothing to run.
             self.press(id, "default");
-        } else if let Some(app_id) = app {
+        } else {
             self.settle_banner(id, resident);
             for &other in &others {
                 self.settle_banner(other, false);
             }
-            self.gtk_followup(&Invoked::Gtk {
-                app_id,
-                open_app: true,
-            });
+            if let Some(app_id) = app {
+                self.gtk_followup(&Invoked::Gtk {
+                    app_id,
+                    open_app: true,
+                });
+            }
             self.forget(&others);
         }
         !resident
@@ -5824,6 +5847,137 @@ mod gtk_action_lifecycle_tests {
         println!("NOTIFY-LIST-ACTIVATE pass a click, Enter or Space on a date-menu card and an action on a banner run once and take the notification away unless it is resident; actual GTK under Xvfb");
     }
 
+    /// The lock screen's media rows (`NotificationsBox`, messageList.js
+    /// `_addPlayer`/`_removePlayer`): a player added while the box shows
+    /// zooms in and settles at rest, a change of playback state updates
+    /// its message in place (the same widgets, no new zoom), and a player
+    /// that leaves zooms out, then takes the box with it.
+    fn prove_lock_media_motion(app: &gtk::Application) {
+        use crate::lock_notifications::{MediaActions, MediaEntry, NotificationsBox};
+        use crate::transient::{Frame, MotionBin};
+        use tuna_shell_control::MotionPolicy;
+        crate::motion::set(MotionPolicy::default());
+        fn bins(root: &gtk::Widget) -> Vec<MotionBin> {
+            let mut found = Vec::new();
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                match widget.clone().downcast::<MotionBin>() {
+                    Ok(bin) => found.push(bin),
+                    Err(widget) => found.extend(bins(&widget)),
+                }
+                child = widget.next_sibling();
+            }
+            found
+        }
+        let player = |bus: &str, title: &str, playing| MediaEntry {
+            bus_name: bus.to_owned(),
+            source: "Player".to_owned(),
+            source_icon: None,
+            title: title.to_owned(),
+            body: "Artist".to_owned(),
+            cover_url: None,
+            playing,
+            can_go_previous: true,
+            can_go_next: true,
+        };
+        let act: MediaActions = Rc::new(|_, _| {});
+        let lock = NotificationsBox::new();
+        let scroller = lock.widget().clone();
+        let window = gtk::Window::builder()
+            .application(app)
+            .default_width(480)
+            .default_height(600)
+            .child(&scroller)
+            .build();
+        window.present();
+        wait_for("the window maps", || window.is_mapped());
+        assert!(!scroller.is_visible(), "no players, no box");
+
+        // A player added while the window shows zooms in and settles.
+        let a = player("org.mpris.MediaPlayer2.a", "Song A", false);
+        lock.show_media(std::slice::from_ref(&a), &act);
+        assert!(scroller.is_visible());
+        let root = scroller.clone().upcast::<gtk::Widget>();
+        let rows = bins(&root);
+        assert_eq!(rows.len(), 1, "one MotionBin row per player");
+        let row_a = rows[0].clone();
+        assert!(row_a.frame().scale < 1.0, "{:?}", row_a.frame());
+        wait_for("the row settles", || row_a.frame() == Frame::REST);
+        let message_a = row_a.first_child().expect("the message");
+        let toggle = |message: &gtk::Widget| {
+            let mut buttons = Vec::new();
+            let mut stack = vec![message.clone()];
+            while let Some(widget) = stack.pop() {
+                if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    buttons.push(button.clone());
+                }
+                let mut child = widget.first_child();
+                while let Some(widget) = child {
+                    child = widget.next_sibling();
+                    stack.push(widget);
+                }
+            }
+            assert_eq!(buttons.len(), 3, "previous, play/pause, next");
+            buttons.into_iter().find_map(|b| {
+                let icon = b.icon_name()?;
+                icon.starts_with("media-playback")
+                    .then_some(icon.to_string())
+            })
+        };
+        assert_eq!(
+            toggle(&message_a).as_deref(),
+            Some("media-playback-start-symbolic")
+        );
+
+        // Playback state changes update that message where it stands.
+        let playing = MediaEntry {
+            playing: true,
+            ..a.clone()
+        };
+        lock.show_media(std::slice::from_ref(&playing), &act);
+        let rows = bins(&root);
+        assert_eq!(
+            rows.as_slice(),
+            std::slice::from_ref(&row_a),
+            "the row is kept, not rebuilt"
+        );
+        assert_eq!(row_a.first_child().as_ref(), Some(&message_a));
+        assert_eq!(row_a.frame(), Frame::REST, "an update does not zoom again");
+        assert_eq!(
+            toggle(&message_a).as_deref(),
+            Some("media-playback-pause-symbolic")
+        );
+
+        // A newer player zooms in on top; the first one stays at rest.
+        let b = player("org.mpris.MediaPlayer2.b", "Song B", false);
+        lock.show_media(&[b.clone(), playing.clone()], &act);
+        let rows = bins(&root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], row_a, "newest first");
+        assert_eq!(row_a.frame(), Frame::REST);
+        let row_b = rows[0].clone();
+        assert!(row_b.frame().scale < 1.0, "{:?}", row_b.frame());
+        wait_for("the newer row settles", || row_b.frame() == Frame::REST);
+
+        // One that leaves zooms out first, and the box stays while it does.
+        lock.show_media(std::slice::from_ref(&b), &act);
+        assert_eq!(bins(&root).len(), 2, "a departing row is still drawn");
+        assert!(scroller.is_visible());
+        assert!(!row_a.can_target());
+        assert_eq!(row_b.frame(), Frame::REST);
+        wait_for("the row leaves", || bins(&root).len() == 1);
+        assert_eq!(bins(&root).as_slice(), std::slice::from_ref(&row_b));
+        assert!(scroller.is_visible());
+
+        // The last one leaving hides the media box and the whole box.
+        lock.show_media(&[], &act);
+        assert!(scroller.is_visible(), "it zooms out first");
+        wait_for("the box hides", || !scroller.is_visible());
+        assert!(bins(&root).is_empty());
+        window.close();
+        println!("LOCK-MEDIA-MOTION pass actual GTK lock-screen media rows zoom in and out over MESSAGE_MS inside a mapped window, update in place on a playback change without a new zoom, keep newest-first order, and hide the box once the last one has left; Xvfb source scope only");
+    }
+
     /// What the open date menu lists is seen, as in GNOME: a notification
     /// listed there and not used never shows its banner when the menu
     /// closes, queued or arriving under the open menu, while the banner
@@ -6217,6 +6371,123 @@ mod gtk_action_lifecycle_tests {
             ui.clear.emit_clicked();
             settle(&ui);
         }
+
+        // Without a default action and without an installed app, activating
+        // clears other non-resident Notify notifications from the same
+        // sender_pid and app name (and stops them from bannering), while
+        // keeping resident ones, other sender_pids, other app names,
+        // installed apps, and sender_pid: None.
+        let unapped = |title: &str, sender_pid: Option<u32>| Incoming {
+            app: "Unapped".to_owned(),
+            title: title.to_owned(),
+            sender_pid,
+            ..Default::default()
+        };
+        for (from_card, resident) in [(true, false), (true, true), (false, false), (false, true)] {
+            if from_card {
+                open_menu();
+            }
+            banners.set(0);
+            opened.set(0);
+            let (used, kept) = {
+                let mut center = center.lock().unwrap();
+                let used = center.deliver(Incoming {
+                    resident,
+                    ..unapped("Used", Some(111))
+                });
+                // Normal urgency so it queues a banner that must not show.
+                center.deliver(unapped("Same pid", Some(111)));
+                let kept = [
+                    center.deliver(quiet(Incoming {
+                        resident: true,
+                        ..unapped("Resident same pid", Some(111))
+                    })),
+                    center.deliver(quiet(unapped("Other pid", Some(222)))),
+                    center.deliver(quiet(Incoming {
+                        app: "Other unapped".to_owned(),
+                        ..unapped("Different app same pid", Some(111))
+                    })),
+                    center.deliver(quiet(Incoming {
+                        sender_pid: Some(111),
+                        ..plain("Installed app")
+                    })),
+                    center.deliver(quiet(unapped("No pid", None))),
+                ];
+                (used, kept)
+            };
+            ui.refresh();
+            if from_card {
+                if let Some(group) = with_class(&list, "collapsed") {
+                    wait_for("the group is on screen", || group.is_mapped());
+                    group
+                        .downcast_ref::<gtk::Button>()
+                        .expect("the group is a button")
+                        .emit_clicked();
+                }
+                click(&card("Used"));
+                close_menu();
+            } else {
+                settle(&ui);
+                assert_eq!(ui.showing.get(), Some(used));
+                click(&with_class(ui.banner_box.upcast_ref(), "banner").unwrap());
+            }
+            let what = format!("un-apped from card: {from_card}, resident: {resident}");
+            assert_eq!(opened.get(), 0, "{what}");
+            let stays: Vec<u64> = resident.then_some(used).into_iter().chain(kept).collect();
+            assert_eq!(left(), stays, "{what}");
+            settle(&ui);
+            assert_eq!(banners.get(), i32::from(!from_card), "{what}");
+            ui.clear.emit_clicked();
+            settle(&ui);
+        }
+
+        // Restored un-apped notifications (sender_pid: None) still settle
+        // their own banner without taking other notifications away.
+        for (from_card, resident) in [(true, false), (true, true), (false, false), (false, true)] {
+            if from_card {
+                open_menu();
+            }
+            banners.set(0);
+            let (used, kept) = {
+                let mut center = center.lock().unwrap();
+                let used = center.deliver(Incoming {
+                    resident,
+                    ..unapped("Restored", None)
+                });
+                let kept = [
+                    center.deliver(quiet(unapped("Other none", None))),
+                    center.deliver(quiet(Incoming {
+                        app: "Other unapped".to_owned(),
+                        ..unapped("Different app none", None)
+                    })),
+                    center.deliver(quiet(unapped("Other pid", Some(333)))),
+                ];
+                (used, kept)
+            };
+            ui.refresh();
+            if from_card {
+                if let Some(group) = with_class(&list, "collapsed") {
+                    wait_for("the group is on screen", || group.is_mapped());
+                    group
+                        .downcast_ref::<gtk::Button>()
+                        .expect("the group is a button")
+                        .emit_clicked();
+                }
+                click(&card("Restored"));
+                close_menu();
+            } else {
+                settle(&ui);
+                assert_eq!(ui.showing.get(), Some(used));
+                click(&with_class(ui.banner_box.upcast_ref(), "banner").unwrap());
+            }
+            let what = format!("restored un-apped from card: {from_card}, resident: {resident}");
+            let stays: Vec<u64> = resident.then_some(used).into_iter().chain(kept).collect();
+            assert_eq!(left(), stays, "{what}");
+            settle(&ui);
+            assert_eq!(banners.get(), i32::from(!from_card), "{what}");
+            ui.clear.emit_clicked();
+            settle(&ui);
+        }
         window.close();
         ui.banner_window.close();
         println!("NOTIFY-OPEN-APP pass opening an app takes its other non-resident notifications away, and a card used in the date menu never banners as the menu closes; actual GTK under Xvfb");
@@ -6524,6 +6795,7 @@ mod gtk_action_lifecycle_tests {
         prove_activation(&app);
         prove_opening_an_app_settles_its_notifications(&app);
         prove_listed_notifications_are_seen(&app);
+        prove_lock_media_motion(&app);
         println!("G-NOTIFY-LOCAL-LIFECYCLE pass actual GTK clicked handlers and in-memory NotificationCenter; Xvfb source scope only");
     }
 }
