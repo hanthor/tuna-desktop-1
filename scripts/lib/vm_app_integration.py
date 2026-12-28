@@ -1,7 +1,7 @@
 """Host side of the marlin-vm app-integration boot (V-PICKER, V-INTROSPECT,
 V-XWAYLAND, V-X11-RESIZE/DIALOG/CLIPBOARD/CAPTURE, V-MULTI-OUTPUT, V-GLOBAL-SHORTCUTS, V-SWITCH-MONITOR,
 V-SCALE-MIXED, V-BACKGROUND-OUTPUTS, V-BACKGROUND-STOCK, V-PICKER-OUTPUTS, V-PICKER-FLATPAK, V-PICKER-TEARDOWN, V-CAPTURE-LOCK,
-V-CAPTURE-CAST-PIXELS, V-CAPTURE-SCREENSHOT, V-CAPTURE-PICK-COLOR, V-WORKSPACES-SETTINGS, V-MULTITASKING-SETTINGS-APPS-EDGES, V-REMOTE-LOCK, V-REMOVABLE-MEDIA,
+V-CAPTURE-CAST-PIXELS, V-CAPTURE-SCREENSHOT, V-CAPTURE-PICK-COLOR, V-WORKSPACES-SETTINGS, V-MULTITASKING-SETTINGS-APPS-EDGES, V-SETTINGS-APPS, V-REMOTE-LOCK, V-REMOVABLE-MEDIA,
 V-MOUNT-HANDLER, V-ENCRYPTED-MEDIA, V-IME,
 V-SHORTCUT-INHIBIT, V-VIEWPORTER, V-PROTOCOL-CLIENTS).
 
@@ -4768,12 +4768,8 @@ class Lane:
         initial_checked = bool(node["checked"])
         before = self.app("app-settings-apps-store", "get")
 
-        def matches(store, expected_checked, restoring=False):
-            if key == "background":
-                if expected_checked and restoring and before.get("background") is None:
-                    return store.get("background") in (["yes"], None)
-                return store.get("background") == (["yes"] if expected_checked else ["no"])
-            return store.get("notifications_enable") == ("true" if expected_checked else "false")
+        def matches(store, expected_checked):
+            return store.get(key) == (["yes"] if expected_checked else ["no"])
 
         self.qmp.click(*point)
         toggled_checked = not initial_checked
@@ -4797,7 +4793,7 @@ class Lane:
         self.qmp.click(*point)
         restored_store = wait_for(
             lambda: (s := self.app("app-settings-apps-store", "get"))
-            and (s if matches(s, initial_checked, restoring=True) else None),
+            and (s if matches(s, initial_checked) else None),
             15,
             f"restoring {title!r} did not update the backing store back to {initial_checked}",
         )
@@ -4867,11 +4863,12 @@ class Lane:
             self.frame("settings-apps.png")
 
             for key, title, subtitle in SETTINGS_APPS_TOGGLES:
-                if apps_switch_row(page_nodes, title, subtitle) is None:
-                    continue
                 self.toggle_apps_permission(key, title, subtitle, evidence)
                 page_nodes = self.settings_apps_tree()
                 last_tree = page_nodes
+            missing = [key for key, _, _ in SETTINGS_APPS_TOGGLES if key not in evidence["toggles"]]
+            if missing:
+                raise AppError(f"Settings > Apps did not toggle {', '.join(missing)}")
         except errors as error:
             failures.append(f"{type(error).__name__}: {error}")
             if last_tree is not None:
@@ -4884,14 +4881,11 @@ class Lane:
         finally:
             steps = [lambda: self.app("wm-settings", "close", self.settings_key)]
             if original_store is not None:
-                bg = original_store.get("background")
-                bg_arg = "none" if bg is None else (bg[0] if bg else "none")
-                notif_arg = original_store.get("notifications_dconf", "")
-                if bg_arg not in ("none", "yes", "no"):
-                    bg_arg = "none"
-                if notif_arg not in ("", "true", "false"):
-                    notif_arg = ""
-                steps.append(lambda: self.app("app-settings-apps-store", "restore", bg_arg, notif_arg))
+                def restore_store():
+                    bg_arg = serialize_settings_apps_store_value(original_store["background"], "background")
+                    notif_arg = serialize_settings_apps_store_value(original_store["notifications"], "notifications")
+                    return self.app("app-settings-apps-store", "restore", bg_arg, notif_arg)
+                steps.append(restore_store)
             for step in steps:
                 try:
                     step()
@@ -5545,6 +5539,13 @@ def is_marker_rgb(rgb):
     return rgb[0] > 200 and rgb[1] < 60 and rgb[2] > 200
 
 
+def serialize_settings_apps_store_value(value, key):
+    """Serialize one PermissionStore entry (`None` or `list[str]`), or fail."""
+    if value is not None and not (isinstance(value, list) and all(isinstance(item, str) for item in value)):
+        raise ValueError(f"unexpected {key} PermissionStore value: {value!r}")
+    return json.dumps(value)
+
+
 def apps_node_texts(nodes):
     """Cleaned name, description and text strings across showing AT-SPI nodes."""
     for node in nodes:
@@ -5981,8 +5982,8 @@ def run(qmp, connect, out, record, display_bus):
                "; ".join(settings_apps)[:900] if settings_apps else
                f"stock GNOME Settings' Apps page with {SETTINGS_APPS_ID} installed from tuna-vm: lists both native "
                "apps and the Flatpak app with neither No Apps Found nor Unable to List Apps, opens the Flatpak app's "
-               "Permissions page without App is not sandboxed, and toggles/verifies/restores present permission "
-               "controls against their backing stores (app-integration/settings-apps.json, settings-apps*.png)")
+               "Permissions page without App is not sandboxed, and toggles, verifies against PermissionStore, and "
+               "restores both Run in Background and Notifications (app-integration/settings-apps.json, settings-apps*.png)")
         from vm_removable_media import PASSED as media_passed, run as run_removable_media
         media = run_removable_media(lane)
         record("V-REMOVABLE-MEDIA", not media, "; ".join(media)[:900] if media else media_passed)

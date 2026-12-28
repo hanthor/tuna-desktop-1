@@ -520,15 +520,16 @@ def shell_tree(base):
 SETTINGS_PANELS = ("multitasking", "applications")
 
 
-def settings(base, action, key, panel="multitasking"):
+def settings(base, action, key, panel=None):
     """Stock GNOME Settings on `panel` (defaulting to Multitasking for
     V-WORKSPACES-SETTINGS): open it, read its AT-SPI tree, close it. The
     lane's keys do the rest."""
     if action == "open":
+        panel = "multitasking" if panel is None else panel
         if panel not in SETTINGS_PANELS:
             raise ValueError("unknown Settings panel")
         return base.start_settings(key, panel)
-    if panel != "multitasking":
+    if panel is not None:
         raise ValueError("unknown Settings action")
     if action == "tree":
         return json.loads(base.call_user(sys.executable, base.SELF, "--a11y-dump-all", str(base.settings_pid()),

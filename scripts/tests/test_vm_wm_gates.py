@@ -1323,7 +1323,8 @@ class DwellProbe(unittest.TestCase):
         self.assertEqual(self.guest.settings(base, "open", key, "applications"), {"pid": 11})
         base.start_settings.assert_called_once_with(key, "applications")
         for args in (("open", key, "sound"), ("open", key, "applications;id"),
-                     ("tree", key, "applications"), ("close", key, "applications")):
+                     ("tree", key, "applications"), ("close", key, "applications"),
+                     ("tree", key, "multitasking"), ("close", key, "multitasking")):
             with self.subTest(args), self.assertRaises(ValueError):
                 self.guest.settings(base, *args)
 
