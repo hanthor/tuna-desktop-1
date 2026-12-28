@@ -196,9 +196,11 @@ def changed(left, right):
 def is_surface_sync(frames, between, shown, start, end, settled, span):
     """Whether `between` captures only the brief two-process Wayland surface
     commit skew after the compositor already snapped to `end` (search/dash
-    mapping or unmapping), rather than a multi-frame overview animation or
-    slow fade."""
+    mapping or unmapping), rather than a multi-frame overview animation,
+    slow fade, or flicker."""
     if not between or span is None or span > RESOLVED_SECONDS:
+        return False
+    if any(shown[index] != "start" for index in range(between[0])):
         return False
     if any(shown[index] != "between" for index in range(between[0], settled)):
         return False

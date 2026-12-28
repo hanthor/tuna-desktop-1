@@ -736,6 +736,22 @@ class MotionResultTests(unittest.TestCase):
         self.assertEqual(len(measured["between"]), 3)
         self.assertEqual(measured["change_seconds"], 0.036)
 
+    def test_start_before_surface_sync_skew_is_none(self):
+        start = self._samples(90, chrome=False)
+        end = self._samples(190, chrome=True)
+        snapped_no_chrome = self._samples(190, chrome=False)
+        frames = [
+            (0.004, 0.010, start),
+            (0.010, 0.018, snapped_no_chrome),
+            (0.022, 0.030, end),
+        ]
+        result, intermediate, measured = prefs.motion_result(frames, start, end, 0.0)
+        self.assertEqual(result, "none")
+        self.assertIsNone(intermediate)
+        self.assertTrue(measured["surface_sync_only"])
+        self.assertEqual(len(measured["between"]), 1)
+        self.assertEqual(measured["change_seconds"], 0.026)
+
     def test_slow_surface_fade_past_resolved_seconds_is_intermediate(self):
         start = self._samples(190, chrome=True)
         end = self._samples(90, chrome=False)
@@ -776,6 +792,37 @@ class MotionResultTests(unittest.TestCase):
         end = self._samples(190, chrome=True)
         snapped_no_chrome = self._samples(190, chrome=False)
         frames = [(0.01, 0.02, snapped_no_chrome), (0.02, 0.03, start), (0.03, 0.04, end)]
+        result, intermediate, measured = prefs.motion_result(frames, start, end, 0.0)
+        self.assertEqual(result, "intermediate")
+        self.assertEqual(intermediate, 0)
+        self.assertFalse(measured["surface_sync_only"])
+
+    def test_end_before_between_is_intermediate(self):
+        start = self._samples(90, chrome=False)
+        end = self._samples(190, chrome=True)
+        snapped_no_chrome = self._samples(190, chrome=False)
+        cases = (
+            ("end_first", [(0.01, 0.02, end), (0.02, 0.03, snapped_no_chrome), (0.03, 0.04, end)], 1),
+            ("start_then_end",
+             [(0.01, 0.02, start), (0.02, 0.03, end), (0.03, 0.04, snapped_no_chrome), (0.04, 0.05, end)], 2),
+        )
+        for name, frames, expected_index in cases:
+            with self.subTest(name):
+                result, intermediate, measured = prefs.motion_result(frames, start, end, 0.0)
+                self.assertEqual(result, "intermediate")
+                self.assertEqual(intermediate, expected_index)
+                self.assertFalse(measured["surface_sync_only"])
+
+    def test_flicker_through_end_between_skew_frames_is_intermediate(self):
+        start = self._samples(90, chrome=False)
+        end = self._samples(190, chrome=True)
+        snapped_no_chrome = self._samples(190, chrome=False)
+        frames = [
+            (0.01, 0.02, snapped_no_chrome),
+            (0.02, 0.03, end),
+            (0.03, 0.04, snapped_no_chrome),
+            (0.04, 0.05, end),
+        ]
         result, intermediate, measured = prefs.motion_result(frames, start, end, 0.0)
         self.assertEqual(result, "intermediate")
         self.assertEqual(intermediate, 0)
