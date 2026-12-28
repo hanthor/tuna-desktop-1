@@ -1165,6 +1165,7 @@ OWNED = [
     ("scripts/lib/vm_lock_smartcard.py", ["marlin-vm"]),
     ("scripts/lib/marlin_smartcard_image.py", ["marlin-vm"]),
     ("scripts/check-marlin-smartcard-image", ["marlin-vm"]),
+    ("scripts/tuna-marlin-smartcard-image-proof", ["marlin-vm"]),
     ("scripts/lib/vm_lock_keyring.py", ["marlin-vm"]),
     ("scripts/lib/vm_lock_user_switch.py", ["marlin-vm"]),
     ("scripts/lib/vm_lock_second_user.py", ["marlin-vm"]),

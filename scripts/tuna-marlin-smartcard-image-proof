@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""tuna-marlin-smartcard-image-proof: the smart-card image probe on unpacked trees (#3123).
+
+Usage: scripts/tuna-marlin-smartcard-image-proof [--assertions FILE]
+
+Runs the real scripts/check-marlin-smartcard-image with --rootfs on a tree
+that has what tunaOS's smart-card login installs (the gdm-smartcard service
+with pam_sss.so require_cert_auth, sssd, opensc, pcsclite and ccid, an enabled
+pcscd.socket) and on trees that lack, mask or weaken one piece each. It reads
+no registry, so it shows that the probe tells those trees apart, not that a
+published image passes. Appends one line to FILE
+("<ID> pass|fail <description>"):
+
+  V-MARLIN-SMARTCARD-IMAGE-PROBE  the complete tree passes, with the service
+                                  file's own sha256 in the evidence, and each
+                                  incomplete one fails for that one reason
+
+Exits 1 when it fails.
+"""
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PROBE = ROOT / "scripts/check-marlin-smartcard-image"
+SERVICE = "etc/pam.d/gdm-smartcard"
+SOCKET_LINK = "etc/systemd/system/sockets.target.wants/pcscd.socket"
+DB = "usr/lib/sysimage/lib/pacman/local/"
+PAM = b"auth requisite pam_sss.so require_cert_auth allow_missing_name\nauth required pam_env.so\n"
+DIR = object()
+
+COMPLETE = {
+    SERVICE: PAM,
+    SOCKET_LINK: "/usr/lib/systemd/system/pcscd.socket",
+    DB + "sssd-2.9.0-1": DIR,
+    DB + "opensc-0.25.1-1": DIR,
+    DB + "pcsclite-2.2.3-1": DIR,
+    DB + "ccid-1.6.0-1": DIR,
+}
+
+# What each incomplete tree changes (None removes a path, bytes write a file,
+# a string links to it), and the words the probe must give as its one reason.
+BROKEN = {
+    "no service file": ({SERVICE: None}, "gdm-smartcard is missing"),
+    "pam_sss without require_cert_auth": ({SERVICE: b"auth requisite pam_sss.so\n"}, "require_cert_auth"),
+    "an optional pam_sss rule": ({SERVICE: b"auth optional pam_sss.so require_cert_auth\n"}, "require_cert_auth"),
+    "no sssd": ({DB + "sssd-2.9.0-1": None}, "package sssd is not installed"),
+    "no ccid": ({DB + "ccid-1.6.0-1": None}, "package ccid is not installed"),
+    "pcscd.socket not enabled": ({SOCKET_LINK: None}, "pcscd.socket is not enabled"),
+    "pcscd.socket linked to /dev/null": ({SOCKET_LINK: "/dev/null"}, "not to pcscd.socket"),
+    "pcscd.socket masked": ({"etc/systemd/system/pcscd.socket": "/dev/null"}, "pcscd.socket is masked"),
+}
+
+
+def build(root, changes):
+    """The complete tree under `root` with `changes` applied."""
+    for name, content in {**COMPLETE, **changes}.items():
+        path = Path(root, name)
+        if content is None:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content is DIR:
+            path.mkdir()
+        elif isinstance(content, str):
+            path.symlink_to(content)
+        else:
+            path.write_bytes(content)
+
+
+def probe(changes):
+    """(exit status, first result of the evidence) of the probe on that tree."""
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as out:
+        build(root, changes)
+        evidence = Path(out, "evidence.json")
+        run = subprocess.run([sys.executable, str(PROBE), "--rootfs", root, "--json", str(evidence)],
+                             capture_output=True, text=True)
+        if not evidence.exists():
+            return run.returncode, {"verdict": "none", "reasons": [run.stdout + run.stderr], "checks": {}}
+        return run.returncode, json.loads(evidence.read_text())["results"][0]
+
+
+def prove():
+    """The problems found, as sentences; none when the probe tells the trees apart."""
+    problems = []
+    code, result = probe({})
+    if code != 0 or result["verdict"] != "PASS":
+        problems.append(f"the complete tree did not pass: exit {code}, {result['reasons']}")
+    elif result["checks"]["pam_service"]["sha256"] != hashlib.sha256(PAM).hexdigest():
+        problems.append("the evidence's service file sha256 is not the file's")
+    for name, (changes, words) in BROKEN.items():
+        code, result = probe(changes)
+        if code != 1 or result["verdict"] != "FAIL" or len(result["reasons"]) != 1 or words not in result["reasons"][0]:
+            problems.append(f"{name}: exit {code}, reasons {result['reasons']}")
+    return problems
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--assertions", metavar="FILE", help="append the assertion line here")
+    args = parser.parse_args(argv)
+    problems = prove()
+    for problem in problems:
+        print("FAIL:", problem, file=sys.stderr)
+    description = ("The probe passes a tree with the gdm-smartcard service (pam_sss.so require_cert_auth), sssd, opensc, "
+                   "pcsclite, ccid and an enabled pcscd.socket, and fails each tree that lacks, masks or weakens one of "
+                   "them for that reason alone")
+    line = f"V-MARLIN-SMARTCARD-IMAGE-PROBE {'fail' if problems else 'pass'} {description}\n"
+    if args.assertions:
+        with open(args.assertions, "a", encoding="utf-8") as out:
+            out.write(line)
+    print(line, end="")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

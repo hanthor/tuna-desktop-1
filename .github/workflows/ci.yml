@@ -641,7 +641,8 @@ jobs:
       - run: python3 scripts/tests/test_vm_notify_settings.py
       - run: python3 scripts/tests/test_vm_usb_protection.py
       - run: python3 scripts/tests/test_vm_lock_smartcard.py
-      # The probe for a published marlin digest that carries tunaOS's smart-card login (#3123).
+      # The probe for a published marlin digest that carries tunaOS's smart-card login (#3123);
+      # the marlin-vm lane runs scripts/tuna-marlin-smartcard-image-proof, the gate the ledger cites.
       - run: python3 scripts/tests/test_marlin_smartcard_image.py
       - run: python3 scripts/tests/test_vm_lock_keyring.py
       - run: python3 scripts/tests/test_vm_lock_user_switch.py
@@ -5893,6 +5894,14 @@ jobs:
           df -h / /mnt
       # After the assertions, --tour drives a scripted feature tour
       # through QMP input and records it to tour/tuna-tour.webm.
+      # The probe for a published marlin digest that carries tunaOS's smart-card
+      # login (#3123), run on unpacked trees: no registry, no VM. The ledger
+      # reads its V-MARLIN-SMARTCARD-IMAGE-PROBE from the lifecycle artifact.
+      - name: Prove the smart-card image probe on unpacked trees
+        if: matrix.profile == 'lifecycle'
+        run: |
+          mkdir -p vm-lane-artifacts/smartcard-image-probe
+          scripts/tuna-marlin-smartcard-image-proof --assertions vm-lane-artifacts/smartcard-image-probe/assertions.txt
       - name: Boot the disk, assert the Tuna Desktop hardware session, record the tour
         if: matrix.profile == 'lifecycle'
         env:
@@ -6807,6 +6816,7 @@ jobs:
             --assertions ledger-in/hotplug/dock-monitors/assertions.txt \
             --assertions ledger-in/hw-cursor-lanes/assertions.txt \
             --assertions ledger-in/marlin-vm/assertions.txt \
+            --assertions ledger-in/marlin-vm/smartcard-image-probe/assertions.txt \
             --assertions ledger-in/colour-native/hdr/assertions.txt \
             --assertions ledger-in/colour-native/hdr/capture-assertions.txt \
             --assertions ledger-in/colour-native/hdr/unsupported-assertions.txt \

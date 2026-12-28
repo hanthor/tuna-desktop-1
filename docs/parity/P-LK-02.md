@@ -113,6 +113,7 @@
 - proof:V-LOCK-FAILLOCK
 - proof:V-LOCK-FPRINT
 - proof:V-LOCK-SMARTCARD-UNCONFIGURED
+- proof:V-MARLIN-SMARTCARD-IMAGE-PROBE
 - proof:V-LOCK-KEYRING
 - proof:V-LOCK-USER-SWITCH
 - proof:V-LOCK-SECOND-USER
@@ -143,7 +144,7 @@ Once the card is chosen the lock screen's clock says GNOME's "Insert smartcard" 
 Its unlock proofs are emulated (ADR 0008): a pam_sss stand-in under pam_wrapper whose card is a file, and a gsd-smartcard mock;
 no real sssd, card, reader or PIN pad, and not the installed stack.
 On the VM image built from source, which carries tunaOS's `gdm-smartcard` service (`pam_sss.so` with `require_cert_auth`, tunaOS#6149), V-LOCK-SMARTCARD-UNCONFIGURED proves that with no sssd configured the lock fails closed (Smartcard chosen by keyboard runs in GDM's worker, asks only to insert a card and, answered, ends unavailable, the session stays locked and the password unlocks), with nothing emulated.
-Published images, checked 2026-12-28 with `scripts/check-marlin-smartcard-image` (registry read by digest; #3123): `ghcr.io/tuna-os/marlin:tuna` `sha256:7078d6735ebaddc5ffc0e448016d42c5cea2d85a905b4384de340c94207285d2` (built 2026-12-19, tunaOS `d12a9bc`, before tunaOS 56afba964) fails: no `/etc/pam.d/gdm-smartcard`, no sssd, opensc or ccid, `pcscd.socket` not enabled. `ghcr.io/tuna-os/marlin:tuna-testing` `sha256:3efa41c0abef582eda6cecebd33e246d63ded35fb34f6ad27a86bd612ac2e11a` (built 2026-12-27, tunaOS `8f4a898`, 472 commits after 56afba964) passes: `/etc/pam.d/gdm-smartcard` (sha256 `aed7b0c69640bab7dc28c3cf8b4bb4334066dd3c34c67f8e0200c9ab8daeff13`) runs `pam_sss.so require_cert_auth allow_missing_name`, sssd, opensc, pcsclite and ccid are installed, `pcscd.socket` is enabled. The tag has since moved to a newer digest, so a later proof must pin one. The unlock leg on such a digest does not exist yet, so V-LOCK-SMARTCARD-UNCONFIGURED stays (#3123).
+Whether a published `marlin:tuna` or `marlin:tuna-testing` digest carries tunaOS's smart-card login (the service, sssd, opensc, pcsclite, ccid, an enabled `pcscd.socket`) is read from the registry by `scripts/check-marlin-smartcard-image` (#3123), which prints each digest with PASS or FAIL and its reasons; the tags move, so run it again before pinning a digest. V-MARLIN-SMARTCARD-IMAGE-PROBE runs the same script on unpacked trees, not on a registry image. The first results are in [the dated record](../marlin/2026-12-28-smartcard-image-probe/README.md). The unlock leg on a pinned digest does not exist yet, so V-LOCK-SMARTCARD-UNCONFIGURED stays (#3123).
 Smart-card unlock with a real `pam_sss.so` and sssd, SSSD's switchable mechanisms with a real sssd, a physical card and reader, and the published image are not proven.
 V-LOCK-KEYRING runs the login keyring on the VM image built from source with the real GDM, `pam_gnome_keyring.so` and `gnome-keyring-daemon`, nothing emulated: GDM's password login leaves it unlocked, and once locked over D-Bus it stays locked with the session, a wrong lock-screen password opens neither, and the right one opens both without a prompt;
 the gate is wired for the published image from the first release whose harness contains it; run 52008886257 passed it on the `marlin:tuna-testing` image (`tuna-desktop 1.0.0beta.4-1`, harness e6b86789e), but that run failed other strict gates, so the published image is not qualified;

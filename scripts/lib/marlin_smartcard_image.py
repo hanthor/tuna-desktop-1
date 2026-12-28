@@ -11,12 +11,18 @@ and only the few paths below are kept. Nothing is written to disk, and no
 podman or skopeo is needed. `--rootfs DIR` checks an unpacked tree instead.
 PASS needs every content check; the base commit is recorded and fails only
 when it is known to be older than the tunaOS commit.
+
+The service file is found as Linux-PAM finds it: `/etc/pam.d` first, then
+`/usr/etc/pam.d` and `/usr/lib/pam.d`, and the first one present counts. The
+check reads the `auth` line that runs `pam_sss.so`, not the whole stack, so it
+shows what the image ships, not what a login does with it.
 """
 import argparse
 import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -30,9 +36,13 @@ TUNAOS_COMMIT = "56afba964"
 TUNAOS_REPO = "tuna-os/tunaOS"
 DEFAULT_IMAGES = ("ghcr.io/tuna-os/marlin:tuna", "ghcr.io/tuna-os/marlin:tuna-testing")
 SERVICE = "gdm-smartcard"
-PAM_FILES = ("etc/pam.d/gdm-smartcard", "usr/etc/pam.d/gdm-smartcard")
-SOCKET_LINKS = ("etc/systemd/system/sockets.target.wants/pcscd.socket",
-                "usr/lib/systemd/system/sockets.target.wants/pcscd.socket")
+PAM_FILES = ("etc/pam.d/gdm-smartcard", "usr/etc/pam.d/gdm-smartcard", "usr/lib/pam.d/gdm-smartcard")
+SOCKET = "pcscd.socket"
+# The enable link in /etc shadows the vendor one in /usr/lib; /etc's unit name
+# linked to /dev/null masks the unit.
+SOCKET_LINKS = ("etc/systemd/system/sockets.target.wants/" + SOCKET,
+                "usr/lib/systemd/system/sockets.target.wants/" + SOCKET)
+SOCKET_MASKS = ("etc/systemd/system/" + SOCKET,)
 DB_DIRS = ("usr/lib/sysimage/lib/pacman/local/", "var/lib/pacman/local/")
 PACKAGES = ("sssd", "opensc", "pcsclite", "ccid")
 MAX_FILE = 65536
@@ -43,6 +53,11 @@ ACCEPT = ", ".join(INDEX_TYPES + ("application/vnd.oci.image.manifest.v1+json",
 TIMEOUT = 60
 
 
+def normalize(name):
+    """A tar member's path from the image root, without `./`, `..` or a trailing slash."""
+    return posixpath.normpath("/" + name)[1:]
+
+
 class Rootfs:
     """The paths of interest from a stack of layers: small files, symlinks
     and the names of installed packages."""
@@ -50,39 +65,43 @@ class Rootfs:
     def __init__(self):
         self.files, self.links, self.packages = {}, {}, {}
 
-    def forget(self, path):
-        prefix = path + "/"
+    def forget(self, path, keep=()):
+        """Drop `path` and what is under it, except the paths in `keep`: a
+        whiteout hides what lower layers hold, not what its own layer added."""
+        prefix = path + "/" if path else ""
         for table in (self.files, self.links):
-            for key in [k for k in table if k == path or k.startswith(prefix)]:
+            for key in [k for k in table if (k == path or k.startswith(prefix)) and k not in keep]:
                 del table[key]
-        for key in [k for k, v in self.packages.items() if v == path or v.startswith(prefix)]:
+        for key in [k for k, v in self.packages.items() if (v == path or v.startswith(prefix)) and v not in keep]:
             del self.packages[key]
 
-    def add(self, member, read):
-        path = member.name.lstrip("./").rstrip("/")
+    def add(self, member, path, read):
         if member.isdir():
             for base in DB_DIRS:
                 rest = path[len(base):] if path.startswith(base) else ""
                 found = re.fullmatch(r"(.+)-[^-]+-[^-]+", rest)
                 if found and found.group(1) in PACKAGES:
                     self.packages[found.group(1)] = path
-        elif member.issym() and path in SOCKET_LINKS:
+        elif member.issym() and path in (*SOCKET_LINKS, *SOCKET_MASKS, *PAM_FILES):
             self.links[path] = member.linkname
         elif member.isreg() and path in PAM_FILES and member.size <= MAX_FILE:
             self.files[path] = read()
 
     def apply(self, tar):
         """Add one layer, which may whiteout what an earlier one put there."""
+        added = set()
         for member in tar:
-            directory, _, name = member.name.lstrip("./").rpartition("/")
+            path = normalize(member.name)
+            directory, _, name = path.rpartition("/")
             if name == ".wh..wh..opq":
-                self.forget(directory)
+                self.forget(directory, added)
             elif name.startswith(".wh."):
-                self.forget(directory + "/" + name[4:] if directory else name[4:])
+                self.forget(directory + "/" + name[4:] if directory else name[4:], added)
             else:
                 if not member.isdir():
-                    self.forget(member.name.lstrip("./"))
-                self.add(member, lambda m=member: tar.extractfile(m).read())
+                    self.forget(path)
+                self.add(member, path, lambda m=member: tar.extractfile(m).read())
+                added.add(path)
 
 
 def scan_dir(root):
@@ -90,7 +109,7 @@ def scan_dir(root):
     rootfs = Rootfs()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as out:
-        for base in (*PAM_FILES, *SOCKET_LINKS):
+        for base in (*PAM_FILES, *SOCKET_LINKS, *SOCKET_MASKS):
             full = os.path.join(root, base)
             if os.path.lexists(full):
                 out.add(full, arcname=base)
@@ -128,25 +147,69 @@ def compare_status(commit, fetch):
     return status if status in ("ahead", "identical", "behind", "diverged") else "unknown"
 
 
+STRONG_CONTROLS = ("required", "requisite", "sufficient")
+
+
+def pam_lines(text):
+    """The rules of a PAM file as (type, control, module, arguments): comments
+    cut at `#`, backslash continuations joined, a bracketed control kept whole,
+    and a leading `-` on the type (module may be missing) dropped."""
+    rules = []
+    for line in re.sub(r"\\\n", " ", text).splitlines():
+        tokens = re.findall(r"\[[^\]]*\]|\S+", line.split("#", 1)[0])
+        if len(tokens) >= 3:
+            rules.append((tokens[0].lstrip("-"), tokens[1], tokens[2], tokens[3:]))
+    return rules
+
+
+def enforces_cert_auth(rule):
+    """Is this the `auth` rule that makes pam_sss.so demand a certificate, in
+    a control that a failure of it cannot slip past?"""
+    kind, control, module, arguments = rule
+    if kind != "auth" or posixpath.basename(module) != "pam_sss.so" or "require_cert_auth" not in arguments:
+        return False
+    if control.startswith("["):
+        return bool(re.search(r"\bdefault=(die|bad)\b", control))
+    return control in STRONG_CONTROLS
+
+
+def socket_state(rootfs):
+    """(enabled, reason): the effective enable link, /etc's before the vendor's,
+    must name pcscd.socket, and /etc must not mask the unit."""
+    mask = next((p for p in SOCKET_MASKS if p in rootfs.links), "")
+    if mask and rootfs.links[mask] == "/dev/null":
+        return False, f"{SOCKET} is masked ({mask} is a link to /dev/null)"
+    link = next((p for p in SOCKET_LINKS if p in rootfs.links), "")
+    if not link:
+        return False, f"{SOCKET} is not enabled in sockets.target.wants"
+    target = rootfs.links[link]
+    if posixpath.basename(target) != SOCKET:
+        return False, f"{link} links to {target}, not to {SOCKET}"
+    return True, ""
+
+
 def judge(rootfs, commit, source, status):
-    """The checks, as (passed, reasons)."""
+    """The checks, as (checks, reasons)."""
     reasons, checks = [], {}
-    path = next((p for p in PAM_FILES if p in rootfs.files), "")
-    text = rootfs.files.get(path, b"").decode("utf-8", "replace")
-    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    sss = [line for line in lines if re.search(r"\bpam_sss\.so\b", line) and "require_cert_auth" in line]
-    checks["pam_service"] = {"path": "/" + path if path else "", "sha256": hashlib.sha256(text.encode()).hexdigest()
-                             if path else "", "text": text, "pam_sss_require_cert_auth": bool(sss)}
+    path = next((p for p in PAM_FILES if p in rootfs.files or p in rootfs.links), "")
+    raw = rootfs.files.get(path, b"")
+    text = raw.decode("utf-8", "replace")
+    enforced = any(enforces_cert_auth(rule) for rule in pam_lines(text))
+    checks["pam_service"] = {"path": "/" + path if path else "", "sha256": hashlib.sha256(raw).hexdigest() if path in rootfs.files
+                             else "", "text": text, "pam_sss_require_cert_auth": enforced}
     if not path:
-        reasons.append(f"/etc/pam.d/{SERVICE} is missing")
-    elif not sss:
-        reasons.append(f"/etc/pam.d/{SERVICE} has no pam_sss.so line with require_cert_auth")
+        reasons.append(f"/etc/pam.d/{SERVICE} is missing (also looked in /usr/etc/pam.d and /usr/lib/pam.d)")
+    elif path in rootfs.links:
+        reasons.append(f"/{path} is a link to {rootfs.links[path]}, which the probe does not follow")
+    elif not enforced:
+        reasons.append(f"/{path} has no `auth` rule that runs pam_sss.so with require_cert_auth "
+                       "as required, requisite or sufficient")
     checks["packages"] = {name: name in rootfs.packages for name in PACKAGES}
     reasons += [f"package {name} is not installed" for name in PACKAGES if name not in rootfs.packages]
-    link = next((p for p in SOCKET_LINKS if p in rootfs.links), "")
-    checks["pcscd_socket_enabled"] = bool(link)
-    if not link:
-        reasons.append("pcscd.socket is not enabled in sockets.target.wants")
+    enabled, why = socket_state(rootfs)
+    checks["pcscd_socket_enabled"] = enabled
+    if not enabled:
+        reasons.append(why)
     checks["base_commit"] = {"commit": commit, "determined_from": source, "versus_" + TUNAOS_COMMIT: status}
     if status in ("behind", "diverged"):
         reasons.append(f"base commit {commit} is {status} relative to tunaOS {TUNAOS_COMMIT}")
@@ -162,14 +225,19 @@ class Registry:
         for _ in range(2):
             request = urllib.request.Request(url, headers={"Accept": accept} if accept else {})
             if self.token:
-                request.add_header("Authorization", "Bearer " + self.token)
+                # Not add_header: urllib would send that one on to wherever a
+                # redirect leads, and ghcr redirects blobs to another host.
+                request.add_unredirected_header("Authorization", "Bearer " + self.token)
             try:
                 return self.opener(request, timeout=TIMEOUT)
             except urllib.error.HTTPError as error:
                 challenge = error.headers.get("WWW-Authenticate", "")
+                error.close()
                 if error.code != 401 or self.token or not challenge.startswith("Bearer "):
                     raise
                 fields = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+                if not fields.get("realm", "").startswith("https://"):
+                    raise
                 query = urllib.parse.urlencode({k: fields[k] for k in ("service", "scope") if k in fields})
                 with self.opener(f"{fields['realm']}?{query}", timeout=TIMEOUT) as reply:
                     self.token = json.load(reply)["token"]
@@ -179,6 +247,45 @@ class Registry:
         with self.open(path, accept) as reply:
             body = reply.read()
             return json.loads(body), "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def decoder(media_type):
+    """The command that unpacks a layer of this media type, or None for a plain tar."""
+    if "zstd" in media_type:
+        return ["zstd", "-dc"]
+    if media_type.endswith(("gzip", "+gzip")):
+        return ["gzip", "-dc"]
+    if media_type.endswith("tar"):
+        return None
+    raise OSError(f"unsupported layer type {media_type}")
+
+
+def read_layer(rootfs, blob, command, name):
+    """Add one layer from the open registry reply `blob`. A decompressor that
+    is still running when this returns or fails is killed and reaped."""
+    if command is None:
+        with tarfile.open(fileobj=blob, mode="r|") as tar:
+            rootfs.apply(tar)
+        return
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    feeder = threading.Thread(target=feed, args=(blob, process.stdin), daemon=True)
+    feeder.start()
+    code = None
+    try:
+        with tarfile.open(fileobj=process.stdout, mode="r|") as tar:
+            rootfs.apply(tar)
+        while process.stdout.read(1 << 20):
+            pass
+        code = process.wait()
+    finally:
+        if code is None:
+            process.kill()
+        process.stdout.close()
+        feeder.join()
+        process.stdin.close()
+        process.wait()
+    if code:
+        raise OSError(f"{command[0]} failed on {name}")
 
 
 def read_image(ref, arch="amd64", opener=urllib.request.urlopen):
@@ -197,16 +304,9 @@ def read_image(ref, arch="amd64", opener=urllib.request.urlopen):
     config, _ = registry.json("blobs/" + top["config"]["digest"])
     rootfs = Rootfs()
     for layer in top["layers"]:
-        decompress = ["zstd", "-dc"] if layer["mediaType"].endswith("zstd") else ["gzip", "-dc"]
+        command = decoder(layer["mediaType"])
         with registry.open("blobs/" + layer["digest"]) as blob:
-            process = subprocess.Popen(decompress, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            threading.Thread(target=feed, args=(blob, process.stdin), daemon=True).start()
-            with tarfile.open(fileobj=process.stdout, mode="r|") as tar:
-                rootfs.apply(tar)
-                while process.stdout.read(1 << 20):
-                    pass
-            if process.wait():
-                raise OSError(f"{decompress[0]} failed on {layer['digest']}")
+            read_layer(rootfs, blob, command, layer["digest"])
     return digest, rootfs, config, annotations
 
 
@@ -216,12 +316,12 @@ def feed(blob, pipe):
         while chunk := blob.read(1 << 20):
             pipe.write(chunk)
         pipe.close()
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
-def github(url):
-    with urllib.request.urlopen(url, timeout=TIMEOUT) as reply:
+def github(url, opener=urllib.request.urlopen):
+    with opener(url, timeout=TIMEOUT) as reply:
         return json.load(reply)
 
 
