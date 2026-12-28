@@ -905,11 +905,9 @@ mod tests {
         let context = application_launch_context();
         let environment = context.environment();
         assert!(environment.contains(&format!("{present}=caller-value").into()));
-        assert!(
-            !environment
-                .iter()
-                .any(|value| value.to_string_lossy().starts_with(&format!("{absent}=")))
-        );
+        assert!(!environment
+            .iter()
+            .any(|value| value.to_string_lossy().starts_with(&format!("{absent}="))));
         assert_eq!(
             (std::env::var_os(present), std::env::var_os(absent)),
             before,
@@ -1476,11 +1474,9 @@ Type=Application
         command.args(["-c", "echo \"$PWD\"; readlink /proc/self/cwd"]);
         start_in(&mut command, Some(&dir));
         assert_eq!(command.get_current_dir(), Some(dir.as_path()));
-        assert!(
-            command
-                .get_envs()
-                .any(|env| env == ("PWD".as_ref(), Some(dir.as_os_str())))
-        );
+        assert!(command
+            .get_envs()
+            .any(|env| env == ("PWD".as_ref(), Some(dir.as_os_str()))));
         let output = command.output().expect("run in the directory");
         let dir = dir.display();
         assert_eq!(
