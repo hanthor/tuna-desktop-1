@@ -1153,32 +1153,6 @@ mod tests {
         }
     }
 
-    /// GNOME 51.2's dash after an accepted drop that changes nothing (run
-    /// 52192615687, artifact gnome51-overview-drag, `drag-revert`): the
-    /// preview's 750 ms revert runs with the dash held at 128, and the
-    /// dash fades back (125 ms `EASE_IN_QUAD`) only when it ends, so the
-    /// compositor holds the window drag until then and the restore
-    /// starts at 750 ms.
-    #[test]
-    fn the_window_drag_revert_dash_fade_matches_the_gnome_51_capture() {
-        const TIMES: [u64; 11] = [0, 125, 250, 375, 500, 625, 750, 813, 875, 900, 950];
-        const GNOME: [f64; 11] = [
-            128.0, 128.0, 128.0, 128.0, 128.0, 128.0, 128.0, 160.0, 255.0, 255.0, 255.0,
-        ];
-        const REVERT: u64 = 750;
-        let restore = drag_fade_tween(DRAG_OPACITY, false, ms(REVERT), FULL);
-        assert_eq!(restore.duration_ms, 125.0);
-        for (t, gnome) in TIMES.into_iter().zip(GNOME) {
-            // Before the revert ends the drag is still on: no restore.
-            let ours = if t < REVERT {
-                DRAG_OPACITY * 255.0
-            } else {
-                restore.at(ms(t)).0 * 255.0
-            };
-            assert!((ours - gnome).abs() <= 1.0, "{t} ms: {ours}, GNOME {gnome}");
-        }
-    }
-
     /// GNOME 51.2's dash as an app's item is added and removed (run
     /// 51888072513, artifact gnome51-overview-dash): scale and opacity
     /// over 200 ms `EASE_OUT_QUAD`, started at the first sample

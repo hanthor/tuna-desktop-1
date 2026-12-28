@@ -2564,6 +2564,77 @@ log_wait "$drag_mark" "dash drag-fade settle opacity=1.0000" ||
 # Wait out the compositor's 250 ms snap-back on the frozen clock so the
 # preview sits back in its resting rect for the policy checks.
 dash_after 250
+# A drop that changes nothing (onto the thumbnail of the window's own
+# workspace) reverts: the preview fades back in over 750 ms and GNOME ends
+# the window drag, so restores the dash, only when that fade completes
+# (`_onWindowDragEnd`, as the gnome51-overview-drag capture shows). The
+# thumbnails need three workspaces; Zeta moves to the next one if the
+# overview does not show its own.
+real_clock || fail G-DASH-DRAG-FADE "removing the clock file did not resume real time"
+revert_zeta_ws() {
+    jq -r '.windows[] | select(.app_id == "tuna-test-zeta") | .workspace' "$CSTATE"
+}
+revert_zeta_ws_before="$(revert_zeta_ws)"
+if ! jq -e --argjson ws "$revert_zeta_ws_before" 'any(.thumbnails[]?; .workspace == $ws)' "$CSTATE" >/dev/null; then
+    xdotool mousemove --window "$WID" "$drag_x" "$drag_y" click 1
+    cstate '.overview_open | not' "Zeta focused" ||
+        fail G-DASH-DRAG-FADE "clicking Zeta's preview did not focus it"
+    xdotool key super+shift+Page_Down
+    cstate "any(.windows[]; .app_id == \"tuna-test-zeta\" and .workspace != $revert_zeta_ws_before)" "Zeta moved" ||
+        fail G-DASH-DRAG-FADE "Super+Shift+Page_Down did not move Zeta to the next workspace"
+    xdotool key Super_L
+    cstate '.overview_open and .overview_progress == 1' "overview for the revert" ||
+        fail G-DASH-DRAG-FADE "the overview did not reopen for the revert"
+fi
+revert_zeta_ws_now="$(revert_zeta_ws)"
+cstate "any(.thumbnails[]?; .workspace == $revert_zeta_ws_now) and any(.previews[]; .app_id == \"tuna-test-zeta\")" "Zeta's thumbnail and preview" ||
+    fail G-DASH-DRAG-FADE "the overview shows no thumbnail of Zeta's workspace to drop on"
+sleep 1
+drag_px="$(jq -r '[.previews[] | select(.app_id == "tuna-test-zeta")][0].rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")"
+drag_x="${drag_px% *}"
+drag_y="${drag_px#* }"
+anim_clock 0
+cstate '.animation_clock_manual' "frozen revert clock" ||
+    fail G-DASH-DRAG-FADE "the clock file did not freeze animation time"
+dash_clock=0
+motion_policy Full
+drag_mark="$(log_mark)"
+xdotool mousemove --window "$WID" "$drag_x" "$drag_y"
+sleep 0.2
+xdotool mousedown 1
+xdotool mousemove --window "$WID" $((drag_x + 24)) $((drag_y + 24))
+log_wait "$drag_mark" "dash drag-fade dim start from=1.0000 ms=125 motion=full clock=manual" ||
+    { xdotool mouseup 1 || true; real_clock; fail G-DASH-DRAG-FADE "dragging Zeta's preview did not dim the dash before the revert"; }
+dash_after 125
+log_wait "$drag_mark" "dash drag-fade settle opacity=0.5020" ||
+    { xdotool mouseup 1 || true; real_clock; fail G-DASH-DRAG-FADE "the dash did not settle at 128/255 before the revert"; }
+revert_thumb="$(jq -r --argjson ws "$revert_zeta_ws_now" '[.thumbnails[] | select(.workspace == $ws)][0].rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")"
+# shellcheck disable=SC2086
+xdotool mousemove --window "$WID" $revert_thumb
+sleep 0.2
+drag_mark="$(log_mark)"
+xdotool mouseup 1
+cstate '.overview_motion.revert != null' "revert running" ||
+    { real_clock; fail G-DASH-DRAG-FADE "dropping on the window's own workspace did not start the 750 ms revert"; }
+# 749 ms into the revert the dash is still dimmed.
+dash_after 749
+sleep 0.5
+cstate '.overview_motion.revert != null' "revert still running at 749 ms" ||
+    { real_clock; fail G-DASH-DRAG-FADE "the revert ended before 750 ms"; }
+log_has "$drag_mark" "dash drag-fade restore" &&
+    { real_clock; fail G-DASH-DRAG-FADE "the dash restored while the preview was still fading back in"; }
+# At 750 ms the revert completes and the dash fades back, ease-in-quad.
+dash_after 1
+log_wait "$drag_mark" "dash drag-fade restore start from=0.5020 ms=125 motion=full clock=manual" ||
+    { real_clock; fail G-DASH-DRAG-FADE "the dash did not start its 125 ms restore when the 750 ms revert ended"; }
+cstate '.overview_motion.revert == null' "revert done" ||
+    { real_clock; fail G-DASH-DRAG-FADE "the revert did not end at 750 ms"; }
+dash_after 62
+log_wait "$drag_mark" "dash drag-fade frame opacity=0.6245" ||
+    { real_clock; fail G-DASH-DRAG-FADE "62 ms into the restore after the revert, the dash was not on its ease-in-quad curve"; }
+dash_after 63
+log_wait "$drag_mark" "dash drag-fade settle opacity=1.0000" ||
+    { real_clock; fail G-DASH-DRAG-FADE "125 ms into the restore after the revert, the dash did not return to full opacity"; }
 # Reduced Motion: dimming the dash is a fade, so it still runs over 125 ms.
 motion_policy FadesOnly
 drag_mark="$(log_mark)"
@@ -2606,7 +2677,7 @@ dash_close "$zeta_pid"
 xdotool key Escape
 cstate '.overview_open | not' "drag-fade overview closed" ||
     fail G-DASH-DRAG-FADE "the overview would not close"
-pass G-DASH-DRAG-FADE "a window preview drag dims the dash to 128/255 over 125 ms ease-out-quad and restores it ease-in-quad on the proof clock ($dash_before_px -> $dash_dim_px); Reduced Motion keeps the fade, animations off is instant"
+pass G-DASH-DRAG-FADE "a window preview drag dims the dash to 128/255 over 125 ms ease-out-quad and restores it ease-in-quad on the proof clock ($dash_before_px -> $dash_dim_px); a drop that changes nothing keeps it dimmed until the 750 ms revert completes, then restores it; Reduced Motion keeps the fade, animations off is instant"
 
 # GNOME 51 fades search in and out over 250 ms ease-out-quad, and the app
 # grid under it the other way (overviewControls.js `_onSearchChanged`,

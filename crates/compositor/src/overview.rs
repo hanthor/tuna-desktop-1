@@ -2231,6 +2231,8 @@ impl OverviewMotion {
 
     /// A preview drag began: start GNOME's shrink.
     pub fn drag_begin(&mut self, motion: MotionPolicy) {
+        // An earlier drop's revert ends with the new drag.
+        self.revert = None;
         self.dragging = true;
         self.drag_shrink = Tween::settled(0.0);
         self.drag_shrink.retarget(
@@ -2268,8 +2270,18 @@ impl OverviewMotion {
         self.revert.as_ref().is_some_and(|(_, t)| !t.done())
     }
 
+    /// Whether GNOME's window drag is on, which dims the dash: a preview
+    /// is held (`dragged`), or a drop that changed nothing is still
+    /// fading back in. Every other drop ends it at once.
+    pub fn window_drag(&self, dragged: bool) -> bool {
+        dragged || self.reverting()
+    }
+
     /// A drop that moved the window: the scene's own change animates it.
     pub fn drag_released(&mut self) {
+        // The drag is over, and so is any earlier drop's revert: only
+        // `drag_revert` starts one, after this.
+        self.revert = None;
         self.dragging = false;
         self.drag_shrink = Tween::settled(0.0);
     }
@@ -8143,6 +8155,66 @@ mod tests {
             // The window drag, and so the dimmed dash, ends with the fade.
             assert_eq!(motion.reverting(), t < REVERT_MS, "{what}");
         }
+    }
+
+    /// The window drag the shell dims the dash for (`_onWindowDragBegin`
+    /// to `_onWindowDragEnd`): on while a preview is held, and for a drop
+    /// that changes nothing until its 750 ms revert completes. A drop
+    /// that does anything else ends it at once, also during an earlier
+    /// drop's revert.
+    #[test]
+    fn the_window_drag_lasts_through_a_revert_and_every_other_drop_ends_it() {
+        let windows = [win(1, 0, 320, 182, 640, 420)];
+        let base = layout(output(), 32, &[0], 0, &windows);
+        let rest = base.previews[0];
+        let start = Point::from((
+            f64::from(rest.rect.loc.x + 10),
+            f64::from(rest.rect.loc.y + 10),
+        ));
+        let held = Some((1, start));
+        let mut motion = OverviewMotion::default();
+        opened(&mut motion);
+        motion.step_scene(0.0, &base, cues(false, false), None, AWAY);
+        assert!(!motion.window_drag(false));
+        // A held preview is a window drag.
+        motion.drag_begin(FULL);
+        motion.step_scene(1.0, &base, cues(false, false), held, AWAY);
+        assert!(motion.window_drag(true));
+        // The revert keeps it on to the end of its 750 ms, and not past.
+        motion.drag_revert(1, FULL);
+        for (ms, on) in [(0.0, true), (749.0, true), (1.0, false)] {
+            motion.step_scene(ms, &base, cues(false, false), None, AWAY);
+            assert_eq!(motion.window_drag(false), on, "revert, +{ms} ms");
+        }
+        // A new drag during a revert, dropped on nothing or on another
+        // workspace, ends the window drag at once: the old fade must not
+        // hold the dash.
+        for release in [0, 1] {
+            motion.drag_revert(1, FULL);
+            motion.step_scene(100.0, &base, cues(false, false), None, AWAY);
+            assert!(motion.window_drag(false));
+            motion.drag_begin(FULL);
+            assert!(!motion.reverting(), "a new drag drops the old revert");
+            motion.step_scene(1.0, &base, cues(false, false), held, AWAY);
+            assert!(motion.window_drag(true));
+            if release == 0 {
+                motion.drag_snap_back(FULL);
+            } else {
+                motion.drag_released();
+            }
+            assert!(!motion.window_drag(false), "release {release}");
+            motion.step_scene(1.0, &base, cues(false, false), None, AWAY);
+            assert!(!motion.window_drag(false), "release {release} later");
+        }
+        // A revert with no fade to run (animations off) is no window drag.
+        motion.drag_revert(1, FULL);
+        motion.step_scene(100.0, &base, cues(false, false), None, AWAY);
+        motion.drag_revert(1, OFF);
+        assert!(!motion.window_drag(false));
+        // Closing the overview ends it too.
+        motion.drag_revert(1, FULL);
+        motion.reset_scene();
+        assert!(!motion.window_drag(false));
     }
 
     #[test]

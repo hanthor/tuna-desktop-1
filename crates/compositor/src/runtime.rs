@@ -7956,7 +7956,9 @@ impl Runtime {
         // ends: `_onWindowDragEnd` runs when that transition completes.
         self.control.set_overview_window_drag(
             self.control.overview_open()
-                && (self.overview_dragged().is_some() || self.overview_motion.reverting()),
+                && self
+                    .overview_motion
+                    .window_drag(self.overview_dragged().is_some()),
         );
     }
 
