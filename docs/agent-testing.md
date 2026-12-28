@@ -52,6 +52,36 @@ that machine over one persistent ssh connection, in its checkout at the same pat
 command, e.g. `distrobox enter tuna-build --`. Screenshots are copied back.
 Key-based ssh login must work without a prompt.
 
+## Introspect
+
+| Command | Shows |
+|---|---|
+| `state [--json]` | The compositor's view: windows, workspaces, layers, focus, and open surfaces (overview, app grid, quick settings, calendar, lock) |
+| `snapshot --json`, `--diff`, `--app NAME`, `--depth N` | The UI tree as data, only what changed since the last snapshot, or a shorter tree |
+| `settings [SCHEMA] [--all]` | GSettings that differ from their defaults |
+| `dbus watch [--for SECS] [FILTER]` | Session bus messages; FILTER is a match rule (`interface=org.freedesktop.Notifications`) or text a message holds |
+| `logs --follow [SECS]`, `--since 30s` | New log lines as they arrive; the lines after the last action before that time |
+| `open-surface NAME`, `close-surface` | NAME is overview, app-grid, quick-settings, calendar, notifications or lock. Opens by the real shortcut or top-bar button; closes with Escape. A lock screen needs its password |
+
+Each is an MCP tool of the same name (`desktop_state`, `desktop_dbus_watch`, ...).
+
+## Steer and verify
+
+- `expect TARGET [--state checked] [--text ...]` asserts. On failure it exits 1 and prints what it saw
+  plus a fresh snapshot excerpt. `--state !checked` means not checked.
+- `trace start PATH` ... `trace stop` records every action into PATH: `actions.jsonl`, a screenshot and a
+  UI diff per step, and `index.html` to replay it.
+- `fixture KIND [VALUE]` seeds a bad condition (the 10WH hunt uses these):
+
+| Fixture | Does |
+|---|---|
+| `notifications N`, `windows N` | Post N notifications, open N windows |
+| `apps N`, `accounts N` | Add N launchers, N fake mail accounts (seed before opening the page) |
+| `cpu PERCENT` / `cpu off` | Caps the session's processes with a systemd transient scope (`CPUQuota`); needs a reachable systemd user manager |
+| `network slow\|drop\|offline\|reset [--latency MS] [--rate KIB]` | Starts a local throttling proxy and sets `HTTP_PROXY` and friends for apps started afterwards |
+
+Each is an MCP tool (`desktop_expect`, `desktop_trace`, `desktop_fixture`).
+
 ## Targets
 
 | Target | Means |

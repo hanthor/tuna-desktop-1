@@ -42,6 +42,9 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 /// For both requests of a search or of the recent files: a person is waiting.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// For one whole `PROPFIND` with its answer, retry included: a stalled or
+/// trickling server must not hold a sync pass or a mount's `open` for minutes.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest answer to a listing. It is held in memory.
 const MAX_LISTING: u64 = 64 * 1024 * 1024;
 
@@ -317,6 +320,21 @@ fn never_left(error: &ureq::Error) -> bool {
         ureq::Error::Io(error) => error.kind() == io::ErrorKind::ConnectionRefused,
         _ => false,
     }
+}
+
+/// Whether a request that changes nothing may be sent again: it never left, or
+/// the server closed the connection before answering.
+fn worth_repeating(error: &ureq::Error) -> bool {
+    let closed = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+        )
+    };
+    never_left(error) || matches!(error, ureq::Error::Io(error) if closed(error))
 }
 
 /// A request that got no answer, or not all of it.
@@ -781,6 +799,22 @@ impl WebDav {
         self.agent.run(request)
     }
 
+    fn run_twice(
+        &self,
+        deadline: Instant,
+        method: &str,
+        address: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<Response<Body>, ureq::Error> {
+        match self.run(Some(deadline), method, address, headers, body) {
+            Err(error) if worth_repeating(&error) => {
+                self.run(Some(deadline), method, address, headers, body)
+            }
+            result => result,
+        }
+    }
+
     fn propfind(
         &self,
         path: &str,
@@ -803,7 +837,10 @@ impl WebDav {
             ("Depth", depth),
             ("Content-Type", "application/xml; charset=utf-8"),
         ];
-        let response = self.send_until(deadline, "PROPFIND", address, &headers, asked)?;
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + METADATA_TIMEOUT);
+        let response = self
+            .run_twice(deadline, "PROPFIND", address, &headers, asked)
+            .map_err(failure)?;
         match response.status().as_u16() {
             207 => {}
             404 => return Err(EngineError::NotFound),
@@ -1745,6 +1782,27 @@ mod tests {
         ] {
             assert_eq!(unix_time(date), None, "{date}");
         }
+    }
+
+    #[test]
+    fn a_listing_is_repeated_once_after_the_server_drops_the_connection() {
+        const LISTING: &str = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/dav", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut dropped, _) = listener.accept().unwrap();
+            let _ = dropped.read(&mut [0; 4096]);
+            drop(dropped);
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n",
+                LISTING.len()
+            );
+            let _ = stream.write_all(format!("{head}{LISTING}").as_bytes());
+        });
+        let engine = WebDav::new(&url, "alice", "secret").unwrap();
+        assert!(engine.list("").unwrap().is_empty());
     }
 
     #[test]
