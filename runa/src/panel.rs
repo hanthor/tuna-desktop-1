@@ -20,6 +20,7 @@ use crate::displays;
 use crate::dots::Dots;
 use crate::ext::{self, Slot};
 use crate::gauge;
+use crate::indicators::{Place, Status};
 use crate::input_menu;
 use crate::logic;
 use crate::motion::Leaving;
@@ -35,7 +36,6 @@ use crate::session::{
 use crate::tiles::Tile;
 use crate::tray::TrayAsk;
 use crate::words::{later, ptr, tr, tr_or, trs};
-use crate::indicators::{Place, Status};
 use crate::{
     ext_view, extras, input_aid_rules, kbd_backlight, strip, strip_focus_mode, strip_menu,
     strip_position, tiles, tray_view,
@@ -495,10 +495,7 @@ impl Panel {
             Menu::Access => (*ACCESS, a11y::menu),
             Menu::Click => (*CLICK, click_type::view),
             Menu::NewWindows => (strip_position::CHOICES.title, strip_menu::position_view),
-            Menu::FocusedColumn => (
-                strip_focus_mode::CHOICES.title,
-                strip_menu::focus_mode_view,
-            ),
+            Menu::FocusedColumn => (strip_focus_mode::CHOICES.title, strip_menu::focus_mode_view),
             Menu::Clipboard => ("Clipboard", clipboard_menu::view),
             Menu::Input => (*KEYBOARD, input_menu::view),
             Menu::Tray(_) => ("Tray Icon Menu", tray_view::view),
@@ -746,7 +743,9 @@ pub fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
             Place::NewWindows => {
                 strip_button(status, Menu::NewWindows, |p, at| p.new_windows_at = at)
             }
-            _ => strip_button(status, Menu::FocusedColumn, |p, at| p.focused_column_at = at),
+            _ => strip_button(status, Menu::FocusedColumn, |p, at| {
+                p.focused_column_at = at
+            }),
         })
         .collect();
     system = system.children(system_status.iter().map(|status| {
@@ -831,7 +830,10 @@ pub fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
         ("accessibility", access.into_iter().collect()),
         ("input-source", input.into_iter().collect()),
         ("clipboard", clipboard_menu::button(p).into_iter().collect()),
-        ("system", strip_buttons.into_iter().chain([system]).collect()),
+        (
+            "system",
+            strip_buttons.into_iter().chain([system]).collect(),
+        ),
     ]);
     let slots = ext::arranged(PARTS, EXTENSIONS, &s.extensions.items);
     let [left, center, right] = slots.map(|slots| {

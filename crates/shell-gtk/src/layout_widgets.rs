@@ -121,9 +121,9 @@ fn wire_icon(
         return;
     };
     let key = choices.key;
-    if !strip.settings_schema().is_some_and(|schema| {
-        schema.has_key(key) && schema.has_key(strip_choices::KEY_SHOW)
-    })
+    if !strip
+        .settings_schema()
+        .is_some_and(|schema| schema.has_key(key) && schema.has_key(strip_choices::KEY_SHOW))
     {
         return;
     }

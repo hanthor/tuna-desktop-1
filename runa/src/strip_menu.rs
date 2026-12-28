@@ -49,22 +49,26 @@ fn caption(text: &str) -> El {
 fn view(choices: &Choices, m: &MenuState, cx: &mut Cx<MenuState>) -> El {
     shell::focus_ring(cx);
     let current = m.session.strip_choices.get(choices.key);
-    let rows = choices.options.iter().enumerate().map(|(i, (nick, label))| {
-        let label = tr(label);
-        let checked = current.is_some_and(|current| current == nick);
-        let mark = match checked {
-            true => symbolic("object-select-symbolic", 16.0, shell::tint(1.0)),
-            false => el().w(16.0).h(16.0),
-        };
-        let item = menu_row(&format!("{}-{nick}", choices.key), &label)
-            .role("menuitemradio")
-            .checked(checked)
-            .pl(12.0)
-            .child(mark)
-            .child(shell::line(label, shell::body()).a11y_hidden());
-        let item = if i == 0 { m.first(item) } else { item };
-        m.does(item, Cmd::StripChoice(choices.key, (*nick).into()))
-    });
+    let rows = choices
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, (nick, label))| {
+            let label = tr(label);
+            let checked = current.is_some_and(|current| current == nick);
+            let mark = match checked {
+                true => symbolic("object-select-symbolic", 16.0, shell::tint(1.0)),
+                false => el().w(16.0).h(16.0),
+            };
+            let item = menu_row(&format!("{}-{nick}", choices.key), &label)
+                .role("menuitemradio")
+                .checked(checked)
+                .pl(12.0)
+                .child(mark)
+                .child(shell::line(label, shell::body()).a11y_hidden());
+            let item = if i == 0 { m.first(item) } else { item };
+            m.does(item, Cmd::StripChoice(choices.key, (*nick).into()))
+        });
     let content = col()
         .w_full()
         .role("menu")
@@ -84,10 +88,16 @@ mod tests {
     #[test]
     fn a_row_sets_its_value_of_the_key() {
         let mut s = session();
-        s.strip_choices.insert(strip_position::KEY_POSITION, "right".into());
+        s.strip_choices
+            .insert(strip_position::KEY_POSITION, "right".into());
         let mut m = menu(position_view, s);
         let said = m.read();
-        for name in ["New Windows Open", "Left", "Below", "Super+Shift+W cycles these"] {
+        for name in [
+            "New Windows Open",
+            "Left",
+            "Below",
+            "Super+Shift+W cycles these",
+        ] {
             assert!(said.contains(name), "{name} is not said");
         }
         assert_eq!(
