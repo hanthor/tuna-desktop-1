@@ -5849,6 +5849,11 @@ jobs:
               -t localhost/marlin-tuna-vm-lifecycle:ci .
             sudo podman tag localhost/marlin-tuna-vm-lifecycle:ci localhost/marlin-tuna-vm:ci
           fi
+          if [[ "$MATRIX_PROFILE" == autotz ]]; then
+            sudo podman build -f packaging/marlin/vm-lane/Containerfile.autotz \
+              -t localhost/marlin-tuna-vm-autotz:ci .
+            sudo podman tag localhost/marlin-tuna-vm-autotz:ci localhost/marlin-tuna-vm:ci
+          fi
           if [[ "$MATRIX_PROFILE" == colour ]]; then
             sudo podman build -f packaging/marlin/vm-lane/Containerfile.colour \
               -t localhost/marlin-tuna-vm-colour:ci .
@@ -6230,6 +6235,10 @@ jobs:
         include:
           - report: settings-printer-add
             gate: V-SETTINGS-PRINTER-ADD
+          - report: settings-updates
+            gate: V-SETTINGS-UPDATES
+          - report: settings-sharing
+            gate: V-SETTINGS-SHARING
     steps:
       # marlin-vm can fail before it uploads its artifact; the report step
       # then says that the result file is missing.
