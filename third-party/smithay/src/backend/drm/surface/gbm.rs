@@ -55,9 +55,18 @@ pub struct OverlayPlane {
     /// Opacity of the plane.
     pub alpha: f32,
     /// Framebuffer to scan out on the plane.
-    pub fb: GbmFramebuffer,
+    pub fb: Arc<GbmFramebuffer>,
     /// Dropped once another flip replaces it on the plane or frames are discarded/reset.
     pub keep_alive: Box<dyn Any + Send>,
+}
+
+#[derive(Debug)]
+struct SharedFb(Arc<GbmFramebuffer>);
+
+impl AsRef<framebuffer::Handle> for SharedFb {
+    fn as_ref(&self) -> &framebuffer::Handle {
+        (*self.0).as_ref()
+    }
 }
 
 #[derive(Debug)]
@@ -71,7 +80,7 @@ struct OverlayEntry<F> {
     _keep_alive: Box<dyn Any + Send>,
 }
 
-impl From<OverlayPlane> for OverlayEntry<GbmFramebuffer> {
+impl From<OverlayPlane> for OverlayEntry<SharedFb> {
     fn from(plane: OverlayPlane) -> Self {
         Self {
             handle: plane.handle,
@@ -79,7 +88,7 @@ impl From<OverlayPlane> for OverlayEntry<GbmFramebuffer> {
             dst: plane.dst,
             transform: plane.transform,
             alpha: plane.alpha,
-            fb: plane.fb,
+            fb: SharedFb(plane.fb),
             _keep_alive: plane.keep_alive,
         }
     }
@@ -190,17 +199,24 @@ impl<F: AsRef<framebuffer::Handle>> OverlayState<F> {
         drop(previous);
     }
 
-    fn discard_pending(&mut self) {
-        self.pending.clear();
-    }
-
-    fn reset(&mut self) {
-        self.pending.clear();
-        for entry in self.current.drain(..) {
+    fn retire_entries(&mut self, entries: impl IntoIterator<Item = OverlayEntry<F>>) {
+        for entry in entries {
             if !self.retired.contains(&entry.handle) {
                 self.retired.push(entry.handle);
             }
         }
+    }
+
+    fn discard_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        self.retire_entries(pending);
+    }
+
+    fn reset(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let current = std::mem::take(&mut self.current);
+        self.retire_entries(pending);
+        self.retire_entries(current);
     }
 }
 
@@ -222,7 +238,7 @@ struct QueuedFb<U> {
     fb: ScanoutFb,
     sync: Option<SyncPoint>,
     damage: Option<Vec<Rectangle<i32, Physical>>>,
-    overlays: Vec<OverlayEntry<GbmFramebuffer>>,
+    overlays: Vec<OverlayEntry<SharedFb>>,
     user_data: U,
 }
 
@@ -233,7 +249,7 @@ pub struct GbmBufferedSurface<A: Allocator<Buffer = GbmBuffer> + 'static, U> {
     pending_fb: Option<(ScanoutFb, U)>,
     queued_fb: Option<QueuedFb<U>>,
     next_fb: Option<Slot<GbmBuffer>>,
-    overlays: OverlayState<GbmFramebuffer>,
+    overlays: OverlayState<SharedFb>,
     swapchain: Swapchain<A>,
     drm: Arc<DrmSurface>,
     is_opaque: bool,
@@ -1149,23 +1165,65 @@ mod tests {
         assert_eq!(fb_drops.load(Ordering::SeqCst), 1);
         assert_eq!(ka_drops.load(Ordering::SeqCst), 1);
 
-        // Reset drops current Frame 1 and retires plane 10 so the next commit clears it.
+        // Reset drops current Frame 1 and retires plane 10 alongside discarded pending plane 11.
         state.reset();
         assert_eq!(fb_drops.load(Ordering::SeqCst), 2);
         assert_eq!(ka_drops.load(Ordering::SeqCst), 2);
         assert!(state.has_active_or_retired());
 
-        // A failed commit does not clear retired plane 10.
+        // A failed commit does not clear retired planes 10 and 11.
         let commit_none = state.commit_plane_states(primary_state(fb_handle(52)), &[]);
-        assert_eq!(commit_none.len(), 2);
-        assert_eq!(commit_none[1].handle, plane_handle(10));
+        assert_eq!(commit_none.len(), 3);
+        assert_eq!(commit_none[1].handle, plane_handle(11));
         assert!(commit_none[1].config.is_none());
+        assert_eq!(commit_none[2].handle, plane_handle(10));
+        assert!(commit_none[2].config.is_none());
         drop(commit_none);
         assert!(state.has_active_or_retired());
 
-        // Once submitted successfully, retired plane 10 is cleared.
+        // Once submitted successfully, retired planes 10 and 11 are cleared.
         state.mark_submitted(Vec::new());
         state.frame_submitted();
         assert!(!state.has_active_or_retired());
+    }
+
+    #[test]
+    fn overlay_discard_and_reset_retire_pending_planes_so_next_commit_clears_them() {
+        let mut state: OverlayState<FakeFb> = OverlayState::default();
+        let fb_drops = Arc::new(AtomicUsize::new(0));
+        let ka_drops = Arc::new(AtomicUsize::new(0));
+
+        // A pending flip on plane 11 (without a current overlay) discarded by
+        // discard_pending must retire plane 11 so the next test and commit clear it.
+        state.mark_submitted(vec![overlay_entry(11, 101, &fb_drops, &ka_drops)]);
+        state.discard_pending();
+        assert_eq!(fb_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(ka_drops.load(Ordering::SeqCst), 1);
+        assert!(state.has_active_or_retired());
+        let commit_after_discard = state.commit_plane_states(primary_state(fb_handle(52)), &[]);
+        assert_eq!(commit_after_discard.len(), 2);
+        assert_eq!(commit_after_discard[1].handle, plane_handle(11));
+        assert!(commit_after_discard[1].config.is_none());
+        drop(commit_after_discard);
+
+        state.mark_submitted(Vec::new());
+        state.frame_submitted();
+        assert!(!state.has_active_or_retired());
+
+        // A pending flip on plane 12 retired by reset must also be cleared on the next commit.
+        state.mark_submitted(vec![overlay_entry(12, 102, &fb_drops, &ka_drops)]);
+        state.reset();
+        assert_eq!(fb_drops.load(Ordering::SeqCst), 2);
+        assert_eq!(ka_drops.load(Ordering::SeqCst), 2);
+        assert!(state.has_active_or_retired());
+        let test_after_reset = state.test_plane_states(primary_state(fb_handle(53)), []);
+        assert_eq!(test_after_reset.len(), 2);
+        assert_eq!(test_after_reset[1].handle, plane_handle(12));
+        assert!(test_after_reset[1].config.is_none());
+        drop(test_after_reset);
+        let commit_after_reset = state.commit_plane_states(primary_state(fb_handle(53)), &[]);
+        assert_eq!(commit_after_reset.len(), 2);
+        assert_eq!(commit_after_reset[1].handle, plane_handle(12));
+        assert!(commit_after_reset[1].config.is_none());
     }
 }

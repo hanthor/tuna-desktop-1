@@ -87,7 +87,7 @@ pub enum Fallback {
 }
 
 /// The error of the output's [`super::ScanoutSurface`].
-pub(super) type SurfaceError = GbmBufferedSurfaceError<io::Error>;
+pub(crate) type SurfaceError = GbmBufferedSurfaceError<io::Error>;
 
 /// Whether the kernel turned a commit down because of what it would show, so
 /// that this kind of buffer would fail again. A device that is paused, busy,

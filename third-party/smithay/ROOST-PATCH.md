@@ -1088,7 +1088,8 @@ Issue #3503 additionally changes src/backend/drm/surface/gbm.rs and
 re-exports OverlayPlane from src/backend/drm/mod.rs. The additive
 GbmBufferedSurface::test_planes and queue_buffer_with_overlays carry placed
 overlay PlaneState entries alongside the primary plane, clear previously active
-or reset overlay planes when unplaced, and retain each placed GbmFramebuffer
+or retired overlay planes when unplaced (retiring both current and pending
+handles on discard/reset), and retain each placed Arc<GbmFramebuffer>
 and keep-alive value in OverlayState until the next flip replaces it or
 frames are discarded/reset. queue_buffer and queue_framebuffer delegate through
 the same path with no overlays (clearing any active overlays), and

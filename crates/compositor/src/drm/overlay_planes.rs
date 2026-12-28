@@ -15,8 +15,11 @@
 //! hands [`OverlayPlane`] entries to `GbmBufferedSurface::queue_buffer_with_overlays`,
 //! and reports per-output state for `TUNA_COMPOSITOR_STATE`.
 
+use std::any::Any;
 use std::ffi::OsStr;
+use std::sync::Arc;
 
+use smithay::backend::allocator::dmabuf::{Dmabuf as AllocDmabuf, WeakDmabuf};
 use smithay::backend::allocator::{format::FormatSet, Buffer as _, Format};
 use smithay::backend::drm::gbm::{
     framebuffer_from_dmabuf, Error as FramebufferError, GbmFramebuffer,
@@ -24,8 +27,7 @@ use smithay::backend::drm::gbm::{
 use smithay::backend::drm::{DrmAccessError, OverlayPlane, PlaneClaim, PlaneConfig, PlaneState};
 use smithay::backend::renderer::element::{Element, Id, RenderElement, UnderlyingStorage};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::utils::Buffer;
-use smithay::reexports::drm::control::plane;
+use smithay::reexports::drm::control::{framebuffer, plane};
 use smithay::utils::{Buffer as BufferSpace, Physical, Rectangle, Transform};
 
 use super::direct_scanout::{
@@ -135,7 +137,7 @@ fn eligible(candidate: &Candidate) -> Result<Dmabuf, Fallback> {
         return Err(Fallback::ColorManaged);
     }
     let dmabuf = candidate.dmabuf.ok_or(Fallback::NoDmabuf)?;
-    if candidate.alpha < 1.0 {
+    if candidate.alpha != 1.0 {
         return Err(Fallback::Translucent);
     }
     let whole = Rectangle::from_size((f64::from(dmabuf.size.0), f64::from(dmabuf.size.1)).into());
@@ -194,7 +196,7 @@ fn frame_refusal(
 /// Every overlay lies above the primary plane, so an element may only leave
 /// the composite if no composited element in front of it overlaps it, and a
 /// nearer element takes a higher plane than a farther one.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn assign(
     conditions: Conditions,
     signature: &FrameSignature,
@@ -311,7 +313,90 @@ fn place(
 struct ClaimedPlane {
     info: Plane,
     handle: plane::Handle,
-    _claim: PlaneClaim,
+    _claim: Option<PlaneClaim>,
+}
+
+const MAX_FB_CACHE: usize = 64;
+const MAX_VERDICT_CACHE: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlacementSpec {
+    plane: u32,
+    dmabuf: WeakDmabuf,
+    src: [u64; 4],
+    dst: Rectangle<i32, Physical>,
+    transform: Transform,
+    alpha: u32,
+}
+
+impl PlacementSpec {
+    fn new(plane: u32, dmabuf: &WeakDmabuf, candidate: &Candidate, info: &Dmabuf) -> Self {
+        Self {
+            plane,
+            dmabuf: dmabuf.clone(),
+            src: [
+                info.source.loc.x.to_bits(),
+                info.source.loc.y.to_bits(),
+                info.source.size.w.to_bits(),
+                info.source.size.h.to_bits(),
+            ],
+            dst: candidate.geometry,
+            transform: candidate.transform,
+            alpha: candidate.alpha.to_bits(),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.dmabuf.upgrade().is_some()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VerdictKey {
+    target: PlacementSpec,
+    mode: (i32, i32),
+    prior: Vec<PlacementSpec>,
+}
+
+impl VerdictKey {
+    fn is_alive(&self) -> bool {
+        self.target.is_alive() && self.prior.iter().all(PlacementSpec::is_alive)
+    }
+}
+
+fn plane_config(
+    src: Rectangle<f64, BufferSpace>,
+    dst: Rectangle<i32, Physical>,
+    transform: Transform,
+    alpha: f32,
+    fb: framebuffer::Handle,
+) -> PlaneConfig<'static> {
+    PlaneConfig {
+        src,
+        dst,
+        transform,
+        alpha,
+        damage_clips: None,
+        fb,
+        fence: None,
+    }
+}
+
+struct PlannedOverlay<Fb> {
+    handle: plane::Handle,
+    src: Rectangle<f64, BufferSpace>,
+    dst: Rectangle<i32, Physical>,
+    transform: Transform,
+    alpha: f32,
+    fb: Arc<Fb>,
+    keep_alive: Box<dyn Any + Send>,
+}
+
+struct PlanOutput<Fb> {
+    overlays: Vec<PlannedOverlay<Fb>>,
+    placed: Vec<Placement>,
+    placed_formats: Vec<(usize, u32, Format)>,
+    composited: Vec<(usize, Reason)>,
 }
 
 /// Result of planning KMS overlay planes for one frame.
@@ -322,8 +407,13 @@ pub(crate) struct FramePlan {
     pub composited: Vec<(usize, Reason)>,
 }
 
+struct PendingCommit {
+    placed_formats: Vec<(usize, u32, Format)>,
+    composited: Vec<(usize, Reason)>,
+}
+
 /// One output's KMS overlay planes (#3503, ADR 0031), behind `TUNA_OVERLAY_PLANES=1`.
-pub struct OverlayPlanes {
+pub struct OverlayPlanes<Fb = GbmFramebuffer> {
     name: String,
     claimed: Vec<ClaimedPlane>,
     planes: Vec<Plane>,
@@ -331,13 +421,22 @@ pub struct OverlayPlanes {
     frames: u64,
     composited_frames: u64,
     composited: Vec<(usize, Reason)>,
+    /// `(plane, format)` pairs refused by atomic `test_planes` or commit.
     refused: Vec<(u32, Format)>,
+    /// Formats whose dmabuf import was rejected by the device.
+    refused_imports: Vec<Format>,
+    /// Cached imported framebuffers keyed by live `WeakDmabuf`.
+    fb_cache: Vec<(WeakDmabuf, Arc<Fb>)>,
+    /// Cached atomic `test_planes` verdicts keyed by buffer, plane, geometry and prior placements.
+    verdict_cache: Vec<(VerdictKey, bool)>,
+    /// Most recent queued frame waiting for `frame_submitted()` completion.
+    pending_commit: Option<PendingCommit>,
     scene_key: Vec<(Id, Rectangle<i32, Physical>, Format)>,
     skip_next_frame: bool,
     last_failure: Option<Fallback>,
 }
 
-impl OverlayPlanes {
+impl OverlayPlanes<GbmFramebuffer> {
     pub(crate) fn from_env(name: &str, surface: &super::ScanoutSurface) -> Option<Self> {
         enabled(std::env::var_os(ENV).as_deref()).then(|| {
             let mut out = Self::new(name);
@@ -346,40 +445,11 @@ impl OverlayPlanes {
         })
     }
 
-    fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            claimed: Vec::new(),
-            planes: Vec::new(),
-            active: Vec::new(),
-            frames: 0,
-            composited_frames: 0,
-            composited: Vec::new(),
-            refused: Vec::new(),
-            scene_key: Vec::new(),
-            skip_next_frame: false,
-            last_failure: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn for_test(name: &str, planes: Vec<Plane>) -> Self {
-        let mut out = Self::new(name);
-        out.planes = planes;
-        out
-    }
-
-    /// Release all claimed overlay planes (output switched off or dropped).
-    pub(crate) fn release_claims(&mut self) {
-        self.claimed.clear();
-        self.planes.clear();
-        self.stopped();
-    }
-
     /// Claim available overlay planes on `surface`'s CRTC, sorted lowest `zpos` first.
     pub(crate) fn reclaim(&mut self, surface: &super::ScanoutSurface) {
         self.release_claims();
         self.refused.clear();
+        self.refused_imports.clear();
         self.scene_key.clear();
         self.last_failure = None;
         let drm = surface.surface();
@@ -401,7 +471,7 @@ impl OverlayPlanes {
                                 formats: info.formats.clone(),
                             },
                             handle: info.handle,
-                            _claim: claim,
+                            _claim: Some(claim),
                         },
                     )
                 })
@@ -431,12 +501,16 @@ impl OverlayPlanes {
         colors: &ColorFrame,
         blurred: &[Behind],
     ) -> FramePlan {
-        let mut buffers: Vec<Option<Buffer>> = vec![None; elements.len()];
+        let mut dmabufs: Vec<Option<AllocDmabuf>> = vec![None; elements.len()];
+        let mut keep_alives: Vec<Option<Box<dyn Any + Send>>> = Vec::with_capacity(elements.len());
+        let mut element_ids: Vec<Id> = Vec::with_capacity(elements.len());
         let candidates: Vec<Candidate> = elements
             .iter()
             .enumerate()
             .map(|(index, element)| {
+                element_ids.push(element.id().clone());
                 let has_blur = blurred.iter().any(|blur| blur.index == index);
+                let mut keep_alive: Option<Box<dyn Any + Send>> = None;
                 let dmabuf = if has_blur || element.brightness() != 1.0 {
                     None
                 } else if let Some(UnderlyingStorage::Wayland(buffer)) =
@@ -445,7 +519,8 @@ impl OverlayPlanes {
                     smithay::wayland::dmabuf::get_dmabuf(buffer)
                         .ok()
                         .map(|dmabuf| {
-                            buffers[index] = Some(buffer.clone());
+                            dmabufs[index] = Some(dmabuf.clone());
+                            keep_alive = Some(Box::new(buffer.clone()));
                             let size = dmabuf.size();
                             Dmabuf {
                                 format: dmabuf.format(),
@@ -457,6 +532,7 @@ impl OverlayPlanes {
                 } else {
                     None
                 };
+                keep_alives.push(keep_alive);
                 Candidate {
                     geometry: element.geometry(scale.into()),
                     dmabuf,
@@ -467,9 +543,115 @@ impl OverlayPlanes {
             })
             .collect();
 
+        let drm_fd = surface.surface().device_fd();
+        let plan = self.plan_candidates(
+            conditions,
+            signature,
+            pass,
+            &candidates,
+            &element_ids,
+            &dmabufs,
+            keep_alives,
+            |dmabuf| {
+                framebuffer_from_dmabuf(drm_fd, gbm, dmabuf, false, false).map_err(|error| {
+                    let (FramebufferError::Import(source)
+                    | FramebufferError::Drm(DrmAccessError { source, .. })) = &error;
+                    (format!("{error}: {source}"), import_rejects_buffer(source))
+                })
+            },
+            |states| surface.test_planes(states),
+        );
+
+        FramePlan {
+            overlays: plan
+                .overlays
+                .into_iter()
+                .map(|overlay| OverlayPlane {
+                    handle: overlay.handle,
+                    src: overlay.src,
+                    dst: overlay.dst,
+                    transform: overlay.transform,
+                    alpha: overlay.alpha,
+                    fb: overlay.fb,
+                    keep_alive: overlay.keep_alive,
+                })
+                .collect(),
+            placed: plan.placed,
+            placed_formats: plan.placed_formats,
+            composited: plan.composited,
+        }
+    }
+}
+
+impl<Fb: AsRef<framebuffer::Handle>> OverlayPlanes<Fb> {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            claimed: Vec::new(),
+            planes: Vec::new(),
+            active: Vec::new(),
+            frames: 0,
+            composited_frames: 0,
+            composited: Vec::new(),
+            refused: Vec::new(),
+            refused_imports: Vec::new(),
+            fb_cache: Vec::new(),
+            verdict_cache: Vec::new(),
+            pending_commit: None,
+            scene_key: Vec::new(),
+            skip_next_frame: false,
+            last_failure: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str, planes: Vec<Plane>) -> Self {
+        let mut out = Self::new(name);
+        out.claimed = planes
+            .iter()
+            .filter_map(|p| {
+                std::num::NonZeroU32::new(p.id).map(|id| ClaimedPlane {
+                    info: p.clone(),
+                    handle: id.into(),
+                    _claim: None,
+                })
+            })
+            .collect();
+        out.planes = planes;
+        out
+    }
+
+    fn prune_caches(&mut self) {
+        self.fb_cache.retain(|(weak, _)| weak.upgrade().is_some());
+        self.verdict_cache.retain(|(key, _)| key.is_alive());
+    }
+
+    /// Release all claimed overlay planes (output switched off or dropped).
+    pub(crate) fn release_claims(&mut self) {
+        self.claimed.clear();
+        self.planes.clear();
+        self.fb_cache.clear();
+        self.stopped();
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn plan_candidates(
+        &mut self,
+        conditions: Conditions,
+        signature: &FrameSignature,
+        pass: usize,
+        candidates: &[Candidate],
+        element_ids: &[Id],
+        dmabufs: &[Option<AllocDmabuf>],
+        mut keep_alives: Vec<Option<Box<dyn Any + Send>>>,
+        mut import_fb: impl FnMut(&AllocDmabuf) -> Result<Fb, (String, bool)>,
+        mut test_planes: impl FnMut(Vec<PlaneState<'_>>) -> Result<(), SurfaceError>,
+    ) -> PlanOutput<Fb> {
+        self.prune_caches();
+
         if std::mem::take(&mut self.skip_next_frame) {
             let reason = self.last_failure.unwrap_or(Fallback::Failed);
-            return FramePlan {
+            return PlanOutput {
                 overlays: Vec::new(),
                 placed: Vec::new(),
                 placed_formats: Vec::new(),
@@ -482,9 +664,11 @@ impl OverlayPlanes {
         if let Some(blocker) = frame_refusal(conditions, signature, pass) {
             if blocker != Fallback::CrtcUnlit {
                 self.refused.clear();
+                self.refused_imports.clear();
+                self.verdict_cache.clear();
                 self.scene_key.clear();
             }
-            return FramePlan {
+            return PlanOutput {
                 overlays: Vec::new(),
                 placed: Vec::new(),
                 placed_formats: Vec::new(),
@@ -494,26 +678,31 @@ impl OverlayPlanes {
             };
         }
 
-        let new_key: Vec<_> = elements
+        let new_key: Vec<_> = element_ids
             .iter()
-            .zip(&candidates)
-            .filter_map(|(element, candidate)| {
+            .zip(candidates)
+            .filter_map(|(id, candidate)| {
                 eligible(candidate)
                     .ok()
-                    .map(|dmabuf| (element.id().clone(), candidate.geometry, dmabuf.format))
+                    .map(|dmabuf| (id.clone(), candidate.geometry, dmabuf.format))
             })
             .collect();
         if new_key != self.scene_key {
             self.refused.clear();
+            self.refused_imports.clear();
             self.scene_key = new_key;
         }
 
-        let mut imported: Vec<Option<Result<GbmFramebuffer, Fallback>>> =
+        let mut imported: Vec<Option<Result<Arc<Fb>, Fallback>>> =
             (0..candidates.len()).map(|_| None).collect();
         let name = &self.name;
         let claimed = &self.claimed;
         let refused = &mut self.refused;
+        let refused_imports = &mut self.refused_imports;
+        let fb_cache = &mut self.fb_cache;
+        let verdict_cache = &mut self.verdict_cache;
         let last_failure = &mut self.last_failure;
+        let mode = signature.size;
         let plane_handle = |id: u32| {
             claimed
                 .iter()
@@ -526,7 +715,7 @@ impl OverlayPlanes {
             signature,
             pass,
             &self.planes,
-            &candidates,
+            candidates,
             |index, candidate, plane, placements_so_far| {
                 let Some(dmabuf_info) = candidate.dmabuf else {
                     return false;
@@ -536,37 +725,43 @@ impl OverlayPlanes {
                     return false;
                 }
                 if imported[index].is_none() {
-                    let result = match buffers[index]
-                        .as_ref()
-                        .and_then(|buffer| smithay::wayland::dmabuf::get_dmabuf(buffer).ok())
-                    {
-                        Some(dmabuf) => framebuffer_from_dmabuf(
-                            surface.surface().device_fd(),
-                            gbm,
-                            dmabuf,
-                            false,
-                            false,
-                        )
-                        .map_err(|error| {
-                            let (FramebufferError::Import(source)
-                            | FramebufferError::Drm(DrmAccessError { source, .. })) = &error;
-                            let rejected = import_rejects_buffer(source);
-                            if rejected || *last_failure != Some(Fallback::Failed) {
-                                eprintln!(
-                                    "tuna-compositor: drm: {name}: overlay import of {format:?}: {error}: {source}; compositing"
-                                );
-                            }
-                            if rejected {
-                                if !refused.contains(&(plane.id, format)) {
-                                    refused.push((plane.id, format));
+                    let result = if refused_imports.contains(&format) {
+                        Err(Fallback::Refused)
+                    } else if let Some(dmabuf) = dmabufs.get(index).and_then(|d| d.as_ref()) {
+                        let weak = dmabuf.weak();
+                        if let Some((_, cached)) = fb_cache.iter().find(|(k, _)| *k == weak) {
+                            Ok(Arc::clone(cached))
+                        } else {
+                            match import_fb(dmabuf) {
+                                Ok(fb) => {
+                                    let arc = Arc::new(fb);
+                                    if fb_cache.len() >= MAX_FB_CACHE {
+                                        fb_cache.remove(0);
+                                    }
+                                    fb_cache.push((weak, Arc::clone(&arc)));
+                                    Ok(arc)
                                 }
-                                Fallback::Refused
-                            } else {
-                                *last_failure = Some(Fallback::Failed);
-                                Fallback::Failed
+                                Err((msg, rejected)) => {
+                                    if rejected || *last_failure != Some(Fallback::Failed) {
+                                        eprintln!(
+                                            "tuna-compositor: drm: {name}: overlay import of {format:?}: {msg}; compositing"
+                                        );
+                                    }
+                                    if rejected {
+                                        if !refused_imports.contains(&format) {
+                                            refused_imports.push(format);
+                                        }
+                                        Fallback::Refused
+                                    } else {
+                                        *last_failure = Some(Fallback::Failed);
+                                        Fallback::Failed
+                                    }
+                                    .into_err()
+                                }
                             }
-                        }),
-                        None => Err(Fallback::NoDmabuf),
+                        }
+                    } else {
+                        Err(Fallback::NoDmabuf)
                     };
                     imported[index] = Some(result);
                 }
@@ -576,6 +771,40 @@ impl OverlayPlanes {
                 let Some(candidate_handle) = plane_handle(plane.id) else {
                     return false;
                 };
+                let Some(candidate_dmabuf) = dmabufs.get(index).and_then(|d| d.as_ref()) else {
+                    return false;
+                };
+
+                let mut prior = Vec::with_capacity(placements_so_far.len());
+                for prev in placements_so_far {
+                    let Some(prev_dmabuf) = dmabufs.get(prev.element).and_then(|d| d.as_ref())
+                    else {
+                        return false;
+                    };
+                    let prev_cand = &candidates[prev.element];
+                    let Some(prev_info) = prev_cand.dmabuf else {
+                        return false;
+                    };
+                    prior.push(PlacementSpec::new(
+                        prev.plane,
+                        &prev_dmabuf.weak(),
+                        prev_cand,
+                        &prev_info,
+                    ));
+                }
+                let verdict_key = VerdictKey {
+                    target: PlacementSpec::new(
+                        plane.id,
+                        &candidate_dmabuf.weak(),
+                        candidate,
+                        &dmabuf_info,
+                    ),
+                    mode,
+                    prior,
+                };
+                if let Some((_, verdict)) = verdict_cache.iter().find(|(k, _)| *k == verdict_key) {
+                    return *verdict;
+                }
 
                 let mut states = Vec::with_capacity(placements_so_far.len() + 1);
                 for prev in placements_so_far {
@@ -591,36 +820,44 @@ impl OverlayPlanes {
                     };
                     states.push(PlaneState {
                         handle: prev_handle,
-                        config: Some(PlaneConfig {
-                            src: prev_dmabuf.source,
-                            dst: prev_cand.geometry,
-                            transform: Transform::Normal,
-                            alpha: 1.0,
-                            damage_clips: None,
-                            fb: *prev_fb.as_ref(),
-                            fence: None,
-                        }),
+                        config: Some(plane_config(
+                            prev_dmabuf.source,
+                            prev_cand.geometry,
+                            prev_cand.transform,
+                            prev_cand.alpha,
+                            *AsRef::<framebuffer::Handle>::as_ref(prev_fb.as_ref()),
+                        )),
                     });
                 }
                 states.push(PlaneState {
                     handle: candidate_handle,
-                    config: Some(PlaneConfig {
-                        src: dmabuf_info.source,
-                        dst: candidate.geometry,
-                        transform: Transform::Normal,
-                        alpha: 1.0,
-                        damage_clips: None,
-                        fb: *candidate_fb.as_ref(),
-                        fence: None,
-                    }),
+                    config: Some(plane_config(
+                        dmabuf_info.source,
+                        candidate.geometry,
+                        candidate.transform,
+                        candidate.alpha,
+                        *AsRef::<framebuffer::Handle>::as_ref(candidate_fb.as_ref()),
+                    )),
                 });
 
-                match surface.test_planes(states) {
-                    Ok(()) => true,
+                match test_planes(states) {
+                    Ok(()) => {
+                        if verdict_cache.len() >= MAX_VERDICT_CACHE {
+                            verdict_cache.remove(0);
+                        }
+                        verdict_cache.push((verdict_key, true));
+                        true
+                    }
                     Err(error) => {
                         let rejected = commit_rejects_buffer(&error);
                         if rejected {
-                            if !refused.contains(&(plane.id, format)) {
+                            if verdict_cache.len() >= MAX_VERDICT_CACHE {
+                                verdict_cache.remove(0);
+                            }
+                            verdict_cache.push((verdict_key, false));
+                            if placements_so_far.is_empty()
+                                && !refused.contains(&(plane.id, format))
+                            {
                                 refused.push((plane.id, format));
                                 eprintln!(
                                     "tuna-compositor: drm: {name}: overlay plane {} of {format:?}: {error}; compositing",
@@ -646,10 +883,13 @@ impl OverlayPlanes {
             let Some(handle) = plane_handle(placement.plane) else {
                 continue;
             };
-            let Some(Ok(fb)) = imported[placement.element].take() else {
+            let Some(Some(Ok(fb))) = imported.get(placement.element) else {
                 continue;
             };
-            let Some(buffer) = buffers[placement.element].take() else {
+            let Some(keep_alive) = keep_alives
+                .get_mut(placement.element)
+                .and_then(Option::take)
+            else {
                 continue;
             };
             let candidate = &candidates[placement.element];
@@ -657,18 +897,18 @@ impl OverlayPlanes {
                 continue;
             };
             placed_formats.push((placement.element, placement.plane, dmabuf.format));
-            overlays.push(OverlayPlane {
+            overlays.push(PlannedOverlay {
                 handle,
                 src: dmabuf.source,
                 dst: candidate.geometry,
-                transform: Transform::Normal,
-                alpha: 1.0,
-                fb,
-                keep_alive: Box::new(buffer),
+                transform: candidate.transform,
+                alpha: candidate.alpha,
+                fb: Arc::clone(fb),
+                keep_alive,
             });
         }
 
-        FramePlan {
+        PlanOutput {
             overlays,
             placed: assignment.placed,
             placed_formats,
@@ -677,7 +917,12 @@ impl OverlayPlanes {
     }
 
     /// A frame was queued onto the output's `GbmBufferedSurface`.
-    pub(crate) fn queued(&mut self, placed: Vec<Placement>, composited: Vec<(usize, Reason)>) {
+    pub(crate) fn queued(
+        &mut self,
+        placed: Vec<Placement>,
+        placed_formats: Vec<(usize, u32, Format)>,
+        composited: Vec<(usize, Reason)>,
+    ) {
         self.active = placed;
         if self.active.is_empty() {
             self.composited_frames += 1;
@@ -685,19 +930,50 @@ impl OverlayPlanes {
             self.frames += 1;
             self.last_failure = None;
         }
-        self.composited = composited;
+        self.composited = composited.clone();
+        self.pending_commit = Some(PendingCommit {
+            placed_formats,
+            composited,
+        });
+    }
+
+    /// The pending flip on the output's `GbmBufferedSurface` completed without error.
+    pub(crate) fn frame_submitted(&mut self) {
+        self.pending_commit = None;
+    }
+
+    /// A deferred flip submitted from `frame_submitted()` failed: recover the
+    /// queued overlay plan via [`Self::commit_failed`] (or clear stale active
+    /// state) and report whether overlays were active or queued.
+    pub(crate) fn deferred_commit_failed(&mut self, error: &SurfaceError) -> bool {
+        let Some(pending) = self.pending_commit.take() else {
+            return false;
+        };
+        if !pending.placed_formats.is_empty() {
+            self.commit_failed(&pending.placed_formats, &pending.composited, error);
+            return true;
+        }
+        if !self.active.is_empty() {
+            self.stopped();
+            return true;
+        }
+        false
     }
 
     /// Direct scanout took the whole frame on the primary plane.
     pub(crate) fn direct_scanout(&mut self) {
         self.active.clear();
         self.composited.clear();
+        self.pending_commit = None;
+        self.verdict_cache.clear();
         self.skip_next_frame = false;
     }
 
     /// Active overlay scanout stopped (output off, VT switch, GPU reset).
     pub(crate) fn stopped(&mut self) {
         self.active.clear();
+        self.pending_commit = None;
+        self.verdict_cache.clear();
         self.skip_next_frame = false;
     }
 
@@ -710,6 +986,8 @@ impl OverlayPlanes {
         error: &SurfaceError,
     ) {
         self.active.clear();
+        self.pending_commit = None;
+        self.verdict_cache.clear();
         let rejected = commit_rejects_buffer(error);
         let fallback = if rejected {
             for &(_, plane, format) in placed_formats {
@@ -754,6 +1032,16 @@ impl OverlayPlanes {
                 "reason": reason.state_name(),
             })).collect::<Vec<_>>(),
         })
+    }
+}
+
+trait IntoFallbackErr<T> {
+    fn into_err(self) -> Result<T, Fallback>;
+}
+
+impl<T> IntoFallbackErr<T> for Fallback {
+    fn into_err(self) -> Result<T, Fallback> {
+        Err(self)
     }
 }
 
@@ -1208,7 +1496,7 @@ mod tests {
 
     #[test]
     fn overlay_planes_snapshot_reports_placements_counts_and_composited_reasons() {
-        let mut overlays =
+        let mut overlays: OverlayPlanes<FakeFb> =
             OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
         assert_eq!(
             overlays.snapshot(),
@@ -1228,6 +1516,7 @@ mod tests {
                 element: 0,
                 plane: 11,
             }],
+            vec![(0, 11, ARGB)],
             vec![(1, Reason::NoFreePlane), (2, Reason::Covered)],
         );
         assert_eq!(
@@ -1247,7 +1536,11 @@ mod tests {
         );
 
         // A composited frame clears active placements and counts composited_frames.
-        overlays.queued(Vec::new(), vec![(0, Reason::Fallback(Fallback::Locked))]);
+        overlays.queued(
+            Vec::new(),
+            Vec::new(),
+            vec![(0, Reason::Fallback(Fallback::Locked))],
+        );
         assert_eq!(
             overlays.snapshot(),
             serde_json::json!({
@@ -1267,6 +1560,7 @@ mod tests {
                 element: 0,
                 plane: 10,
             }],
+            vec![(0, 10, ARGB)],
             Vec::new(),
         );
         assert_eq!(overlays.snapshot()["in_use"], true);
@@ -1274,12 +1568,26 @@ mod tests {
         assert_eq!(overlays.snapshot()["in_use"], false);
         assert_eq!(overlays.snapshot()["placements"], serde_json::json!([]));
         assert_eq!(overlays.snapshot()["frames"], 2);
+
+        // Direct scanout clears active, composited and pending commit state.
+        overlays.queued(
+            vec![Placement {
+                element: 0,
+                plane: 10,
+            }],
+            vec![(0, 10, ARGB)],
+            vec![(1, Reason::NoFreePlane)],
+        );
+        overlays.direct_scanout();
+        assert_eq!(overlays.snapshot()["in_use"], false);
+        assert_eq!(overlays.snapshot()["composited"], serde_json::json!([]));
+        assert!(overlays.pending_commit.is_none());
     }
 
     #[test]
     fn overlay_planes_commit_failure_records_refusal_and_falls_back() {
         use std::io;
-        let mut overlays =
+        let mut overlays: OverlayPlanes<FakeFb> =
             OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
         let refused_err = SurfaceError::GbmError(io::Error::from_raw_os_error(libc::EINVAL));
         overlays.commit_failed(&[(0, 11, ARGB)], &[(1, Reason::NoFreePlane)], &refused_err);
@@ -1301,5 +1609,295 @@ mod tests {
             overlays.snapshot()["composited"],
             serde_json::json!([{"element": 0, "reason": "Failed"}])
         );
+    }
+
+    #[derive(Debug)]
+    struct FakeFb(framebuffer::Handle);
+
+    impl AsRef<framebuffer::Handle> for FakeFb {
+        fn as_ref(&self) -> &framebuffer::Handle {
+            &self.0
+        }
+    }
+
+    fn fake_fb(id: u32) -> FakeFb {
+        FakeFb(std::num::NonZeroU32::new(id).unwrap().into())
+    }
+
+    fn test_dmabuf(format: Format, w: i32, h: i32) -> AllocDmabuf {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+        let file = tempfile::tempfile().unwrap();
+        let mut builder =
+            AllocDmabuf::builder((w, h), format.code, format.modifier, DmabufFlags::empty());
+        builder.add_plane(file.into(), 0, 0, (w * 4) as u32);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn overlay_planes_caches_fb_and_verdict_across_steady_frames_and_invalidates_on_change() {
+        let mut overlays: OverlayPlanes<FakeFb> =
+            OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
+        let sig = signature();
+        let id0 = Id::new();
+        let id1 = Id::new();
+        let d0 = test_dmabuf(ARGB, 300, 200);
+        let d1 = test_dmabuf(ARGB, 300, 200);
+        let c0 = window(0, 300, 200);
+        let c1 = window(400, 300, 200);
+
+        let mut imports = 0usize;
+        let mut tests = 0usize;
+        let mut next_fb = 100u32;
+
+        // Frame 1: cold cache imports and tests both candidates.
+        let p1 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[c0.clone(), c1.clone()],
+            &[id0.clone(), id1.clone()],
+            &[Some(d0.clone()), Some(d1.clone())],
+            vec![Some(Box::new(())), Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                next_fb += 1;
+                Ok(fake_fb(next_fb))
+            },
+            |states| {
+                tests += 1;
+                assert!(states.iter().all(|s| {
+                    s.config
+                        .as_ref()
+                        .is_some_and(|c| c.transform == Transform::Normal && c.alpha == 1.0)
+                }));
+                Ok(())
+            },
+        );
+        assert_eq!(p1.placed.len(), 2);
+        assert_eq!(p1.overlays.len(), 2);
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 2);
+        overlays.queued(p1.placed, p1.placed_formats, p1.composited);
+
+        // Frame 2: steady scene hits both fb_cache and verdict_cache with 0 imports / 0 tests.
+        let p2 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[c0.clone(), c1.clone()],
+            &[id0.clone(), id1.clone()],
+            &[Some(d0.clone()), Some(d1.clone())],
+            vec![Some(Box::new(())), Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Ok(fake_fb(999))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(p2.placed.len(), 2);
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 2);
+
+        // Frame 3: moving candidate 0 invalidates verdict for both (prior changed), but keeps fb_cache.
+        let moved = window(50, 300, 200);
+        let p3 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[moved.clone(), c1.clone()],
+            &[id0.clone(), id1.clone()],
+            &[Some(d0.clone()), Some(d1.clone())],
+            vec![Some(Box::new(())), Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Ok(fake_fb(999))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(p3.placed.len(), 2);
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 4);
+
+        // Frame 4: transient commit failure invalidates verdict cache and skips one frame, then recovers.
+        let transient_err = SurfaceError::GbmError(std::io::Error::from_raw_os_error(libc::EBUSY));
+        overlays.commit_failed(&p3.placed_formats, &p3.composited, &transient_err);
+        let skipped = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[moved.clone(), c1.clone()],
+            &[id0.clone(), id1.clone()],
+            &[Some(d0.clone()), Some(d1.clone())],
+            vec![Some(Box::new(())), Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Ok(fake_fb(999))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert!(skipped.placed.is_empty());
+        assert_eq!(
+            skipped.composited,
+            [
+                (0, Reason::Fallback(Fallback::Failed)),
+                (1, Reason::Fallback(Fallback::Failed))
+            ]
+        );
+        assert_eq!(tests, 4);
+
+        // Frame 5: verdict cache was cleared by commit_failed, so it re-tests without re-importing.
+        let recovered = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[moved, c1],
+            &[id0, id1],
+            &[Some(d0), Some(d1)],
+            vec![Some(Box::new(())), Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Ok(fake_fb(999))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(recovered.placed.len(), 2);
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 6);
+    }
+
+    #[test]
+    fn overlay_planes_refuses_failed_import_per_format_not_per_plane() {
+        let mut overlays: OverlayPlanes<FakeFb> =
+            OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
+        let sig = signature();
+        let id0 = Id::new();
+        let d0 = test_dmabuf(ARGB, 300, 200);
+        let c0 = window(0, 300, 200);
+
+        // Transient import error (ENOMEM) does not refuse the format and retries next frame.
+        let mut imports = 0usize;
+        let mut tests = 0usize;
+        let p0 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            std::slice::from_ref(&c0),
+            std::slice::from_ref(&id0),
+            std::slice::from_ref(&Some(d0.clone())),
+            vec![Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Err(("ENOMEM".to_owned(), false))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert!(p0.placed.is_empty());
+        assert!(overlays.refused.is_empty());
+        assert!(overlays.refused_imports.is_empty());
+        assert_eq!(imports, 1);
+        assert_eq!(tests, 0);
+
+        // Rejecting import error (EINVAL) refuses only the format, not (plane, format),
+        // and does not retry for the second plane or on the following frame.
+        let p1 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            std::slice::from_ref(&c0),
+            std::slice::from_ref(&id0),
+            std::slice::from_ref(&Some(d0.clone())),
+            vec![Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Err(("EINVAL".to_owned(), true))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert!(p1.placed.is_empty());
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 0);
+        assert!(overlays.refused.is_empty());
+        assert_eq!(overlays.refused_imports, [ARGB]);
+
+        let p2 = overlays.plan_candidates(
+            LIT,
+            &sig,
+            SCENE,
+            &[c0],
+            &[id0],
+            &[Some(d0)],
+            vec![Some(Box::new(()))],
+            |_| {
+                imports += 1;
+                Ok(fake_fb(101))
+            },
+            |_| {
+                tests += 1;
+                Ok(())
+            },
+        );
+        assert!(p2.placed.is_empty());
+        assert_eq!(imports, 2);
+        assert_eq!(tests, 0);
+    }
+
+    #[test]
+    fn overlay_planes_deferred_commit_failure_recovers_queued_plan() {
+        use std::io;
+        let mut overlays: OverlayPlanes<FakeFb> =
+            OverlayPlanes::for_test("DP-1", vec![plane(10, &[ARGB]), plane(11, &[ARGB])]);
+        let refused_err = SurfaceError::GbmError(io::Error::from_raw_os_error(libc::EINVAL));
+
+        // Queued frame waiting for frame_submitted(): an error in frame_submitted()
+        // runs commit_failed and updates refused + composited.
+        overlays.queued(
+            vec![Placement {
+                element: 0,
+                plane: 11,
+            }],
+            vec![(0, 11, ARGB)],
+            vec![(1, Reason::NoFreePlane)],
+        );
+        assert!(overlays.deferred_commit_failed(&refused_err));
+        assert_eq!(overlays.refused, [(11, ARGB)]);
+        assert_eq!(overlays.snapshot()["in_use"], false);
+        assert_eq!(
+            overlays.snapshot()["composited"],
+            serde_json::json!([
+                {"element": 0, "reason": "Refused"},
+                {"element": 1, "reason": "NoFreePlane"},
+            ])
+        );
+        assert!(!overlays.deferred_commit_failed(&refused_err));
+
+        // Once frame_submitted() succeeds, deferred_commit_failed is a no-op.
+        overlays.queued(
+            vec![Placement {
+                element: 0,
+                plane: 10,
+            }],
+            vec![(0, 10, ARGB)],
+            Vec::new(),
+        );
+        overlays.frame_submitted();
+        assert!(!overlays.deferred_commit_failed(&refused_err));
     }
 }

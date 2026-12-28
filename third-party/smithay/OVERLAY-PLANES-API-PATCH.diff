@@ -1,8 +1,20 @@
 diff --git a/third-party/smithay/src/backend/drm/mod.rs b/third-party/smithay/src/backend/drm/mod.rs
-index 75eba2ea9..e9a8ce250 100644
+index 75eba2ea9..472604eb6 100644
 --- a/third-party/smithay/src/backend/drm/mod.rs
 +++ b/third-party/smithay/src/backend/drm/mod.rs
-@@ -98,7 +98,7 @@ pub use error::AccessError as DrmAccessError;
+@@ -87,18 +87,18 @@ mod surface;
+ use std::sync::Once;
+ 
+ use crate::utils::{DevPath, Physical, Size};
++pub(crate) use device::PlaneClaimStorage;
+ pub use device::{
+     DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, EventMetadata as DrmEventMetadata, PlaneClaim,
+     Time as DrmEventTime, WeakDrmDeviceFd,
+ };
+-pub(crate) use device::PlaneClaimStorage;
+ pub use drm::node::{CreateDrmNodeError, DrmNode, NodeType};
+ use drm_fourcc::{DrmFormat, DrmFourcc, DrmModifier};
+ pub use error::AccessError as DrmAccessError;
  pub use error::Error as DrmError;
  use indexmap::IndexSet;
  #[cfg(feature = "backend_gbm")]
@@ -12,10 +24,10 @@ index 75eba2ea9..e9a8ce250 100644
  
  use drm::{
 diff --git a/third-party/smithay/src/backend/drm/surface/gbm.rs b/third-party/smithay/src/backend/drm/surface/gbm.rs
-index 74755a567..307401da4 100644
+index 74755a567..2964992ba 100644
 --- a/third-party/smithay/src/backend/drm/surface/gbm.rs
 +++ b/third-party/smithay/src/backend/drm/surface/gbm.rs
-@@ -41,6 +41,169 @@ impl ScanoutFb {
+@@ -41,6 +41,185 @@ impl ScanoutFb {
      }
  }
  
@@ -33,9 +45,18 @@ index 74755a567..307401da4 100644
 +    /// Opacity of the plane.
 +    pub alpha: f32,
 +    /// Framebuffer to scan out on the plane.
-+    pub fb: GbmFramebuffer,
++    pub fb: Arc<GbmFramebuffer>,
 +    /// Dropped once another flip replaces it on the plane or frames are discarded/reset.
 +    pub keep_alive: Box<dyn Any + Send>,
++}
++
++#[derive(Debug)]
++struct SharedFb(Arc<GbmFramebuffer>);
++
++impl AsRef<framebuffer::Handle> for SharedFb {
++    fn as_ref(&self) -> &framebuffer::Handle {
++        (*self.0).as_ref()
++    }
 +}
 +
 +#[derive(Debug)]
@@ -49,7 +70,7 @@ index 74755a567..307401da4 100644
 +    _keep_alive: Box<dyn Any + Send>,
 +}
 +
-+impl From<OverlayPlane> for OverlayEntry<GbmFramebuffer> {
++impl From<OverlayPlane> for OverlayEntry<SharedFb> {
 +    fn from(plane: OverlayPlane) -> Self {
 +        Self {
 +            handle: plane.handle,
@@ -57,7 +78,7 @@ index 74755a567..307401da4 100644
 +            dst: plane.dst,
 +            transform: plane.transform,
 +            alpha: plane.alpha,
-+            fb: plane.fb,
++            fb: SharedFb(plane.fb),
 +            _keep_alive: plane.keep_alive,
 +        }
 +    }
@@ -168,40 +189,47 @@ index 74755a567..307401da4 100644
 +        drop(previous);
 +    }
 +
-+    fn discard_pending(&mut self) {
-+        self.pending.clear();
-+    }
-+
-+    fn reset(&mut self) {
-+        self.pending.clear();
-+        for entry in self.current.drain(..) {
++    fn retire_entries(&mut self, entries: impl IntoIterator<Item = OverlayEntry<F>>) {
++        for entry in entries {
 +            if !self.retired.contains(&entry.handle) {
 +                self.retired.push(entry.handle);
 +            }
 +        }
++    }
++
++    fn discard_pending(&mut self) {
++        let pending = std::mem::take(&mut self.pending);
++        self.retire_entries(pending);
++    }
++
++    fn reset(&mut self) {
++        let pending = std::mem::take(&mut self.pending);
++        let current = std::mem::take(&mut self.current);
++        self.retire_entries(pending);
++        self.retire_entries(current);
 +    }
 +}
 +
  /// A frame that [`GbmBufferedSurface::flip_framebuffer_async`] did not submit, handed back whole.
  #[derive(Debug)]
  pub struct RefusedFlip<U, E: std::error::Error + Send + Sync + 'static> {
-@@ -59,6 +222,7 @@ struct QueuedFb<U> {
+@@ -59,6 +238,7 @@ struct QueuedFb<U> {
      fb: ScanoutFb,
      sync: Option<SyncPoint>,
      damage: Option<Vec<Rectangle<i32, Physical>>>,
-+    overlays: Vec<OverlayEntry<GbmFramebuffer>>,
++    overlays: Vec<OverlayEntry<SharedFb>>,
      user_data: U,
  }
  
-@@ -69,6 +233,7 @@ pub struct GbmBufferedSurface<A: Allocator<Buffer = GbmBuffer> + 'static, U> {
+@@ -69,6 +249,7 @@ pub struct GbmBufferedSurface<A: Allocator<Buffer = GbmBuffer> + 'static, U> {
      pending_fb: Option<(ScanoutFb, U)>,
      queued_fb: Option<QueuedFb<U>>,
      next_fb: Option<Slot<GbmBuffer>>,
-+    overlays: OverlayState<GbmFramebuffer>,
++    overlays: OverlayState<SharedFb>,
      swapchain: Swapchain<A>,
      drm: Arc<DrmSurface>,
      is_opaque: bool,
-@@ -125,6 +290,7 @@ where
+@@ -125,6 +306,7 @@ where
                          pending_fb: None,
                          queued_fb: None,
                          next_fb: None,
@@ -209,7 +237,7 @@ index 74755a567..307401da4 100644
                          swapchain,
                          drm,
                          is_opaque,
-@@ -351,6 +517,41 @@ where
+@@ -351,6 +533,41 @@ where
              .map_err(Error::DrmError)
      }
  
@@ -251,7 +279,7 @@ index 74755a567..307401da4 100644
      /// Queues the current buffer for rendering.
      ///
      /// Returns [`Error::NoBuffer`] in case [`GbmBufferedSurface::next_buffer`] has not been called
-@@ -367,10 +568,29 @@ where
+@@ -367,10 +584,29 @@ where
          sync: Option<SyncPoint>,
          damage: Option<Vec<Rectangle<i32, Physical>>>,
          user_data: U,
@@ -281,7 +309,7 @@ index 74755a567..307401da4 100644
  
          let next_fb = self.next_fb.take().ok_or(Error::<A::Error>::NoBuffer)?;
  
-@@ -380,6 +600,7 @@ where
+@@ -380,6 +616,7 @@ where
              fb: ScanoutFb::Swapchain(next_fb),
              sync,
              damage,
@@ -289,7 +317,7 @@ index 74755a567..307401da4 100644
              user_data,
          });
          if self.pending_fb.is_none() {
-@@ -416,6 +637,7 @@ where
+@@ -416,6 +653,7 @@ where
              },
              sync: None,
              damage: None,
@@ -297,7 +325,7 @@ index 74755a567..307401da4 100644
              user_data,
          });
          if self.pending_fb.is_none() {
-@@ -439,7 +661,11 @@ where
+@@ -439,7 +677,11 @@ where
          keep_alive: Box<dyn Any + Send>,
          user_data: U,
      ) -> Result<(), Box<RefusedFlip<U, A::Error>>> {
@@ -310,7 +338,7 @@ index 74755a567..307401da4 100644
              Err(None)
          } else {
              let (w, h) = self.drm.pending_mode().size();
-@@ -489,6 +715,7 @@ where
+@@ -489,6 +731,7 @@ where
      pub fn discard_pending_frames(&mut self) -> Vec<U> {
          let mut discarded = Vec::with_capacity(2);
          self.next_fb = None;
@@ -318,7 +346,7 @@ index 74755a567..307401da4 100644
          if let Some((_fb, user_data)) = self.pending_fb.take() {
              discarded.push(user_data);
          }
-@@ -510,6 +737,7 @@ where
+@@ -510,6 +753,7 @@ where
      pub fn frame_submitted(&mut self) -> Result<Option<U>, Error<A::Error>> {
          if let Some((mut pending, user_data)) = self.pending_fb.take() {
              std::mem::swap(&mut pending, &mut self.current_fb);
@@ -326,7 +354,7 @@ index 74755a567..307401da4 100644
              if self.queued_fb.is_some() {
                  self.submit()?;
              }
-@@ -526,6 +754,7 @@ where
+@@ -526,6 +770,7 @@ where
              fb,
              sync,
              damage,
@@ -334,7 +362,7 @@ index 74755a567..307401da4 100644
              user_data,
          } = self.queued_fb.take().unwrap();
          let mode = self.drm.pending_mode();
-@@ -572,20 +801,23 @@ where
+@@ -572,20 +817,23 @@ where
              }),
          };
  
@@ -362,7 +390,7 @@ index 74755a567..307401da4 100644
      }
  
      /// Reset the age for all buffers.
-@@ -759,3 +991,181 @@ impl<E: std::error::Error + Send + Sync + 'static> From<Error<E>> for SwapBuffer
+@@ -759,3 +1007,223 @@ impl<E: std::error::Error + Send + Sync + 'static> From<Error<E>> for SwapBuffer
          }
      }
  }
@@ -524,23 +552,65 @@ index 74755a567..307401da4 100644
 +        assert_eq!(fb_drops.load(Ordering::SeqCst), 1);
 +        assert_eq!(ka_drops.load(Ordering::SeqCst), 1);
 +
-+        // Reset drops current Frame 1 and retires plane 10 so the next commit clears it.
++        // Reset drops current Frame 1 and retires plane 10 alongside discarded pending plane 11.
 +        state.reset();
 +        assert_eq!(fb_drops.load(Ordering::SeqCst), 2);
 +        assert_eq!(ka_drops.load(Ordering::SeqCst), 2);
 +        assert!(state.has_active_or_retired());
 +
-+        // A failed commit does not clear retired plane 10.
++        // A failed commit does not clear retired planes 10 and 11.
 +        let commit_none = state.commit_plane_states(primary_state(fb_handle(52)), &[]);
-+        assert_eq!(commit_none.len(), 2);
-+        assert_eq!(commit_none[1].handle, plane_handle(10));
++        assert_eq!(commit_none.len(), 3);
++        assert_eq!(commit_none[1].handle, plane_handle(11));
 +        assert!(commit_none[1].config.is_none());
++        assert_eq!(commit_none[2].handle, plane_handle(10));
++        assert!(commit_none[2].config.is_none());
 +        drop(commit_none);
 +        assert!(state.has_active_or_retired());
 +
-+        // Once submitted successfully, retired plane 10 is cleared.
++        // Once submitted successfully, retired planes 10 and 11 are cleared.
 +        state.mark_submitted(Vec::new());
 +        state.frame_submitted();
 +        assert!(!state.has_active_or_retired());
++    }
++
++    #[test]
++    fn overlay_discard_and_reset_retire_pending_planes_so_next_commit_clears_them() {
++        let mut state: OverlayState<FakeFb> = OverlayState::default();
++        let fb_drops = Arc::new(AtomicUsize::new(0));
++        let ka_drops = Arc::new(AtomicUsize::new(0));
++
++        // A pending flip on plane 11 (without a current overlay) discarded by
++        // discard_pending must retire plane 11 so the next test and commit clear it.
++        state.mark_submitted(vec![overlay_entry(11, 101, &fb_drops, &ka_drops)]);
++        state.discard_pending();
++        assert_eq!(fb_drops.load(Ordering::SeqCst), 1);
++        assert_eq!(ka_drops.load(Ordering::SeqCst), 1);
++        assert!(state.has_active_or_retired());
++        let commit_after_discard = state.commit_plane_states(primary_state(fb_handle(52)), &[]);
++        assert_eq!(commit_after_discard.len(), 2);
++        assert_eq!(commit_after_discard[1].handle, plane_handle(11));
++        assert!(commit_after_discard[1].config.is_none());
++        drop(commit_after_discard);
++
++        state.mark_submitted(Vec::new());
++        state.frame_submitted();
++        assert!(!state.has_active_or_retired());
++
++        // A pending flip on plane 12 retired by reset must also be cleared on the next commit.
++        state.mark_submitted(vec![overlay_entry(12, 102, &fb_drops, &ka_drops)]);
++        state.reset();
++        assert_eq!(fb_drops.load(Ordering::SeqCst), 2);
++        assert_eq!(ka_drops.load(Ordering::SeqCst), 2);
++        assert!(state.has_active_or_retired());
++        let test_after_reset = state.test_plane_states(primary_state(fb_handle(53)), []);
++        assert_eq!(test_after_reset.len(), 2);
++        assert_eq!(test_after_reset[1].handle, plane_handle(12));
++        assert!(test_after_reset[1].config.is_none());
++        drop(test_after_reset);
++        let commit_after_reset = state.commit_plane_states(primary_state(fb_handle(53)), &[]);
++        assert_eq!(commit_after_reset.len(), 2);
++        assert_eq!(commit_after_reset[1].handle, plane_handle(12));
++        assert!(commit_after_reset[1].config.is_none());
 +    }
 +}
