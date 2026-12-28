@@ -2696,19 +2696,29 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("the original name was not restored", result["detail"])
 
     def settings_outcome(self, report, *quirks, region=""):
-        """A report-only Settings gate's result, evidence and dumps; the blocking gates all pass."""
+        """A Settings gate's result, evidence and dumps; the blocking gates all pass."""
         world, clock, records = World(quirks), Clock(), {}
         world.region = region
         with tempfile.TemporaryDirectory() as out, mock.patch("time.sleep", clock.sleep), \
                 mock.patch("time.monotonic", clock.monotonic):
             agent = FakeAgent(world)
-            shell.run(FakeQmp(world), agent, out, lambda name, ok, detail: records.__setitem__(name, ok),
+            shell.run(FakeQmp(world), agent, out,
+                      lambda name, ok, detail: records.__setitem__(name, (ok, detail)),
                       lambda _path: accent(world))
-            result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
-                                for name in (f"{report}-result.json", f"{report}.json"))
+            region_ok, region_detail = records.pop("V-SETTINGS-REGION")
+            if report == "settings-region":
+                # Gating: the verdict is the lane record, and no result file is written.
+                result = {"passed": region_ok, "detail": region_detail}
+                evidence = json.loads(Path(out, "shell-gates", f"{report}.json").read_text())
+                self.assertFalse(Path(out, "shell-gates", f"{report}-result.json").exists())
+            else:
+                self.assertTrue(region_ok, region_detail)
+                result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
+                                    for name in (f"{report}-result.json", f"{report}.json"))
             dumps = {path.name: json.loads(path.read_text())
                      for path in Path(out, "shell-gates").glob(f"{report}-*tree.json")}
-        self.assertEqual(records, dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE}, True))
+        self.assertEqual({name: ok for name, (ok, _) in records.items()},
+                         dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE, "V-SETTINGS-REGION"}, True))
         self.assertFalse(world.auth_dialog, "the prompt is cancelled")
         self.assertNotIn(90, world.windows, "Settings is closed")
         self.assertNotIn(91, world.windows, "its Add Printer dialog is closed")
@@ -2718,8 +2728,8 @@ class EndToEnd(unittest.TestCase):
         return world, result, evidence, dumps
 
     def test_settings_region_picks_a_format_and_restores_it(self):
-        self.assertIn("V-SETTINGS-REGION", shell.REPORT_ONLY_GATES)
-        self.assertNotIn("V-SETTINGS-REGION", shell.GATES)
+        self.assertIn("V-SETTINGS-REGION", shell.GATES)
+        self.assertNotIn("V-SETTINGS-REGION", shell.REPORT_ONLY_GATES)
         for quirks, clicks in (((), 1), (("region-click-lost",), 2)):
             with self.subTest(quirks):
                 world, result, evidence, _ = self.settings_outcome("settings-region", *quirks)
@@ -2797,8 +2807,8 @@ class EndToEnd(unittest.TestCase):
         verdicts = {gate: (passed, detail) for gate, passed, detail in shell.report_only_verdicts()}
         self.assertEqual(tuple(verdicts), shell.REPORT_ONLY_GATES)
         self.assertEqual({gate: passed for gate, (passed, _) in verdicts.items()},
-                         {"V-SETTINGS-USERS": True, "V-SETTINGS-REGION": True,
-                          "V-SETTINGS-PRINTER-ADD": False, "V-SETTINGS-NETWORK": True})
+                         {"V-SETTINGS-USERS": True, "V-SETTINGS-PRINTER-ADD": False,
+                          "V-SETTINGS-NETWORK": True})
         self.assertIn("CUPS has no queue", verdicts["V-SETTINGS-PRINTER-ADD"][1])
 
     def test_the_restart_half_never_raises(self):
