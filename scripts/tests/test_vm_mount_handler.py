@@ -218,6 +218,15 @@ class Probe(unittest.TestCase):
         for packages in installs:
             self.assertIn("lsof", packages.split())
 
+    def test_the_image_installs_malcontent_for_settings_apps(self):
+        """GNOME Settings is built with libmalcontent; without the malcontent
+        package its Apps panel lists no app. Both install branches."""
+        text = (ROOT / "packaging/marlin/Containerfile").read_text()
+        installs = re.findall(r"pacman -S(?:yu)? --needed --noconfirm ([^;\\&]+)", text)
+        self.assertEqual(len(installs), 2)
+        for packages in installs:
+            self.assertIn("malcontent", packages.split())
+
     def test_only_gtk_speaks_to_the_handler(self):
         """And no test layer brings the listing program the image may lack."""
         text = (ROOT / "packaging/marlin/vm-lane/tuna-vm-app-integration").read_text()
