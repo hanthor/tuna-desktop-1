@@ -2650,6 +2650,121 @@ fn a_listed_apps_corners_stay_round_through_its_window_effects() {
     assert_eq!(drawn(&mut t), Some(false), "unlisted");
 }
 
+/// #3511: a strip column that the strip's output cuts (scrolled partly past
+/// its right edge) is rounded as the whole window is: its real corners
+/// (the left ones) are round, and the edge the output cut is not, instead
+/// of the clip being stretched over the visible part.
+#[cfg(feature = "drm")]
+#[test]
+fn a_listed_apps_strip_window_cut_by_its_output_keeps_its_real_corners() {
+    let Some(mut t) = overflowing_strip() else {
+        skipped_without_gl();
+        return;
+    };
+    let third = t.clients[2].0;
+    t.clients[2].3.set_app_id("zen".into());
+    // The client says all of it is opaque.
+    let region =
+        t.s.app
+            .globals
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&t.s.app.qh, ());
+    region.add(0, 0, 600, 400);
+    t.clients[2].1.set_opaque_region(Some(&region));
+    // A new buffer takes the region up.
+    t.s.app
+        .fill(&t.clients[2].1, 600, 400, [200, 160, 120, 255]);
+    t.s.roundtrip();
+    assert_eq!(t.s.manager.round_corner_radius(third), 15);
+    let frame = t.s.manager.geometry(third).unwrap();
+    let (left, top) = (frame.loc.x, frame.loc.y);
+    let bottom = top + frame.size.h - 1;
+    let shown = 1280 - left;
+    // A sliver wider than the corner arc, but narrow enough to be stretched.
+    assert!((30..frame.size.w / 2).contains(&shown), "{frame:?}");
+    let (w, h) = (1280, 800);
+    let red = red_channel(&mut t.renderer, &t.s, (w, h), 1.0, None, 1.0);
+    let check = |red: &[u8], what: &str| {
+        let lit = |x: i32, y: i32| red[(y * w + x) as usize] > 8;
+        // The real corner at the left is clipped away, and its arc ends
+        // within the 15 px radius: past it the top edge is drawn.
+        assert!(!lit(left, top), "{what}: top left corner is square");
+        assert!(!lit(left, bottom), "{what}: bottom left corner is square");
+        assert!(lit(left + 20, top), "{what}: top edge past the arc");
+        assert!(lit(left + 20, bottom), "{what}: bottom edge past the arc");
+        // The cut edge is the output's, not the window's: nothing is shaved.
+        for y in [top, top + 3, top + frame.size.h / 2, bottom - 3, bottom] {
+            assert!(lit(w - 1, y), "{what}: output edge at row {y} is cut away");
+            assert!(lit(w - 8, y), "{what}: next to the output edge, row {y}");
+        }
+    };
+    check(&red, "at rest");
+
+    // What stays opaque is the whole window's cross, cut as the window is:
+    // the output's edge is no corner, so its top row stays opaque.
+    let scene = scene_elements(
+        &mut t.renderer,
+        &t.s.manager,
+        &mut Default::default(),
+        &Default::default(),
+        &t.s.comp.state,
+        View {
+            offset: (0, 0),
+            scale: 1.0,
+        },
+        true,
+        None,
+        None,
+        None,
+        Ghosts::Omitted,
+        &HashSet::new(),
+    );
+    let rounded: Vec<_> = scene
+        .elements
+        .iter()
+        .filter(|e| e.corner().is_some())
+        .collect();
+    assert_eq!(rounded.len(), 1);
+    let geometry = rounded[0].geometry(1.0.into());
+    assert_eq!(geometry.size.w, shown, "{geometry:?}");
+    let opaque = rounded[0].opaque_regions(1.0.into());
+    assert!(!opaque.is_empty(), "a filled window has opaque pixels");
+    let covers = |x: i32, y: i32| opaque.iter().any(|r| r.contains((x, y)));
+    assert!(!covers(0, 0), "the real corner is not opaque");
+    assert!(covers(20, 0), "past the arc");
+    assert!(covers(shown - 1, 0), "the cut edge is not a corner");
+    assert!(covers(shown - 1, frame.size.h - 1), "nor is its bottom");
+
+    // Its old frame while it changes size, cut by the output the same way.
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::ImportMem;
+    let texels = [200u8, 160, 120, 255].repeat((frame.size.w * frame.size.h) as usize);
+    let texture = t
+        .renderer
+        .import_memory(
+            &texels,
+            Fourcc::Abgr8888,
+            (frame.size.w, frame.size.h).into(),
+            false,
+        )
+        .unwrap();
+    t.s.manager.size_changes_mut().begin(
+        third,
+        frame,
+        frame,
+        (frame.size.w - 40, frame.size.h).into(),
+        crate::size_change::Snapshot {
+            texture,
+            id: Id::new(),
+        },
+        Duration::from_millis(5000),
+    );
+    let red = red_channel(&mut t.renderer, &t.s, (w, h), 1.0, None, 1.0);
+    check(&red, "old frame");
+}
+
 /// #3511: a listed app's window is rounded when it floats or sits on the
 /// strip, and square when tiled, fullscreen or windowed-fullscreen; an
 /// unlisted app's never is.
