@@ -765,6 +765,7 @@ class World:
         self.volumes, self.muted, self.balance_saved = [0.512, 0.512], True, None
         self.osd_until = 0.0
         self.panel, self.wired, self.wired_saved = None, WIRED, None
+        self.a11y_late_served = set()
         # The clicks on the Network panel's switch, a layout still to settle, and
         # the switch's own state when it is not the device's.
         self.clicks, self.late_layout, self.switch_shows = [], "network-late-layout" in self.quirks, None
@@ -1135,8 +1136,9 @@ class World:
         return [HDA_OUTPUT] + (["Analog Output \u2013 QEMU USB Audio " + card["description"]] if card else [])
 
     def profile(self, sub, *args):
-        if sub == "tree" and self.panel == "region" and "settings-a11y-late" in self.quirks:
-            self.quirks.discard("settings-a11y-late")
+        if sub == "tree" and self.panel in ("region", "network") and "settings-a11y-late" in self.quirks \
+                and self.panel not in self.a11y_late_served:
+            self.a11y_late_served.add(self.panel)  # the first read of each panel, not just the first panel
             return {"gates_error": "RuntimeError: the application's accessibility root is not unique (0 roots)"}
         if sub == "stored":
             assert self.card is None and args == (CARD,), "read before the card is back, by its name"
@@ -2010,7 +2012,7 @@ def run_world(quirks=(), results=None):
         shell.run(FakeQmp(world), FakeAgent(world), out,
                   lambda name, ok, detail: records.__setitem__(name, (ok, detail)), lambda _path: accent(world))
         steps = json.loads(Path(out, "shell-gates", "steps.json").read_text())
-        result = Path(out, "shell-gates", "settings-users-result.json")
+        result = Path(out, "shell-gates", "settings-printer-add-result.json")
         if results is not None and result.exists():
             results.update(json.loads(result.read_text()))
     return records, world, steps
@@ -2119,7 +2121,7 @@ class EndToEnd(unittest.TestCase):
         for error in (IndexError("boom"), AttributeError("boom")):
             with self.subTest(type(error).__name__):
                 result = {}
-                with mock.patch.object(shell.ShellGates, "settings_users", side_effect=error):
+                with mock.patch.object(shell.ShellGates, "settings_printer_add", side_effect=error):
                     records, _, _ = run_world(results=result)
                 self.assertEqual(records, good)
                 self.assertIs(result["passed"], False)
@@ -2516,22 +2518,26 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out, mock.patch("time.sleep", clock.sleep), \
                 mock.patch("time.monotonic", clock.monotonic):
             qmp, agent = FakeQmp(world), FakeAgent(world)
-            shell.run(qmp, agent, out, lambda name, ok, detail: records.__setitem__(name, ok),
+            shell.run(qmp, agent, out, lambda name, ok, detail: records.__setitem__(name, (ok, detail)),
                       lambda _path: accent(world))
-            result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
-                                for name in ("settings-network-result.json", "settings-network.json"))
+            network_ok, network_detail = records.pop("V-SETTINGS-NETWORK")
+            # Gating: the verdict is the lane record, and no result file is written.
+            result = {"passed": network_ok, "detail": network_detail}
+            evidence = json.loads(Path(out, "shell-gates", "settings-network.json").read_text())
+            self.assertFalse(Path(out, "shell-gates", "settings-network-result.json").exists())
             frames = sorted(path.stem for path in Path(out, "shell-gates").glob("settings-network*.png"))
             self.assertTrue(shell.run_sound_profile_restart(qmp, agent, out, mock.Mock()),
                             "the restart half still works")
-        self.assertEqual(records, dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE}, True))
+        self.assertEqual({name: ok for name, (ok, _) in records.items()},
+                         dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE, "V-SETTINGS-NETWORK"}, True))
         self.assertFalse(world.qs, "quick settings is closed")
         self.assertNotIn(90, world.windows, "Settings is closed")
         self.assertIsNone(world.wired_saved, "the release action ran")
         return world, result, evidence, frames, [(action, *args[:1]) for action, args in agent.calls]
 
-    def test_settings_network_is_report_only_and_runs_after_every_other_shell_gate(self):
-        self.assertIn("V-SETTINGS-NETWORK", shell.REPORT_ONLY_GATES)
-        self.assertNotIn("V-SETTINGS-NETWORK", shell.GATES)
+    def test_settings_network_is_blocking_and_runs_after_every_other_shell_gate(self):
+        self.assertIn("V-SETTINGS-NETWORK", shell.GATES)
+        self.assertNotIn("V-SETTINGS-NETWORK", shell.REPORT_ONLY_GATES)
         world, result, evidence, frames, actions = self.network_outcome()
         self.assertIs(result["passed"], True, result)
         self.assertEqual(world.wired, WIRED)
@@ -2544,6 +2550,13 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("diagnosis", evidence)
         self.assertEqual([(press["wanted"], press["before"]["checked"], press["after"]["checked"])
                           for press in evidence["presses"]], [("off", True, False), ("on", False, True)])
+
+    def test_settings_network_waits_for_settings_to_join_the_accessibility_bus(self):
+        """The first tree read after Settings opens may find no accessibility root yet."""
+        world, result, evidence, _, _ = self.network_outcome("settings-a11y-late")
+        self.assertIs(result["passed"], True, result)
+        self.assertIn("network", world.a11y_late_served, "the late-bus read was served")
+        self.assertNotIn("failure", evidence)
 
     def test_every_failed_step_is_named_and_diagnosed(self):
         for quirk, step, presses in (
@@ -2645,25 +2658,30 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("not the saved", evidence["failure"], "the first failure stays in the evidence")
 
     def users_outcome(self, *quirks, real_name=""):
-        """V-SETTINGS-USERS' result and evidence; the blocking gates all pass."""
+        """V-SETTINGS-USERS' result and evidence; the other blocking gates all pass."""
         world, clock, records = World(quirks), Clock(), {}
         world.real_name = real_name
         with tempfile.TemporaryDirectory() as out, mock.patch("time.sleep", clock.sleep), \
                 mock.patch("time.monotonic", clock.monotonic):
             agent = FakeAgent(world)
-            shell.run(FakeQmp(world), agent, out, lambda name, ok, detail: records.__setitem__(name, ok),
+            shell.run(FakeQmp(world), agent, out,
+                      lambda name, ok, detail: records.__setitem__(name, (ok, detail)),
                       lambda _path: accent(world))
-            result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
-                                for name in ("settings-users-result.json", "settings-users.json"))
-        self.assertEqual(records, dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE}, True))
+            # Gating: the verdict is the lane record, and no result file is written.
+            users_ok, users_detail = records.pop("V-SETTINGS-USERS")
+            result = {"passed": users_ok, "detail": users_detail}
+            evidence = json.loads(Path(out, "shell-gates", "settings-users.json").read_text())
+            self.assertFalse(Path(out, "shell-gates", "settings-users-result.json").exists())
+        self.assertEqual({name: ok for name, (ok, _) in records.items()},
+                         dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE, "V-SETTINGS-USERS"}, True))
         self.assertFalse(world.qs or world.power_menu or world.end_session or world.auth_dialog, "all closed")
         self.assertNotIn(90, world.windows, "Settings is closed")
         self.assertIsNone(world.users_saved, "the release action ran")
         return world, result, evidence, [(action, *args[:1]) for action, args in agent.calls]
 
     def test_settings_users_renames_by_the_name_row_and_the_log_out_dialog_follows(self):
-        self.assertIn("V-SETTINGS-USERS", shell.REPORT_ONLY_GATES)
-        self.assertNotIn("V-SETTINGS-USERS", shell.GATES)
+        self.assertIn("V-SETTINGS-USERS", shell.GATES)
+        self.assertNotIn("V-SETTINGS-USERS", shell.REPORT_ONLY_GATES)
         for original in ("", "Test User"):
             with self.subTest(original):
                 world, result, evidence, actions = self.users_outcome(real_name=original)
@@ -2807,8 +2825,7 @@ class EndToEnd(unittest.TestCase):
         verdicts = {gate: (passed, detail) for gate, passed, detail in shell.report_only_verdicts()}
         self.assertEqual(tuple(verdicts), shell.REPORT_ONLY_GATES)
         self.assertEqual({gate: passed for gate, (passed, _) in verdicts.items()},
-                         {"V-SETTINGS-USERS": True, "V-SETTINGS-PRINTER-ADD": False,
-                          "V-SETTINGS-NETWORK": True})
+                         {"V-SETTINGS-PRINTER-ADD": False})
         self.assertIn("CUPS has no queue", verdicts["V-SETTINGS-PRINTER-ADD"][1])
 
     def test_the_restart_half_never_raises(self):

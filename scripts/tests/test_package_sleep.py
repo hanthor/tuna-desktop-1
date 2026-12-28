@@ -26,12 +26,37 @@ INTERRUPTS = (
     " 16:          5          0  IR-IO-APIC   16-fasteoi   i801_smbus\n"
     "170:        {}        {}  IR-PCI-MSI-0000:00:02.0    0-edge      i915\n"
 )
+FBC_ON = "FBC enabled\nCompressing: yes\n"
+FBC_OFF = "FBC disabled: pixel format not supported\n"
+PSR_ON = (
+    "Sink support: yes [0x03]\n"
+    "PSR mode: PSR1 enabled\n"
+    "Source PSR ctl: enabled [0x81f00e26]\n"
+    "Source PSR status: 0x40050000 [SRDENT]\n"
+)
+PSR_OFF = "Sink support: yes [0x03]\nPSR mode: disabled\n"
+DISPLAY_INFO = (
+    "[CRTC:80:pipe A]:\n"
+    "\tuapi: enable=yes, active=yes, mode=\"1920x1200\"\n"
+    "[PLANE:32:plane 1A]: type=PRIMARY\n"
+    "\t\tuapi: [FB:{fb}] {fourcc} little-endian (0x30335258),0x100000000000001,1920x1200, visible={visible}, src=1920.000000x1200.000000+0.000000+0.000000, dst=1920x1200+0+0, rotation=0 (0x00000001)\n"
+    "[PLANE:42:cursor A]: type=CURSOR\n"
+    "\t\tuapi: [FB:91] AR24 little-endian (0x34325241),0x0,256x256, visible=yes, src=256.000000x256.000000+0.000000+0.000000, dst=256x256+10+10, rotation=0 (0x00000001)\n"
+)
 
 
 def write(root, path, text):
     target = root / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
+
+
+def display(root, fbc=FBC_ON, psr=PSR_ON, fourcc="XR24", visible="yes"):
+    """The i915 debugfs files of card 0; None leaves one out."""
+    for name, text in (("i915_fbc_status", fbc), ("i915_edp_psr_status", psr),
+                       ("i915_display_info", DISPLAY_INFO.format(fb=88, fourcc=fourcc, visible=visible))):
+        if text is not None:
+            write(root, f"sys/kernel/debug/dri/0/{name}", text)
 
 
 def machine(root, c2=1000, c3=0, c6=1_000_000, c10=0, energy=5_000_000, irq=(100, 200)):
@@ -49,10 +74,11 @@ def machine(root, c2=1000, c3=0, c6=1_000_000, c10=0, energy=5_000_000, irq=(100
     write(root, "sys/bus/usb/devices/3-1:1.0/bInterfaceClass", "ff\n")
 
 
-def phase(label, c2=10.0, c8=0.0, power="battery", usb=()):
+def phase(label, c2=10.0, c8=0.0, power="battery", usb=(), fbc=FBC_ON, psr=PSR_ON, fmt="XR24 (eight bits per channel)"):
     return {"label": label, "power_source": power, "rapl_watts": 4.9, "i915_irqs_per_s": 0.0,
             "residency_percent": {"Package C2": c2, "Package C8": c8},
-            "usb_devices": list(usb), "powered_blocks": ["PMC0 XHCI"]}
+            "usb_devices": list(usb), "powered_blocks": ["PMC0 XHCI"],
+            "i915_fbc_status": fbc, "i915_edp_psr_status": psr, "scanout_format": fmt}
 
 
 class Readings(unittest.TestCase):
@@ -65,6 +91,46 @@ class Readings(unittest.TestCase):
             self.assertEqual(sleep.power_source(root), "battery")
             self.assertEqual(sleep.usb_devices(root), ["3-1 18d1:4ee7 Phone"])
             self.assertEqual(sleep.powered_blocks(root), ["PMC0 PMC", "PMC1 HDA_PGD0"])
+
+    def test_display_sources_are_read_with_the_benchmarks_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            display(root)
+            self.assertEqual(sleep.display_status.__module__, "bench_workload")
+            self.assertEqual(sleep.display_state(root, "i915_fbc_status"), FBC_ON.strip())
+            self.assertEqual(sleep.display_state(root, "i915_edp_psr_status"), PSR_ON.strip())
+            self.assertEqual(sleep.scanout_format(root), "XR24 (eight bits per channel)")
+
+    def test_ten_bit_scanout_and_fbc_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            display(root, fbc=FBC_OFF, psr=PSR_OFF, fourcc="XR30")
+            self.assertEqual(sleep.scanout_format(root), "XR30 (ten bits per channel)")
+            self.assertEqual(sleep.fbc_summary(sleep.display_state(root, "i915_fbc_status")),
+                             "disabled: pixel format not supported")
+            self.assertEqual(sleep.psr_summary(sleep.display_state(root, "i915_edp_psr_status")), "disabled")
+
+    def test_summaries(self):
+        self.assertEqual(sleep.fbc_summary(FBC_ON), "enabled")
+        self.assertEqual(sleep.psr_summary(PSR_ON), "PSR1 enabled, status SRDENT")
+        self.assertEqual(sleep.fbc_summary("unreadable"), "unreadable")
+        self.assertEqual(sleep.psr_summary("unreadable"), "unreadable")
+        self.assertEqual(sleep.psr_summary("something new\n"), "something new")
+
+    def test_hidden_primary_plane_has_no_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            display(root, visible="no")
+            self.assertEqual(sleep.scanout_format(root), "unreadable")
+
+    def test_missing_display_sources_are_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            display(root, fbc=None, psr=None)
+            (root / "sys/kernel/debug/dri/0/i915_display_info").unlink()
+            self.assertEqual(sleep.display_state(root, "i915_fbc_status"), "unreadable")
+            self.assertEqual(sleep.display_state(root, "i915_edp_psr_status"), "unreadable")
+            self.assertEqual(sleep.scanout_format(root), "unreadable")
 
     def test_measure_takes_deltas_over_the_window(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -84,11 +150,23 @@ class Readings(unittest.TestCase):
             self.assertAlmostEqual(result["rapl_watts"], 50 / 30, places=3)
             self.assertEqual(result["i915_irqs_per_s"], 10.0)
 
+    def test_measure_saves_the_display_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine(root)
+            display(root, fbc=FBC_OFF, psr=PSR_ON, fourcc="XR30")
+            result = sleep.measure(root, "ten-bit", settle=0, seconds=1, wait=lambda _: None)
+            self.assertEqual(result["i915_fbc_status"], FBC_OFF.strip())
+            self.assertEqual(result["i915_edp_psr_status"], PSR_ON.strip())
+            self.assertEqual(result["scanout_format"], "XR30 (ten bits per channel)")
+            json.dumps(result)
+
     def test_missing_sources_are_unreadable(self):
         with tempfile.TemporaryDirectory() as directory:
             result = sleep.measure(Path(directory), "none", settle=0, seconds=1, wait=lambda _: None)
             for key in ("power_source", "rapl_watts", "i915_irqs_per_s", "residency_percent",
-                        "usb_devices", "powered_blocks"):
+                        "usb_devices", "powered_blocks", "i915_fbc_status", "i915_edp_psr_status",
+                        "scanout_format"):
                 self.assertEqual(result[key], "unreadable", key)
             self.assertIn("unreadable", sleep.compare([result]))
 
@@ -112,6 +190,25 @@ class Compare(unittest.TestCase):
         self.assertNotIn("is a blocker", report)
         broken = dict(phase("broken"), residency_percent="unreadable")
         self.assertIn("a -> broken: not comparable", sleep.compare([phase("a"), broken]))
+
+    def test_compare_shows_the_display_state_of_each_phase_by_the_deepest_state(self):
+        report = sleep.compare([phase("ten-bit", fbc=FBC_OFF, psr=PSR_OFF, fmt="XR30 (ten bits per channel)"),
+                                phase("eight-bit", c8=40.0)]).splitlines()
+        names = [line.split("  ")[0].strip() for line in report]
+        self.assertLess(names.index("deepest state"), names.index("FBC"))
+        self.assertLess(names.index("PSR"), names.index("scanout format"))
+        self.assertLess(names.index("scanout format"), names.index("Package C2"))
+        fbc, psr, fmt = (report[names.index(name)] for name in ("FBC", "PSR", "scanout format"))
+        self.assertRegex(fbc, r"disabled: pixel format not supported\s+enabled$")
+        self.assertRegex(psr, r"disabled\s+PSR1 enabled, status SRDENT$")
+        self.assertRegex(fmt, r"XR30 \(ten bits per channel\)\s+XR24 \(eight bits per channel\)$")
+
+    def test_compare_reads_phases_saved_before_the_display_fields(self):
+        old = {k: v for k, v in phase("old").items()
+               if k not in ("i915_fbc_status", "i915_edp_psr_status", "scanout_format")}
+        report = sleep.compare([old])
+        self.assertIn("FBC", report)
+        self.assertIn("unreadable", report)
 
     def test_command_compares_a_directory_in_run_order(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -229,7 +229,7 @@ def clouddrive_defaults_problems(state):
         if any("--placeholders" in value for key, value in directives if key == "ExecStart"):
             problems.append("shipped unit must not pass --placeholders")
     if not state.get("example_exists"):
-        problems.append("example drop-in /usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf is missing")
+        problems.append("example drop-in /usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf is missing")
     else:
         example_directives = _unit_directives(state.get("example_text") or "")
         if not any("--placeholders" in value for key, value in example_directives if key == "ExecStart"):
@@ -950,16 +950,43 @@ def window_screenshot_problems(answer, picture, size):
             if (problem := colour_problem(image, point, colour))]
 
 
-def cast_frame_problems(picture, size, steps=24):
+def cast_frame_problems(picture, size, steps=24, image=None, record=None):
     """A decoded frame of a window cast: the window's size, and its colour at
-    every point of a grid over it."""
+    every point of a grid over it. Each problem starts with the step that
+    failed. `record` gets the grid's count of points and the first that
+    differs."""
     if picture["size"] != size:
-        return [f"the frame is {picture['size']}, the window {size}"]
-    image = decoded_picture(picture)
+        return [f"size: the frame is {picture['size']}, the window {size}"]
+    image = image or decoded_picture(picture)
     points = [(size[0] * (2 * i + 1) // (2 * steps), size[1] * (2 * j + 1) // (2 * steps))
               for i in range(steps) for j in range(steps)]
-    wrong = [problem for point in points if (problem := colour_problem(image, point, CAST_COLOUR))]
-    return [f"{len(wrong)} of {len(points)} points differ: {wrong[0]}"] if wrong else []
+    wrong = [(point, problem) for point in points if (problem := colour_problem(image, point, CAST_COLOUR))]
+    if record is not None:
+        record["grid"] = {"points": len(points), "differ": len(wrong)}
+        if wrong:
+            point = wrong[0][0]
+            record["first_difference"] = {"point": list(point), "seen": list(ppm_pixel(*image, *point)),
+                                          "wanted": list(CAST_COLOUR)}
+    return [f"colour: {len(wrong)} of {len(points)} points differ: {wrong[0][1]}"] if wrong else []
+
+
+def cast_frame_image(picture):
+    """The caller's frame as (width, height, rgb), or the problem that stops
+    it: no size or rgb (fetch), or rgb that is not a picture of that size
+    (decode)."""
+    picture = picture if isinstance(picture, dict) else {}
+    size, rgb = picture.get("size"), picture.get("rgb")
+    if not (isinstance(size, list) and len(size) == 2 and all(isinstance(v, int) and v > 0 for v in size)):
+        return None, f"fetch: the frame has no size ({size})"
+    if not rgb:
+        return None, f"fetch: the frame of {size} has no rgb"
+    try:
+        image = decoded_picture(picture)
+    except (ValueError, TypeError, zlib.error) as error:  # binascii.Error is a ValueError
+        return None, f"decode: the rgb of the {size} frame cannot be decoded ({error})"
+    if len(image[2]) != size[0] * size[1] * 3:
+        return None, f"decode: the {size} frame has {len(image[2])} bytes, not {size[0] * size[1] * 3}"
+    return image, None
 
 
 def no_color_problems(answer, expected=None):
@@ -2691,17 +2718,29 @@ class Lane:
         return self.run_lock_cases("capture-cast-pixels", CAST_CASES, (self.capture_cast_pixels,))
 
     def capture_cast_pixels(self, shared, detail):
-        problems = self.capture_granted(shared, detail, gate="capture-cast-pixels")
+        """The grant, the caller's frame, then its size and colour; a problem
+        starts with the step that failed. The frame is kept whenever it
+        decoded, and the sizes are recorded before they are compared."""
+        try:
+            problems = self.capture_granted(shared, detail, gate="capture-cast-pixels")
+        except (RuntimeError, KeyError, TypeError, ValueError, IndexError, OSError) as error:
+            problems = [str(error) if isinstance(error, AppError) else f"{type(error).__name__}: {error}"]
         if problems:
-            return problems
-        scale = self.screenshot_scale()
-        size = [round(value * scale) for value in detail["windows"]["ordinary"][2:]]
-        picture = self.app("app-screencast-frame", shared["client"])
-        detail.update(window_size=size, picture_size=picture["size"])
-        width, height, rgb = decoded_picture(picture)
+            return [f"grant: {problem}" for problem in problems]
+        try:
+            scale = self.screenshot_scale()
+            size = detail["window_size"] = [round(value * scale) for value in detail["windows"]["ordinary"][2:]]
+            picture = self.app("app-screencast-frame", shared["client"])
+        except (RuntimeError, KeyError, TypeError, ValueError, IndexError, OSError) as error:
+            return [f"fetch: {error}" if isinstance(error, AppError) else f"fetch: {type(error).__name__}: {error}"]
+        if isinstance(picture, dict) and "size" in picture:
+            detail["picture_size"] = picture["size"]
+        image, problem = cast_frame_image(picture)
+        if problem:
+            return [problem]
         with open(os.path.join(self.evidence, "capture-cast-pixels-frame.ppm"), "wb") as stream:
-            stream.write(b"P6 %d %d 255\n" % (width, height) + rgb)
-        return cast_frame_problems(picture, size)
+            stream.write(b"P6 %d %d 255\n" % image[:2] + image[2])
+        return cast_frame_problems(picture, size, image=image, record=detail)
 
     # ---- V-CAPTURE-SCREENSHOT -------------------------------------------
     def run_capture_screenshot(self):

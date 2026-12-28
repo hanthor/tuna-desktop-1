@@ -267,7 +267,7 @@ class PackagePolicy(unittest.TestCase):
                  'share/gnome-shell/search-providers/org.tuna.CloudDrive.search-provider.ini'),
                 # 3f: the placeholders example ships as documentation, and
                 # scripts/tuna-release installs it at this path.
-                ('usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf',
+                ('usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf',
                  'share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf'),
                 ('usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml',
                  'share/glib-2.0/schemas/org.tuna.shell.gschema.xml'),
@@ -674,8 +674,8 @@ for path in usr/lib/systemd/user/tuna-assisted.service usr/share/dbus-1/services
 done
 assert_mode 644 "$3/usr/lib/systemd/user/tuna-clouddrive.service"
 # The example drop-in is documentation: it is not in a unit directory.
-test -f "$3/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
-assert_mode 644 "$3/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+test -f "$3/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+assert_mode 644 "$3/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
 test ! -e "$3/usr/lib/systemd/user/tuna-clouddrive.service.d"
 assert_mode 644 "$3/usr/share/nautilus-python/extensions/tuna-clouddrive.py"
 for path in usr/lib/systemd/user/tuna-identityd.service usr/share/dbus-1/services/org.tunaos.Identity1.service; do

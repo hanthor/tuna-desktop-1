@@ -62,6 +62,14 @@ pub enum Fallback {
     /// The shield fades the frame to black.
     Blanking,
     Transform,
+    /// An element is dimmed (modal dim, size-change snapshot), which a plane
+    /// cannot do.
+    Dimmed,
+    /// The renderer draws something in front of the scene's elements: a pass
+    /// above the scene, or the tile preview between them.
+    DrawnOver,
+    /// An element is not fully opaque (fading in or out).
+    Translucent,
     /// More than one surface shows, or the one that does is not opaque,
     /// upright and exactly as large as the output.
     NotFullscreen,
@@ -119,14 +127,11 @@ pub(crate) struct Conditions {
     pub tinted: bool,
 }
 
-/// Whether the topmost element of `signature`'s pass `scene` is all the
-/// output shows and may replace the frame.
-pub(crate) fn plan(
-    c: Conditions,
-    signature: &FrameSignature,
-    scene: usize,
-) -> Result<(), Fallback> {
-    let blocked = [
+/// What keeps `signature`'s frame from using the display engine instead of
+/// the renderer, whatever the elements are: shared by [`plan`] and
+/// [`super::overlay_planes`].
+pub(crate) fn frame_blocker(c: Conditions, signature: &FrameSignature) -> Option<Fallback> {
+    [
         (!c.crtc_lit, Fallback::CrtcUnlit),
         (signature.locked, Fallback::Locked),
         (c.magnifier, Fallback::Magnifier),
@@ -134,10 +139,21 @@ pub(crate) fn plan(
         (c.tinted, Fallback::Tinted),
         (signature.blank_alpha > 0.0, Fallback::Blanking),
         (signature.transform != 0, Fallback::Transform),
-        (!signature.shows_only_top_of(scene), Fallback::NotFullscreen),
-    ];
-    match blocked.into_iter().find(|(blocked, _)| *blocked) {
-        Some((_, reason)) => Err(reason),
+    ]
+    .into_iter()
+    .find_map(|(blocked, reason)| blocked.then_some(reason))
+}
+
+/// Whether the topmost element of `signature`'s pass `scene` is all the
+/// output shows and may replace the frame.
+pub(crate) fn plan(
+    c: Conditions,
+    signature: &FrameSignature,
+    scene: usize,
+) -> Result<(), Fallback> {
+    match frame_blocker(c, signature) {
+        Some(reason) => Err(reason),
+        None if !signature.shows_only_top_of(scene) => Err(Fallback::NotFullscreen),
         None => Ok(()),
     }
 }
@@ -158,7 +174,7 @@ fn fits(
 }
 
 /// Whether a buffer of `format` may go to the plane at all.
-fn scannable(format: Format) -> bool {
+pub(super) fn scannable(format: Format) -> bool {
     // Without a modifier the layout is the driver's guess, and the plane
     // would show garbage where it guesses differently.
     format.modifier != Modifier::Invalid && !crate::color_management::is_ycbcr(format.code)

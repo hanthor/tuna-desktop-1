@@ -35,6 +35,7 @@ and plans under `.spektacular/` are historical records, not current state
 | Performance budgets and the regression gate | [perf/README.md](perf/README.md#regression-gate-315), [`perf/budgets.json`](perf/budgets.json) |
 | Trust boundaries and security release gates | [security-model.md](security-model.md); report vulnerabilities per [SECURITY.md](../SECURITY.md) |
 | The proof of concept on Rune (Runa Tuna) | [rfc/0001-runa-tuna.md](rfc/0001-runa-tuna.md), [spec/runa/](spec/runa/README.md), [../runa/README.md](../runa/README.md) |
+| The experiment in the Blood language | [rfc/0002-tuna-on-blood.md](rfc/0002-tuna-on-blood.md) |
 | Why something was decided | [adr/README.md](adr/README.md) |
 | Session logs and diagnostics | [session-operations.md](session-operations.md), [troubleshooting.md](troubleshooting.md) |
 
@@ -363,6 +364,9 @@ format. Architecture decisions are recorded there, not in other documents.
   portal, and frames over the paired connection. Accepted on the maintainer's
   behalf; steps 1 to 3, 4a, 4b-i, 4b-ii, 5, 6a, 6b and 6c are built.
   The granted screen is sent to the paired helper, whose app shows it.
+- [0031](adr/0031-kms-overlay-planes.md) — KMS overlay planes for
+  non-fullscreen clients extend the `GbmBufferedSurface` path, not
+  `DrmCompositor`. Accepted for the first slice; the commit is not built.
 - [0030](adr/0030-remote-assistance-control.md) — remote help control: a
   second consent, then keys and pointer through the RemoteDesktop portal.
   Accepted on the maintainer's behalf, not an independent audit; only step 1
@@ -445,7 +449,8 @@ provenance; take current state from the living documents above.
 - [soak/2026-10-31-24h/](soak/2026-10-31-24h/README.md) — the first 24-hour
   endurance soak.
 - [marlin/](marlin/) — dated evidence bundles from Marlin VM runs (journeys,
-  settings, privacy, RDP, polkit, published-image diagnosis).
+  settings, privacy, RDP, polkit, published-image diagnosis, the 2026-12-28
+  smart-card image probe record).
 - [variants/2026-10-31/](variants/2026-10-31/) — variant qualification
   matrices and receipts.
 - [gnome-parity/](gnome-parity/) — paired GNOME 51 frames behind

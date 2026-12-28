@@ -67,7 +67,7 @@ Share of visibly different pixels, at 1280×800 and scale 1, drawn with Mesa's s
 | polkit | – | 3.1 | 5.0 |
 | polkit-wrong | – | 3.7 | 5.0 |
 | keyring | – | 3.9 | 5.0 |
-| app-menu | – | 5.1 | 7.1 |
+| app-menu | – | 2.6 | 3.0 |
 | app-grid-page | 0.9 | 0.9 | 1.7 |
 | search-provider | – | 3.2 | 4.7 |
 | folder | – | 0.2 | 0.8 |
@@ -80,7 +80,7 @@ Share of visibly different pixels, at 1280×800 and scale 1, drawn with Mesa's s
 | own-quick-settings | – | 2.7 | 4.0 |
 | quick-settings-editor | – | 6.3 | 8.7 |
 | clipboard | – | 4.2 | 6.0 |
-| store-pages | – | 2.7 | 4.0 |
+| store-pages | – | 3.3 | 3.7 |
 | uninstall | – | 5.2 | 7.3 |
 | screen-time-limit | – | 3.8 | 5.4 |
 | screen-time-gray | – | 0.2 | 0.8 |
@@ -145,12 +145,12 @@ Measured in CI run 51709523915, % of visibly different pixels:
 | app-grid | 1.9 | polkit | 2.2 | own-quick-settings | 2.1 |
 | desktop-windows | 0.0 | polkit-wrong | 2.6 | quick-settings-editor | 5.4 |
 | switcher | 1.8 | keyring | 4.9 | window-ready | 2.9 |
-| overview-windows | 0.1 | app-menu | 5.1 | network-login | 2.4 |
-| overview-hover | 0.1 | app-grid-page | 0.9 | drive | 2.7 |
+| overview-windows | 0.1 | app-menu | 2.6 | network-login | 2.3 |
+| overview-hover | 0.1 | app-grid-page | 0.9 | drive | 2.9 |
 | workspace-popup | 0.2 | search-provider | 2.9 | welcome | 3.4 |
 | osd-volume | 0.0 | folder | 0.2 | font | 4.1 |
 | osd-label | 3.3 | tray-icon | 2.3 | clipboard | 6.0 |
-| osd-overdrive | 0.0 | tray-menu | 11.1 | store-pages | 2.5 |
+| osd-overdrive | 0.0 | tray-menu | 11.1 | store-pages | 3.3 |
 | osd-label-level | 2.5 | screenshot-area | 0.1 | uninstall | 4.5 |
 | monitor-label | 0.1 | screenshot-window | 0.0 | screen-time-limit | 3.8 |
 | banner | 4.1 | screenshot-record | 0.3 | screen-time-gray | 0.2 |
@@ -163,6 +163,10 @@ Measured in CI run 51709523915, % of visibly different pixels:
 
 Not compared: blur, which needs a newer GTK than the comparison was made with, light style, high contrast, hovering and pressing (other than previews),
 and anything in motion.
+
+## The widest gaps left
+
+tray-menu (11.1 %) is the GTK popover lighting its first row after a click; Runa does not. drive, network-login, store-pages and app-menu differ only in GTK 4.22's whole-pixel letters and a faint shadow edge.
 
 ## Improving an element
 

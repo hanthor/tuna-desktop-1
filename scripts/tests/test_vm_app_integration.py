@@ -3820,6 +3820,14 @@ class CastGuest(CaptureGuest):
         if action == 'app-display':
             return {'logical': [{'primary': True, 'scale': 1.0}]}
         if action == 'app-screencast-frame':
+            if self.fault == 'no handover':
+                raise RuntimeError('the caller never handed over a frame')
+            if self.fault == 'no size':
+                return {'rgb': 'eJwDAAAAAAE='}
+            if self.fault in ('no rgb', 'empty rgb'):
+                return {'size': [360, 240]} if self.fault == 'no rgb' else {'size': [360, 240], 'rgb': ''}
+            if self.fault == 'bad rgb':
+                return {'size': [360, 240], 'rgb': 'not base64 or zlib'}
             width, height = (320, 240) if self.fault == 'wrong size' else (360, 240)
             pixels = bytearray(bytes((255, 0, 255)) * width * height)
             if self.fault == 'black':
@@ -3827,6 +3835,8 @@ class CastGuest(CaptureGuest):
             if self.fault == 'half':  # the right half is something else
                 for y in range(height):
                     pixels[(y * width + width // 2) * 3:(y + 1) * width * 3] = bytes(width // 2 * 3)
+            if self.fault == 'short rgb':
+                pixels = pixels[:-3]
             return {'size': [width, height], 'rgb': base64.b64encode(zlib.compress(bytes(pixels))).decode()}
         return super().run(action, *args, timeout=timeout)
 
@@ -3855,15 +3865,52 @@ class CaptureCastPixels(unittest.TestCase):
                 self.assertIn('capture-cast-pixels-granted.png', guest.frames)
                 self.assertEqual((guest.clients, guest.open, guest.asking), ({}, [], None))
 
-    def test_a_wrong_or_missing_picture_fails(self):
-        for fault, message in (('wrong size', '[320, 240]'), ('black', '(0, 0, 0)'), ('half', '(0, 0, 0)'),
-                               ('no frame', 'no frame'), ('monitor', 'source_type 1')):
+    def test_the_evidence_records_both_sizes_and_the_grid(self):
+        _, evidence, _, _ = self.play()
+        self.assertEqual(evidence['frame']['window_size'], [360, 240])
+        self.assertEqual(evidence['frame']['picture_size'], [360, 240])
+        self.assertEqual(evidence['frame']['grid'], {'points': 576, 'differ': 0})
+        self.assertNotIn('first_difference', evidence['frame'])
+
+    def test_a_wrong_or_missing_picture_fails_at_its_step(self):
+        for fault, step, message, kept in (
+                ('no frame', 'grant', 'no frame', False),
+                ('monitor', 'grant', 'source_type 1', False),
+                ('no handover', 'fetch', 'never handed over', False),
+                ('no size', 'fetch', 'no size', False),
+                ('no rgb', 'fetch', 'no rgb', False),
+                ('empty rgb', 'fetch', 'no rgb', False),
+                ('bad rgb', 'decode', 'cannot be decoded', False),
+                ('short rgb', 'decode', '259197 bytes', False),
+                ('wrong size', 'size', '[320, 240], the window [360, 240]', True),
+                ('black', 'colour', '(0, 0, 0)', True),
+                ('half', 'colour', '(0, 0, 0)', True)):
             with self.subTest(fault):
-                failures, evidence, guest, _ = self.play(fault)
+                failures, evidence, guest, ppm = self.play(fault)
                 self.assertEqual(evidence['cases'][0]['result'], 'failed')
+                self.assertTrue(evidence['cases'][0]['reason'].startswith(f'{step}: '), evidence['cases'])
                 self.assertIn(message, evidence['cases'][0]['reason'])
                 self.assertIn('frame: failed', '; '.join(failures))
-                self.assertEqual((guest.clients, guest.open, guest.asking), ({}, [], None))
+                self.assertEqual(ppm, kept)
+                self.assertEqual((guest.clients, guest.open, guest.asking, guest.locked), ({}, [], None, False))
+
+    def test_a_wrong_picture_is_recorded_with_its_sizes_and_first_differing_point(self):
+        _, evidence, _, _ = self.play('wrong size')
+        self.assertEqual((evidence['frame']['window_size'], evidence['frame']['picture_size']),
+                         ([360, 240], [320, 240]))
+        self.assertNotIn('first_difference', evidence['frame'])
+        _, evidence, _, _ = self.play('half')
+        # The grid's columns are at 360 * (2 i + 1) // 48: the first in the black half is 187.
+        self.assertEqual(evidence['frame']['first_difference'],
+                         {'point': [187, 5], 'seen': [0, 0, 0], 'wanted': [255, 0, 255]})
+        self.assertEqual(evidence['frame']['grid'], {'points': 576, 'differ': 288})
+
+    def test_a_frame_that_cannot_be_decoded_leaves_no_picture_but_still_the_record(self):
+        _, evidence, _, ppm = self.play('bad rgb')
+        self.assertFalse(ppm)
+        self.assertEqual(evidence['frame']['window_size'], [360, 240])
+        self.assertEqual(evidence['frame']['picture_size'], [360, 240])
+        self.assertEqual(evidence['cleanup'], [])
 
 
 class CaptureLock(unittest.TestCase):

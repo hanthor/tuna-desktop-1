@@ -110,8 +110,8 @@ the thread's boundary runs.
       on. Partly covered. The flag-on performance run passed and was read
       ([as read](#as-read-the-flag-on-performance-run)). Still open: the DRM
       lanes that run without the flag, the `marlin-vm` legs other than
-      integration, colour, explicit-sync and tuna-reference (lifecycle, autotz,
-      gnome-reference, fresh-accounts), and CI's confirmation of
+      integration, colour, explicit-sync, tuna-reference and lifecycle
+      (autotz, gnome-reference), and CI's confirmation of
       `D-CURSOR-PLANE-LANES` ([as built](#as-built-the-flag-on-proof-passes)),
       which no run has recorded yet.
     - (iii) The cursor stays responsive on a physical device under memory
@@ -256,8 +256,9 @@ passes; until it has passed them, they are no evidence.
 - Added on 2026-12-26: the integration leg of `marlin-vm` (artifact
   `marlin-vm-integration`) runs its Tuna session with `TUNA_HW_CURSOR=1`.
   Only its image layer, `packaging/marlin/vm-lane/Containerfile.protocol-clients`,
-  sets it, in the session's `environment.d`; the lifecycle, autotz
-  and reference legs and the fresh-accounts boot do not. The
+  sets it, in the session's `environment.d`; the fresh-accounts boot runs on
+  that leg's disk and so inherits it, and the other legs set it or not as
+  their own bullets below say. The
   app-integration boot's `app-hw-cursor` probe reads the session's flag, the
   compositor's `tuna-input` thread and the journal's cursor plane lines. With
   the flag, V-PROTOCOL-CLIENTS, the last gate, fails unless the thread exists
@@ -309,6 +310,23 @@ passes; until it has passed them, they are no evidence.
   logged, and `hw-cursor.json` is the receipt. It does not require a cursor
   plane in use, since `virtio-vga` may offer none. It adds no gate to
   `D-CURSOR-PLANE-LANES`.
+- Added on 2026-12-28: the lifecycle leg of `marlin-vm` (artifact `marlin-vm`,
+  five boots) runs its Tuna session with `TUNA_HW_CURSOR=1` too.
+  `packaging/marlin/vm-lane/Containerfile.lifecycle` appends it to
+  `/usr/share/tuna-vm/environment.conf`, the same way as the colour leg, and
+  `ci.yml` builds and retags that layer only for `matrix.profile == lifecycle`.
+  After the session's ownership probe on each of the leg's five boots (not the
+  integration leg's `--app-integration` boot, which `app-hw-cursor` already
+  gates), `scripts/tuna-vm-lane` calls `tuna-vm-lifecycle`'s `hw-cursor`
+  action, which reads the flag from the session compositor's environment, its
+  `tuna-input` thread and the boot journal's cursor plane lines. With the flag, V-DISPLAY-MANAGER fails unless
+  the thread exists and no refused plane call was logged by then, and
+  `hw-cursor.json` is the receipt. It does not require a cursor plane in use,
+  since `virtio-vga` may offer none. Without the flag, as on a lifecycle image
+  restored from a retained product, nothing is checked. It adds no gate to
+  `D-CURSOR-PLANE-LANES`. The fresh-accounts boot does not share this image: it
+  runs on the integration leg's disk, so it has had the flag since the
+  integration leg took it, and no probe gates it.
 - `D-CURSOR-PLANE-LANES` is written by the `parity-ledger` job, the one place
   that has both lanes' artifacts, only when every gate of these passes passed
   (`scripts/lib/drm_hw_cursor.py`).
@@ -316,14 +334,15 @@ passes; until it has passed them, they are no evidence.
 Which lanes build a DRM backend, and so can read the flag at all:
 
 - With the flag, in these passes: `drm-smoke`, `hotplug`, `colour-native` and
-  the integration, colour, explicit-sync and tuna-reference legs of `marlin-vm`,
-  as above. Other
+  the integration, colour, explicit-sync, tuna-reference and lifecycle legs of
+  `marlin-vm`, as above. The fresh-accounts boot inherits the flag from the
+  integration leg's image, without a gate. Other
   sessions of `scripts/tuna-drm-smoke` already set it (`D-CURSOR-*`,
   `D-INPUT-THREAD`, `D-DIRECT-SCANOUT` and their neighbours). The hotplug
   storm and the idle wakeup and scroll parity proofs run both ways. The
   nightly storm (`.github/workflows/stress.yml`) does not set the flag.
 - Without it: the rest of `scripts/tuna-drm-smoke`, the other legs of
-  `marlin-vm` (lifecycle, autotz, gnome-reference, fresh-accounts),
+  `marlin-vm` (autotz, gnome-reference),
   the other colour-native passes, and the performance samples
   (`.github/workflows/performance-baseline.yml`) unless dispatched with
   `hw_cursor`.

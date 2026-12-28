@@ -199,6 +199,7 @@
 - cargo:super_ctrl_arrows_move_the_focused_column
 - cargo:gnome_mode_forwards_super_ctrl_height_and_width_chords
 - cargo:paperwm_selection_springs_to_the_focused_column_and_follows_it
+- cargo:paperwm_selection_slides_with_its_workspace
 - cargo:super_shift_t_asks_for_the_mode_to_be_saved
 - cargo:focus_selection::tests::pieces_tile_the_rounded_rectangle_without_overlap
 - cargo:x11_edge_constraints_are_gtks_bits_for_each_layout

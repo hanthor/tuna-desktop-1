@@ -246,7 +246,6 @@ impl ColorFrame {
     }
 
     /// Whether the surface drawn as `id` is converted (or refused) here.
-    #[cfg(feature = "drm")]
     pub(crate) fn manages(&self, id: &Id) -> bool {
         self.entries.contains_key(id)
     }

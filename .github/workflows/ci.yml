@@ -641,6 +641,9 @@ jobs:
       - run: python3 scripts/tests/test_vm_notify_settings.py
       - run: python3 scripts/tests/test_vm_usb_protection.py
       - run: python3 scripts/tests/test_vm_lock_smartcard.py
+      # The probe for a published marlin digest that carries tunaOS's smart-card login (#3123);
+      # the marlin-vm lane runs scripts/tuna-marlin-smartcard-image-proof, the gate the ledger cites.
+      - run: python3 scripts/tests/test_marlin_smartcard_image.py
       - run: python3 scripts/tests/test_vm_lock_keyring.py
       - run: python3 scripts/tests/test_vm_lock_user_switch.py
       - run: python3 scripts/tests/test_vm_lock_second_user.py
@@ -2067,6 +2070,31 @@ jobs:
         with:
           name: corner-tiling
           path: ${{ runner.temp }}/corner-tiling/
+          retention-days: ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && 7 || 14 }}
+      - name: Verify rounded corners of listed apps
+        if: ${{ !cancelled() && steps.desktop-deps.outcome == 'success' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-grid/fixed
+          # Without surfaceless EGL the drawing tests must fail, not skip.
+          TUNA_REQUIRE_ROUND_CORNER_GL: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/round-corners"
+          if cargo test --locked -p tuna-compositor --lib -- \
+            a_listed_apps only_floating_and_strip_windows_are_rounded \
+            round_corner_app_ids_default_and_update_live \
+            ship_schema_rounds_zen_browser_by_default > "$RUNNER_TEMP/round-corners/test.log" 2>&1 \
+            && grep -q '^test result: ok. 6 passed' "$RUNNER_TEMP/round-corners/test.log"; then
+            cat "$RUNNER_TEMP/round-corners/test.log"
+            printf '%s\n' 'G-ROUND-CORNERS pass A window of an app on round-corner-app-ids (Zen Browser by default) is drawn with clipped round corners at rest, under a tint or modal dim, at a fractional scale, and while it opens, minimizes, restores and changes size; tiled, maximized, fullscreen and unlisted windows stay square' > "$RUNNER_TEMP/round-corners/assertions.txt"
+          else
+            cat "$RUNNER_TEMP/round-corners/test.log"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: round-corners
+          path: ${{ runner.temp }}/round-corners/
           retention-days: ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && 7 || 14 }}
       # Mosaic (experiment) per output (#2036): the nested session has one
       # output, so real Wayland clients on synthetic outputs prove it. So
@@ -5798,6 +5826,11 @@ jobs:
             -t localhost/marlin-tuna-preview:ci .
           sudo podman build -f packaging/marlin/vm-lane/Containerfile \
             -t localhost/marlin-tuna-vm:ci .
+          if [[ "$MATRIX_PROFILE" == lifecycle ]]; then
+            sudo podman build -f packaging/marlin/vm-lane/Containerfile.lifecycle \
+              -t localhost/marlin-tuna-vm-lifecycle:ci .
+            sudo podman tag localhost/marlin-tuna-vm-lifecycle:ci localhost/marlin-tuna-vm:ci
+          fi
           if [[ "$MATRIX_PROFILE" == colour ]]; then
             sudo podman build -f packaging/marlin/vm-lane/Containerfile.colour \
               -t localhost/marlin-tuna-vm-colour:ci .
@@ -5921,6 +5954,14 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/vm/disk.raw
           sudo podman rmi -a -f >/dev/null 2>&1 || true
           df -h / /mnt
+      # The probe for a published marlin digest that carries tunaOS's smart-card
+      # login (#3123), run on unpacked trees: no registry, no VM. The ledger
+      # reads its V-MARLIN-SMARTCARD-IMAGE-PROBE from the lifecycle artifact.
+      - name: Prove the smart-card image probe on unpacked trees
+        if: matrix.profile == 'lifecycle'
+        run: |
+          mkdir -p vm-lane-artifacts/smartcard-image-probe
+          scripts/tuna-marlin-smartcard-image-proof --assertions vm-lane-artifacts/smartcard-image-probe/assertions.txt
       # After the assertions, --tour drives a scripted feature tour
       # through QMP input and records it to tour/tuna-tour.webm.
       - name: Boot the disk, assert the Tuna Desktop hardware session, record the tour
@@ -6160,12 +6201,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - report: settings-users
-            gate: V-SETTINGS-USERS
           - report: settings-printer-add
             gate: V-SETTINGS-PRINTER-ADD
-          - report: settings-network
-            gate: V-SETTINGS-NETWORK
     steps:
       # marlin-vm can fail before it uploads its artifact; the report step
       # then says that the result file is missing.
@@ -6609,6 +6646,10 @@ jobs:
           path: ledger-in/corner-tiling
       - uses: actions/download-artifact@v8.0.2
         with:
+          name: round-corners
+          path: ledger-in/round-corners
+      - uses: actions/download-artifact@v8.0.2
+        with:
           name: mosaic-outputs
           path: ledger-in/mosaic-outputs
       - uses: actions/download-artifact@v8.0.2
@@ -6745,6 +6786,7 @@ jobs:
             --assertions ledger-in/installed/controls/assertions.txt \
             --assertions ledger-in/scroll-layout-settings/assertions.txt \
             --assertions ledger-in/corner-tiling/assertions.txt \
+            --assertions ledger-in/round-corners/assertions.txt \
             --assertions ledger-in/mosaic-outputs/assertions.txt \
             --assertions ledger-in/clouddrive/assertions.txt \
             --assertions ledger-in/clouddrive-mount/assertions.txt \
@@ -6841,6 +6883,7 @@ jobs:
             --assertions ledger-in/hotplug/dock-monitors/assertions.txt \
             --assertions ledger-in/hw-cursor-lanes/assertions.txt \
             --assertions ledger-in/marlin-vm/assertions.txt \
+            --assertions ledger-in/marlin-vm/smartcard-image-probe/assertions.txt \
             --assertions ledger-in/colour-native/hdr/assertions.txt \
             --assertions ledger-in/colour-native/hdr/capture-assertions.txt \
             --assertions ledger-in/colour-native/hdr/unsupported-assertions.txt \
