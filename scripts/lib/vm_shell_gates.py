@@ -1513,8 +1513,18 @@ class ShellGates(Gates):
                 self.save("sound-feedback.json", evidence)
 
     # ---- V-SOUND-PROFILE --------------------------------------------------
-    def settings_tree(self):
-        return self.guest("gates-profile", "tree", self.key, timeout=60)["nodes"]
+    def settings_tree(self, timeout=20):
+        """Settings' accessibility nodes. Settings has its window before it is on
+        the accessibility bus, so a read that finds no root yet is retried for
+        `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.guest("gates-profile", "tree", self.key, timeout=60)["nodes"]
+            except GateError as error:
+                if "accessibility root is not unique" not in str(error) or time.monotonic() > deadline:
+                    raise
+            time.sleep(0.5)
 
     def choose_configuration(self, card, evidence):
         """Pick another profile in Settings by keys alone; returns it. What the
@@ -2076,13 +2086,7 @@ class ShellGates(Gates):
         """Settings' `role` called `name`, once two reads in a row have it at the same place."""
         deadline, extents = time.monotonic() + timeout, None
         while True:
-            try:
-                nodes = self.settings_tree()
-            except GateError as error:
-                # Settings has its window before it is on the accessibility bus.
-                if "accessibility root is not unique" not in str(error) or time.monotonic() > deadline:
-                    raise
-                nodes = []
+            nodes = self.settings_tree()
             if toplevel:
                 nodes = [n for n in nodes if n.get("toplevel") == toplevel]
             found, before = named_node(nodes, role, name), extents

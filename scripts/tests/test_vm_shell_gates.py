@@ -765,6 +765,7 @@ class World:
         self.volumes, self.muted, self.balance_saved = [0.512, 0.512], True, None
         self.osd_until = 0.0
         self.panel, self.wired, self.wired_saved = None, WIRED, None
+        self.a11y_late_served = set()
         # The clicks on the Network panel's switch, a layout still to settle, and
         # the switch's own state when it is not the device's.
         self.clicks, self.late_layout, self.switch_shows = [], "network-late-layout" in self.quirks, None
@@ -1135,8 +1136,9 @@ class World:
         return [HDA_OUTPUT] + (["Analog Output \u2013 QEMU USB Audio " + card["description"]] if card else [])
 
     def profile(self, sub, *args):
-        if sub == "tree" and self.panel == "region" and "settings-a11y-late" in self.quirks:
-            self.quirks.discard("settings-a11y-late")
+        if sub == "tree" and self.panel in ("region", "network") and "settings-a11y-late" in self.quirks \
+                and self.panel not in self.a11y_late_served:
+            self.a11y_late_served.add(self.panel)  # the first read of each panel, not just the first panel
             return {"gates_error": "RuntimeError: the application's accessibility root is not unique (0 roots)"}
         if sub == "stored":
             assert self.card is None and args == (CARD,), "read before the card is back, by its name"
@@ -2548,6 +2550,13 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("diagnosis", evidence)
         self.assertEqual([(press["wanted"], press["before"]["checked"], press["after"]["checked"])
                           for press in evidence["presses"]], [("off", True, False), ("on", False, True)])
+
+    def test_settings_network_waits_for_settings_to_join_the_accessibility_bus(self):
+        """The first tree read after Settings opens may find no accessibility root yet."""
+        world, result, evidence, _, _ = self.network_outcome("settings-a11y-late")
+        self.assertIs(result["passed"], True, result)
+        self.assertIn("network", world.a11y_late_served, "the late-bus read was served")
+        self.assertNotIn("failure", evidence)
 
     def test_every_failed_step_is_named_and_diagnosed(self):
         for quirk, step, presses in (
