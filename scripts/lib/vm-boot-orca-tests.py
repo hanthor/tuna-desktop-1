@@ -2044,6 +2044,10 @@ class ControlledOverviewDiagnostic(unittest.TestCase):
     def test_finite_host_summary_discards_private_or_oversized_values(self):
         good={"known_query_matches":True,"Disks_result":{"present":1,"showing":1,"focused":0},"focused_role_classes":["other"]}
         self.assertEqual(lane.safe_navigation_diagnostic(good),good)
+        for role in sorted(self.module().PUBLIC_ROLES | {"other"}):
+            with self.subTest(role=role):
+                accepted=dict(good,focused_role_classes=[role])
+                self.assertEqual(lane.safe_navigation_diagnostic(accepted),accepted)
         for value in (dict(good,message="private"),dict(good,known_query_matches="private"),
                       dict(good,Disks_result={"present":True,"showing":1,"focused":0}),
                       dict(good,focused_role_classes=["private"]),dict(good,focused_role_classes=["other"]*513)):

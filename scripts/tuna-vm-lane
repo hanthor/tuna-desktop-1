@@ -1022,7 +1022,7 @@ def safe_navigation_diagnostic(value):
     if (matches is not None and type(matches) is not bool) or type(target) is not dict or set(target)!={"present","showing","focused"}:
         return None
     if any(type(x) is not int or not 0<=x<=512 for x in target.values()):return None
-    if type(roles) is not list or len(roles)>512 or any(type(x) is not str or x not in {"entry","text","push button","slider","frame","other"} for x in roles):return None
+    if type(roles) is not list or len(roles)>512 or any(type(x) is not str or x not in {"entry","text","password text","push button","slider","frame","toggle button","menu","other"} for x in roles):return None
     return {"known_query_matches":matches,"Disks_result":dict(target),"focused_role_classes":list(roles)}
 
 
