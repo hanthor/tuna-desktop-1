@@ -343,10 +343,11 @@ const WIFI_MESSAGE: &str =
 
 /// A label of the agent in the user's language, when it is one of GNOME's own. A VPN's stays.
 fn network_label(label: &str) -> String {
-    [later("Password"), later("Key")]
-        .contains(&label)
-        .then(|| tr(label))
-        .unwrap_or_else(|| label.into())
+    if [later("Password"), later("Key")].contains(&label) {
+        tr(label)
+    } else {
+        label.into()
+    }
 }
 
 fn network_title(title: &str) -> String {
