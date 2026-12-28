@@ -20663,6 +20663,33 @@ fn reaches_panel(panel: Rectangle<i32, Logical>, frame: Rectangle<i32, Logical>)
 
 #[cfg(test)]
 mod tests {
+    /// #3511: only a floating or strip window is rounded, to libadwaita's
+    /// radius; every other layout, and a windowed-fullscreen strip column,
+    /// stays square.
+    #[test]
+    fn only_floating_and_strip_windows_are_rounded() {
+        use super::{rounded_radius, TileSide, WindowLayout};
+        for windowed in [false, true] {
+            let radius = |layout| rounded_radius(layout, windowed);
+            assert_eq!(radius(WindowLayout::Floating), 15, "floating");
+            assert_eq!(radius(WindowLayout::Maximized), 0, "maximized");
+            for side in [
+                TileSide::Left,
+                TileSide::Right,
+                TileSide::TopLeft,
+                TileSide::TopRight,
+                TileSide::BottomLeft,
+                TileSide::BottomRight,
+            ] {
+                assert_eq!(radius(WindowLayout::Tiled(side)), 0, "{side:?}");
+            }
+            assert_eq!(radius(WindowLayout::Fullscreen), 0, "fullscreen");
+            assert_eq!(radius(WindowLayout::StripFullscreen), 0, "strip fullscreen");
+        }
+        assert_eq!(rounded_radius(WindowLayout::Strip, false), 15, "strip");
+        assert_eq!(rounded_radius(WindowLayout::Strip, true), 0, "windowed");
+    }
+
     #[test]
     fn lock_swallows_super_chords_but_not_modifiers_or_plain_keys() {
         use tuna_shell_control::{MOD_LOGO, MOD_SHIFT};

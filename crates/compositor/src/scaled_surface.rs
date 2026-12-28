@@ -75,7 +75,7 @@ impl Placement {
 /// that draw it, as [`crate::overview_card`] clips a card.
 #[derive(Debug, Clone)]
 pub struct Corner {
-    pub radius: i32,
+    pub radius: f32,
     /// The clip over Smithay's texture shader.
     pub plain: GlesTexProgram,
     /// The clip over the modal-dim shader, for a dimmed parent.
@@ -112,8 +112,12 @@ impl ScaledSurface {
     }
 
     /// Draw this surface with its corners clipped round (see [`Corner`]).
-    pub fn round(&mut self, corner: Corner) {
-        self.corner = (corner.radius > 0).then_some(corner);
+    /// The radius follows the placement's scale, so a window that opens,
+    /// minimizes or restores keeps its corners in proportion.
+    pub fn round(&mut self, mut corner: Corner) {
+        let scale = self.placement.scale;
+        corner.radius *= scale.x.min(scale.y) as f32;
+        self.corner = (corner.radius > 0.0).then_some(corner);
     }
 
     /// The corners the scene's draw clips round, if any.
@@ -391,11 +395,8 @@ impl Element for ScaledSurface {
         };
         // The clipped corners show what is behind them.
         let size = self.geometry(scale).size;
-        let cross = crate::overview_card::opaque_cross(
-            size.w,
-            size.h,
-            corner.radius as f32 * scale.x as f32,
-        );
+        let cross =
+            crate::overview_card::opaque_cross(size.w, size.h, corner.radius * scale.x as f32);
         regions
             .into_iter()
             .flat_map(|rect| cross.iter().filter_map(move |c| rect.intersection(*c)))

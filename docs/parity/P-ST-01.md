@@ -26,6 +26,10 @@
 - cargo:idle_lock_follows_gnome_keys
 - proof:G-ACCEL
 - cargo:a_listed_apps_window_is_drawn_with_rounded_corners
+- cargo:a_listed_apps_corners_stay_round_through_its_window_effects
+- cargo:a_listed_apps_radius_follows_its_layout
+- cargo:only_floating_and_strip_windows_are_rounded
+- proof:G-ROUND-CORNERS
 - cargo:round_corner_app_ids_default_and_update_live
 - cargo:ship_schema_rounds_zen_browser_by_default
 - cargo:shell_callers::tests::only_the_current_owner_of_an_allowlisted_name_is_allowed
