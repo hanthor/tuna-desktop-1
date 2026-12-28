@@ -1427,7 +1427,6 @@ impl Wallpaper {
             let spawned = std::thread::Builder::new()
                 .name("tuna-wallpaper".into())
                 .spawn(move || {
-                    lower_priority_of_this_thread();
                     let _completion = completion;
                     // Drop the result sender before the completion wake, including unwind.
                     let result_sender = send;
@@ -2575,12 +2574,6 @@ fn read_identity(expected: &FileIdentity, limit: u64) -> Option<Vec<u8>> {
         && <[u8; 32]>::from(Sha256::digest(&bytes)) == expected.sha256)
         .then_some(bytes)
 }
-fn lower_priority_of_this_thread() {
-    const BACKGROUND_NICE: libc::c_int = 10;
-    // On Linux `who` 0 with PRIO_PROCESS means the calling thread only.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE) };
-}
-
 enum Keyframe {
     Placed(std::sync::Arc<tuna_wallpaper::background::PlacedImage>),
     Unreadable,
