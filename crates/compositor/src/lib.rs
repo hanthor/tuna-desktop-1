@@ -214,6 +214,7 @@ mod shell_turn;
 pub mod size_change;
 #[cfg(feature = "drm")]
 pub mod sleep;
+mod placed_cache;
 pub mod slideshow;
 pub mod spring;
 mod st_corner;
