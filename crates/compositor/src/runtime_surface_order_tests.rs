@@ -2303,3 +2303,132 @@ fn a_strip_size_change_snapshot_is_cut_to_the_strips_output() {
         [Rectangle::new((1180, 100).into(), (100, 100).into())]
     );
 }
+
+/// #3511: a floating window of an app on `round-corner-app-ids` (Zen
+/// Browser by default) is drawn with its square corners clipped to the
+/// 15 px radius, its centre untouched. The same window with the list
+/// emptied, or maximized, or of another app, stays square.
+#[cfg(feature = "drm")]
+#[test]
+fn a_listed_apps_window_is_drawn_with_rounded_corners() {
+    use smithay::backend::{
+        allocator::Fourcc,
+        renderer::{gles::GlesTexture, Bind, ExportMem, Offscreen, Renderer},
+    };
+    const BODY: [u8; 4] = [200, 160, 120, 255];
+    // The red channel of BODY, and of the black the scene is cleared to.
+    const RED: u8 = 120;
+    let Some(mut renderer) = headless_renderer() else {
+        eprintln!("no surfaceless EGL: skipped");
+        return;
+    };
+    // The clip also compiles over the modal dim, for a dimmed parent.
+    assert!(crate::modal_dim::clip_program(&mut renderer).is_some());
+    let mut s = Session::new();
+    let globals = &s.app.globals;
+    let base = globals.xdg_base.clone().unwrap();
+    let surface = s.app.surface();
+    let xdg = base.get_xdg_surface(&surface, &s.app.qh, ());
+    let toplevel = xdg.get_toplevel(&s.app.qh, ());
+    toplevel.set_app_id("zen".into());
+    surface.commit();
+    s.pump(|s| s.app.globals.configures >= 1);
+    let server = s.app.server_surface(&s.comp, &surface);
+    let id = s
+        .manager
+        .window_ids()
+        .find(|id| s.manager.surface_of(*id).as_ref() == Some(&server))
+        .unwrap();
+    let frame = s.manager.geometry(id).unwrap();
+    s.app.fill(&surface, frame.size.w, frame.size.h, BODY);
+    s.roundtrip();
+    s.manager.reconcile(&mut s.comp.state);
+    let (w, h) = (
+        frame.loc.x + frame.size.w + 8,
+        frame.loc.y + frame.size.h + 8,
+    );
+
+    // The red channel of the window's corner pixel and its centre, and of
+    // a pixel 20 px in along its top edge, which no corner reaches.
+    let mut shown = |s: &Session| -> [u8; 3] {
+        let mut mipmaps = crate::scaled_surface::Mipmaps::default();
+        let view = View {
+            offset: (0, 0),
+            scale: 1.0,
+        };
+        let scene = scene_elements(
+            &mut renderer,
+            &s.manager,
+            &mut mipmaps,
+            &Default::default(),
+            &s.comp.state,
+            view,
+            true,
+            None,
+            None,
+            None,
+            Ghosts::Omitted,
+            &HashSet::new(),
+        );
+        let output = Rectangle::from_size((w, h).into());
+        let mut texture: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (w, h).into())
+            .unwrap();
+        let mut target = renderer.bind(&mut texture).unwrap();
+        let mut gl = renderer
+            .render(&mut target, output.size, Transform::Normal)
+            .unwrap();
+        draw_scene(
+            &mut gl,
+            Color32F::BLACK,
+            &[],
+            &scene,
+            Target {
+                output,
+                damage: &[output],
+                scale: 1.0,
+                blank_alpha: 0.0,
+                tint: None,
+                colors: &Default::default(),
+                opaque: true,
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+        let _ = gl.finish().unwrap();
+        let mapping = renderer
+            .copy_framebuffer(
+                &target,
+                Rectangle::from_size((w, h).into()),
+                Fourcc::Abgr8888,
+            )
+            .unwrap();
+        let pixels = renderer.map_texture(&mapping).unwrap();
+        let red = |x: i32, y: i32| pixels[((y * w + x) * 4) as usize];
+        [
+            red(frame.loc.x, frame.loc.y),
+            red(
+                frame.loc.x + frame.size.w / 2,
+                frame.loc.y + frame.size.h / 2,
+            ),
+            red(frame.loc.x + 20, frame.loc.y),
+        ]
+    };
+
+    assert_eq!(s.manager.round_corner_radius(id), 15);
+    assert_eq!(shown(&s), [0, RED, RED]);
+    // Maximized windows are square.
+    assert!(s.manager.set_maximized(&mut s.comp.state, id, true));
+    s.manager.reconcile(&mut s.comp.state);
+    assert_eq!(s.manager.round_corner_radius(id), 0);
+    assert!(s.manager.set_maximized(&mut s.comp.state, id, false));
+    s.manager.reconcile(&mut s.comp.state);
+    assert_eq!(shown(&s), [0, RED, RED]);
+    // An empty list turns it off.
+    s.manager.set_round_corner_app_ids(Vec::<String>::new());
+    assert_eq!(shown(&s), [RED; 3]);
+    // Another app is never rounded.
+    s.manager.set_round_corner_app_ids(["org.example.Other"]);
+    assert_eq!(shown(&s), [RED; 3]);
+}

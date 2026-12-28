@@ -189,6 +189,18 @@
         Off by default to match GNOME Shell 51.
       </description>
     </key>
+    <key name="round-corner-app-ids" type="as">
+      <default>['zen', 'zen-browser', 'app.zen_browser.zen']</default>
+      <summary>Apps whose windows get rounded corners</summary>
+      <description>
+        Application ids (a window's Wayland app id) of apps whose windows
+        draw square corners although the desktop's windows are rounded
+        (Zen Browser). While such a window floats or sits in the scrolling
+        strip, the compositor clips its corners to the 15 px radius of
+        libadwaita windows. Maximized, tiled and fullscreen windows stay
+        square. An empty list turns it off.
+      </description>
+    </key>
   </schema>
   <schema id="org.tuna.shell.strip" path="/org/tuna/shell/strip/">
     <key name="focus-indicator" enum="org.tuna.shell.FocusIndicator">

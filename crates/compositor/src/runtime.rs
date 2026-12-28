@@ -10225,6 +10225,11 @@ impl Runtime {
             self.manager
                 .workspace_slide_mut()
                 .set_edge_feedback(raw.edge_feedback.unwrap_or(false));
+            // Apps clipped to rounded corners (`round-corner-app-ids`, #3511);
+            // the shipped Zen Browser default stands without the schema.
+            if let Some(ids) = &raw.round_corner_app_ids {
+                self.manager.set_round_corner_app_ids(ids);
+            }
             // Verified launcher app ids (`org.tuna.shell.launcher app-ids`, #1686).
             self.manager.set_launcher_app_ids(
                 &mut self.state,
@@ -14625,7 +14630,17 @@ fn scene_elements(
             let at = placement.origin.to_i32_round();
             // Below 1 only while a fade-only workspace switch crossfades.
             let alpha = manager.render_alpha(&window);
+            let first = elements.len();
             tree(renderer, &mut elements, &surface, at, scale, alpha, clip);
+            // A listed app's client draws square corners: clip them, when
+            // its buffer is its window and no client shadow surrounds it.
+            let radius = manager.round_corner_radius(id);
+            if radius > 0
+                && crate::popup::window_geometry_loc(&surface) == Point::default()
+                && buffer_size == window.geometry().size
+            {
+                rounded_corners(renderer, &mut elements[first..], &surface, radius);
+            }
             close_dialog(renderer, &mut elements, id, clip);
             // Popups (#88) right above their window at their anchors, or
             // above the miniatures while there is a stash (`stack_layers`).
@@ -14781,6 +14796,26 @@ fn scene_elements(
         stills: Vec::new(),
     }
     .with_blur(state, view.scale)
+}
+
+/// Clip the corners of the `window` surface among `elements` to `radius`
+/// logical pixels. Without the clip shader the corners stay square.
+fn rounded_corners(
+    renderer: &mut GlesRenderer,
+    elements: &mut [PreviewElement],
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    radius: i32,
+) {
+    use smithay::backend::renderer::element::Element;
+    let Some(plain) = crate::overview_card::program(renderer) else {
+        return;
+    };
+    let dim = crate::modal_dim::clip_program(renderer);
+    let id = smithay::backend::renderer::element::Id::from_wayland_resource(surface);
+    let corner = crate::scaled_surface::Corner { radius, plain, dim };
+    for element in elements.iter_mut().filter(|e| *e.id() == id) {
+        element.round(corner.clone());
+    }
 }
 
 /// The modal-dim program while a parent is dimmed, for its surfaces, its
@@ -15453,7 +15488,24 @@ fn draw_slots(
                 );
             }
         }
+        let rounded = match *slot {
+            SceneSlot::Element(index) => {
+                rounded_draw(scene, index, scale, tint, brightness, colors)
+            }
+            _ => None,
+        };
         let result = match *slot {
+            SceneSlot::Element(index) if rounded.is_some() => {
+                let (program, uniforms) = rounded.unwrap();
+                frame.override_default_tex_program(program, uniforms);
+                draw_planned::<GlesRenderer, _>(
+                    frame,
+                    scale,
+                    std::slice::from_ref(&scene.elements[index]),
+                    visible,
+                    opaque,
+                )
+            }
             SceneSlot::Element(index) => crate::color_render::draw_planned(
                 frame,
                 scale,
@@ -15498,6 +15550,45 @@ fn draw_slots(
         result?;
     }
     Ok(())
+}
+
+/// The program and uniforms that draw scene element `index` with its
+/// corners clipped round (#3511), over the tint or modal dim it takes, at
+/// frame `scale`. `None` when its corners are square, a colour-managed
+/// surface draws it (that program has no clip), or the clip shader for
+/// what it takes did not compile: it is then drawn square.
+fn rounded_draw(
+    scene: &Scene,
+    index: usize,
+    scale: f64,
+    tint: Option<&FrameColor>,
+    brightness: f32,
+    colors: &crate::color_render::ColorFrame,
+) -> Option<(
+    smithay::backend::renderer::gles::GlesTexProgram,
+    Vec<smithay::backend::renderer::gles::Uniform<'static>>,
+)> {
+    use smithay::backend::renderer::element::Element;
+    let element = &scene.elements[index];
+    let corner = element.corner()?;
+    if colors.manages(element.id()) {
+        return None;
+    }
+    let size = element.geometry(scale.into()).size;
+    let clip = crate::overview_card::clip_uniforms(size, corner.radius as f32 * scale as f32);
+    let (program, mut uniforms) = match tint {
+        Some(tint) => (tint.clip_program.clone()?, tint.uniforms(brightness)),
+        None if brightness < 1.0 => (
+            corner.dim.clone()?,
+            vec![smithay::backend::renderer::gles::Uniform::new(
+                "brightness",
+                brightness,
+            )],
+        ),
+        None => (corner.plain.clone(), Vec::new()),
+    };
+    uniforms.extend(clip);
+    Some((program, uniforms))
 }
 
 /// Frame callbacks for every client surface. Provisional pacing: always

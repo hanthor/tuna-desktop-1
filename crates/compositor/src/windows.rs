@@ -1729,6 +1729,31 @@ pub struct WindowManager {
     capture_marks: HashSet<u64>,
     /// Verified launcher app ids (`org.tuna.shell.launcher app-ids`, #1686).
     launcher_app_ids: HashSet<String>,
+    /// Apps whose windows are clipped to rounded corners although their
+    /// client draws them square (`org.tuna.shell.wm round-corner-app-ids`,
+    /// #3511).
+    round_corner_app_ids: HashSet<String>,
+}
+
+/// The apps `round-corner-app-ids` lists until the setting is read: Zen
+/// Browser, by its Wayland app id, its desktop file's and its Flatpak's.
+pub const DEFAULT_ROUND_CORNER_APP_IDS: [&str; 3] = ["zen", "zen-browser", "app.zen_browser.zen"];
+
+/// The radius, in logical pixels, a window of `layout` is clipped to when
+/// it is on the round-corner list: libadwaita's, for a floating or strip
+/// window. Maximized, tiled and fullscreen windows are square, as is a
+/// strip window told it is fullscreen.
+fn rounded_radius(layout: WindowLayout, windowed_fullscreen: bool) -> i32 {
+    match layout {
+        WindowLayout::Strip if windowed_fullscreen => 0,
+        WindowLayout::Floating | WindowLayout::Strip => {
+            crate::background_effect::WINDOW_CORNER_RADIUS
+        }
+        WindowLayout::Maximized
+        | WindowLayout::Tiled(_)
+        | WindowLayout::Fullscreen
+        | WindowLayout::StripFullscreen => 0,
+    }
 }
 
 /// Where strip edge scrolling reads its input from: the pointer position,
@@ -2373,6 +2398,39 @@ impl WindowManager {
             mosaic: Default::default(),
             capture_marks: HashSet::new(),
             launcher_app_ids: HashSet::new(),
+            round_corner_app_ids: DEFAULT_ROUND_CORNER_APP_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Set the apps whose windows are clipped to rounded corners
+    /// (`org.tuna.shell.wm round-corner-app-ids`, #3511); none turns it off.
+    pub fn set_round_corner_app_ids<I, S>(&mut self, ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.round_corner_app_ids = ids
+            .into_iter()
+            .map(|id| id.as_ref().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+    }
+
+    /// The radius, in logical pixels, window `id` is clipped to at its
+    /// corners: libadwaita's for a floating or strip window of a listed app
+    /// ([`Self::set_round_corner_app_ids`]), else 0.
+    pub fn round_corner_radius(&self, id: u64) -> i32 {
+        let listed = self
+            .model
+            .window(id)
+            .and_then(|entry| entry.app_id.as_deref())
+            .is_some_and(|app| self.round_corner_app_ids.contains(app));
+        match self.windows.get(&id) {
+            Some(window) if listed => rounded_radius(window.layout, window.windowed_fullscreen),
+            _ => 0,
         }
     }
 
@@ -4184,17 +4242,8 @@ impl WindowManager {
                 let origin = crate::popup::surface_origin(&surface, window.geometry.loc);
                 let loc = window.geometry.loc - origin;
                 let frame = Rectangle::new(loc, window.geometry.size);
-                let radius = match window.layout {
-                    // Told it is fullscreen, the client draws no corners.
-                    WindowLayout::Strip if window.windowed_fullscreen => 0,
-                    WindowLayout::Floating | WindowLayout::Strip => {
-                        crate::background_effect::WINDOW_CORNER_RADIUS
-                    }
-                    WindowLayout::Maximized
-                    | WindowLayout::Tiled(_)
-                    | WindowLayout::Fullscreen
-                    | WindowLayout::StripFullscreen => 0,
-                };
+                // Told it is fullscreen, the client draws no corners.
+                let radius = rounded_radius(window.layout, window.windowed_fullscreen);
                 Some((
                     surface,
                     crate::background_effect::frame_region(frame, radius),
