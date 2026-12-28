@@ -108,6 +108,8 @@
 - cargo:dash_motion::tests::an_icon_box_ends_at_nothing_and_at_rest_is_whole
 - cargo:dash_motion::tests::labels_match_the_gnome_51_capture
 - cargo:the_window_drag_matches_the_gnome_51_capture
+- cargo:the_window_drag_revert_matches_the_gnome_51_capture
+- cargo:the_window_drag_lasts_through_a_revert_and_every_other_drop_ends_it
 - cargo:overview_window_drag_follows_window_attention_and_round_trips
 - cargo:overview_window_drag_reaches_the_shell_without_moving_the_revision
 - cargo:panel_fade::tests::panel_fades_between_black_and_transparent_over_250_ms_out_quad
@@ -261,13 +263,19 @@ As a drag begins GNOME places the preview from its scale's `new-frame` handler, 
 `the_window_drag_dash_fade_matches_the_gnome_51_capture` holds the GTK shell's dash opacity to the capture within one byte level, both ways; the restore was ease-out-quad and is now ease-in-quad, as GNOME's.
 The capture's values are written into those two tests; no reference file is committed.
 Neither test compares pixels.
-The 750 ms revert of an accepted drop that changes nothing is not yet sampled: `overview-drag.js` now has a `drag-revert` direction (it drags the preview again and releases it over another preview of its workspace, whose workspace is made to accept the drop untouched; GNOME sets the actor back at once, eases its opacity over 750 ms and fades the dash back only when that ends, so the sampler completes the held transition and samples to 950 ms — the overview's labels and buttons take 200 ms more), and `scripts/tuna-overview-drag-reference` requires it, but no reference has been published yet: the first `gnome-reference-capture` run with mode `overview-drag` (52026871822) recorded the raw capture and the distiller rejected it, because the window ended at 900 ms while those trailing transitions run to 950 ms. Tuna is not compared to it.
+The 750 ms revert of an accepted drop that changes nothing is captured too (`drag-revert`, run 52192615687, GNOME 51.2, image `b8a58560a79d4fb8e372dd266feadbc5f7ff2dd28de963822e983b36487c5f4e`, artifact `gnome51-overview-drag`, not committed): the preview is dragged again and released over another preview of its workspace, which accepts the drop untouched, and sampled at 0, 125, 250, 375, 500, 625, 750, 813, 875, 900 and 950 ms.
+GNOME sets the actor back in its slot at once (`[195, 256.3984, 428.5, 299.9492]`, 299.9531 high from 750 ms) and eases its opacity 750 ms `EASE_OUT_QUAD` (0, 77, 141, 191, 226, 247, then 255 from 750 ms). The dash stays at 128 until then and fades back 125 ms `EASE_IN_QUAD` (160 at 813 ms, 255 at 875 ms).
+`the_window_drag_revert_matches_the_gnome_51_capture` holds the compositor's revert to the captured rectangle within 0.15 px and the opacity within one byte level at every sample, and that the revert lasts 750 ms (`OverviewMotion::reverting`).
+The compositor used to end the window drag when the button was released, so after a revert the dash faded back at once, 750 ms before GNOME's. `OverviewMotion::window_drag` now keeps it on while a preview is held or a revert runs, and `runtime.rs` publishes that to the shell. `the_window_drag_lasts_through_a_revert_and_every_other_drop_ends_it` pins it: on to 750 ms and no longer; a new drag, a drop onto nothing, a drop that moves the window, animations off and closing the overview all end it at once, with no stale revert left from an earlier drop.
+G-DASH-DRAG-FADE drives the real path: it drags Zeta's preview onto its own workspace's thumbnail (a drop that changes nothing) on the frozen proof clock, asserts the dash is still dimmed at 749 ms with the revert running, that its 125 ms ease-in-quad restore starts at 750 ms (opacity 0.6245 at 62 ms, 1.0000 at 125 ms), and that the compositor's revert state has ended.
+The capture's values are written into the compositor tests; no reference file is committed. No test compares pixels.
+Not compared: the overview's window labels and buttons, whose 200 ms opacity and scale tweens start at 750 ms in the capture (`StLabel`, `StButton`, `ClutterActor`), which Tuna does not replay after a revert.
 The dash's item and label transitions are compared too (below); paired GNOME 51 captures of the panel remain missing for the capture lane ([#499](https://github.com/tuna-os/tuna-desktop/issues/499)).
 The panel cannot be sampled this way: GNOME fades its background with a CSS transition whose timeline a script cannot reach (`tests/gnome-reference/overview-hover-panel.js`).
 
 Remaining GNOME 51 comparisons and captures, dash first:
 
-- the revert of an accepted drop that changes nothing (750 ms): the `drag-revert` capture is implemented and awaits a `gnome-reference-capture` run with mode `overview-drag`, then a comparison.
+- the panel, which cannot be sampled this way (above).
 
 A held three-finger swipe from the window picker toward the app grid (`app_grid_swipe`, `app-grid-swipe-return`) is captured on GNOME 51.2 (run 52026252748, image `f34243522b1fdaea21486b02973f59154b2493f9ccdbe05f5d3064220e82ba74`, artifact `gnome51-overview-transitions`, not committed; 1280x800, scale 1): synthetic `TOUCHPAD_SWIPE` events from the settled window picker held at state 1.2 (`t=400`, `overview-app-grid-swipe-held-0.png`, card `[226.793, 104.8789, 782.4141, 469.6406]`) and 1.4 (`t=600`, `overview-app-grid-swipe-held-1.png`, card `[277.1875, 101.7188, 639.625, 384.3594]`) and released at `t=616` back to state 1 over 400 ms.
 `an_app_grid_swipe_draws_the_card_and_releases_as_the_gnome_51_capture` replays those events through `TouchpadSwipe` and `OverviewMotion`: `tracker_progress` (1.2 and 1.4), active card rectangle (within 0.9 px), corner radius (`scene.card_style(card, 1.0).radius` within 0.75 px of the top corners fitted to `overview-app-grid-swipe-held-{0,1}.png`: 10.94/11.89 px at 1.2 and 5.17/4.24 px at 1.4), shadow profile and inside-corner levels (within two 8-bit levels over the background of 38), release (`end_progress` 1, `duration_ms` 400) and settled card (`[179, 108, 922, 553]`) all match with no compositor code change.

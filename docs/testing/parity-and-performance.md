@@ -259,8 +259,23 @@ workspace, which accepts the drop without moving the window (`drag-revert`, the
 labels' and buttons' 200 ms return that follow it),
 sampling the preview, the dash and the thumbnails strip the same way.
 `scripts/tuna-overview-drag-reference` distils it, and the
-`gnome-reference-capture` workflow runs both with mode `overview-drag`. The
-capture mode exists, but no reference has been taken or compared yet; `drag-revert` has not been run on GNOME 51 yet.
+`gnome-reference-capture` workflow runs both with mode `overview-drag`. Run
+51813661867 measured GNOME 51.2 pressing, dragging and dropping a preview on
+nothing (`drag-begin`, `drag-cancel`, image
+`0027cb1d8eafe6f93e72f28034f61eec7a627641ba7a89c31f34cb485ae9a3b8`);
+`the_window_drag_matches_the_gnome_51_capture`
+(`crates/compositor/src/overview.rs`) and
+`the_window_drag_dash_fade_matches_the_gnome_51_capture`
+(`crates/shell-gtk/src/dash_motion.rs`) compare Tuna with copies of its values.
+Run 52192615687 measured the 750 ms revert of an accepted drop (`drag-revert`,
+GNOME 51.2, image
+`b8a58560a79d4fb8e372dd266feadbc5f7ff2dd28de963822e983b36487c5f4e`),
+sampled to 950 ms; `the_window_drag_revert_matches_the_gnome_51_capture`
+(`crates/compositor/src/overview.rs`) compares Tuna with copies of its values.
+The capture values are written into the tests; no reference file is committed.
+Still open: the overview labels' and buttons' 200 ms return after a revert,
+which Tuna does not replay, and paired GNOME 51 panel captures
+(`docs/parity/P-AN-07.md`).
 
 `scripts/tuna-gnome-reference --overview-dash`
 (`tests/gnome-reference/overview-dash.js`) starts and quits an app that is not a
