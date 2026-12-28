@@ -1116,6 +1116,15 @@ window.tuna-banners {
   font-size: 0.818em;
 }
 
+/* GNOME's header content bottom-aligns the app name and the time
+   (messageList.js MessageHeader), so "Just now" shares the name's
+   baseline. Centred in the header it sat 1px higher in the paired
+   capture of a banner (P-NT-03); 2px off the top moves its text 1px
+   down. */
+.message.banner .message-header .event-time {
+  margin-top: 2px;
+}
+
 /* The header's round buttons: expand (banners) and close. */
 .message-expand-button,
 .message-close-button {

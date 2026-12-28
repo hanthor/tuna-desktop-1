@@ -3663,6 +3663,21 @@ mod group_tests {
         assert!(buttons(&center, own).is_empty());
     }
 
+    /// GNOME 51 bottom-aligns a banner's app name and time, so "Just now"
+    /// shares the name's baseline; centred it was drawn 1 px higher in the
+    /// paired capture (P-NT-03). The actual-GTK CARD-EXPAND proof measures
+    /// the baselines.
+    #[test]
+    fn a_banners_time_is_pushed_down_to_the_app_names_baseline() {
+        let css = include_str!("style.css");
+        let rule = css
+            .split(".message.banner .message-header .event-time {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("a rule for the banner header's time");
+        assert_eq!(rule.trim(), "margin-top: 2px;");
+    }
+
     #[test]
     fn a_banners_expand_button_shows_only_under_the_pointer() {
         let banner = ExpandLook::banner(false);
@@ -4605,6 +4620,33 @@ mod gtk_action_lifecycle_tests {
         find(root.as_ref()).expect("a message body")
     }
 
+    /// The one label with CSS class `class` under `root`.
+    fn label_with_class(root: &impl IsA<gtk::Widget>, class: &str) -> gtk::Label {
+        fn collect(widget: &gtk::Widget, class: &str, found: &mut Vec<gtk::Label>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                if label.has_css_class(class) {
+                    found.push(label.clone());
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                collect(&widget, class, found);
+                child = widget.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        collect(root.as_ref(), class, &mut found);
+        assert_eq!(found.len(), 1, "one {class} label required");
+        found.pop().unwrap()
+    }
+
+    /// Where a label draws its text's baseline, in `root`'s coordinates.
+    fn text_baseline(label: &gtk::Label, root: &impl IsA<gtk::Widget>) -> f64 {
+        let top = f64::from(label.compute_bounds(root).expect("laid out").y());
+        let (_, y) = label.layout_offsets();
+        top + f64::from(y) + f64::from(label.layout().baseline()) / f64::from(gtk::pango::SCALE)
+    }
+
     /// Every label's text under `root`, in widget order.
     fn labels(root: &impl IsA<gtk::Widget>) -> Vec<String> {
         fn collect(widget: &gtk::Widget, found: &mut Vec<String>) {
@@ -5064,7 +5106,7 @@ mod gtk_action_lifecycle_tests {
         prove_banner_header_and_actions(&ui, &center);
         window.close();
         ui.banner_window.close();
-        println!("CARD-EXPAND pass actual GTK banners draw the expand button only under the pointer and span the card with their actions; message cards ease body height and actions and turn the expand button over 200 ms, keep their lines while shrinking, reverse from the drawn frame, land under Reduced Motion and with animations off");
+        println!("CARD-EXPAND pass actual GTK banners draw the expand button only under the pointer, put the time on the app name's baseline and span the card with their actions; message cards ease body height and actions and turn the expand button over 200 ms, keep their lines while shrinking, reverse from the drawn frame, land under Reduced Motion and with animations off");
     }
 
     /// GNOME 51's banner (P-NT-03's capture): no expand button while the
@@ -5078,6 +5120,8 @@ mod gtk_action_lifecycle_tests {
             &style,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        // An open list would settle the banners as seen (`settle_listed`).
+        ui.pane.set_visible(false);
         ui.set_banner_blocked(false);
         // The first two fit in equal shares. The long labels do not: those
         // buttons take what they need and the card stays as wide.
@@ -5130,6 +5174,17 @@ mod gtk_action_lifecycle_tests {
                 .expect("the banner follows the pointer");
             motion.emit_by_name::<()>("enter", &[&1f64, &1f64]);
             assert_eq!(expand.opacity(), 1.0, "the pointer is on the banner");
+
+            // GNOME 51 lays the header's app name and time in one
+            // bottom-aligned box (messageList.js MessageHeader), so their
+            // text shares a baseline: in the paired capture (P-NT-03) both
+            // end on one row, and "Just now" was drawn 1 px above it.
+            let name = text_baseline(&label_with_class(&banner, "message-source-title"), &banner);
+            let time = text_baseline(&label_with_class(&banner, "event-time"), &banner);
+            assert!(
+                (name - time).abs() < 1.0,
+                "the time sits on the app name's baseline ({time} against {name}): {labels:?}"
+            );
 
             let bounds = |w: &gtk::Widget| w.compute_bounds(&ui.banner_box).expect("laid out");
             let card = bounds(&banner);
