@@ -332,6 +332,7 @@ mod switch_user;
 mod switcher;
 #[cfg(test)]
 mod tests;
+mod tile_drag;
 mod tiles;
 mod tokens;
 mod tray;

@@ -851,6 +851,7 @@ gtk-shell	protocols/assertions.txt	G-XWAYLAND-GRAB
 gtk-shell	protocols/assertions.txt	G-XWAYLAND-GRAB-LOCK
 gtk-shell	qs-bounds/assertions.txt	QS-BOUNDS
 gtk-shell	qs-dim/assertions.txt	QS-DIM
+gtk-shell	qs-top-row/assertions.txt	QS-TOP-ROW
 gtk-shell	remote-access-indicator/assertions.txt	REMOTE-ACCESS-INDICATOR
 gtk-shell	run-dialog-role/assertions.txt	RUN-DIALOG-ROLE
 gtk-shell	scale-1.25/assertions.txt	S-FRACTIONAL
