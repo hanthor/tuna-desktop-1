@@ -2609,8 +2609,8 @@ dash_after 125
 log_wait "$drag_mark" "dash drag-fade settle opacity=0.5020" ||
     { xdotool mouseup 1 || true; real_clock; fail G-DASH-DRAG-FADE "the dash did not settle at 128/255 before the revert"; }
 revert_thumb="$(jq -r --argjson ws "$revert_zeta_ws_now" '[.thumbnails[] | select(.workspace == $ws)][0].rect | "\(.[0] + .[2] / 2 | floor) \(.[1] + .[3] / 2 | floor)"' "$CSTATE")"
-# shellcheck disable=SC2086
-xdotool mousemove --window "$WID" $revert_thumb
+read -r revert_x revert_y <<<"$revert_thumb"
+xdotool mousemove --window "$WID" "$revert_x" "$revert_y"
 sleep 0.2
 drag_mark="$(log_mark)"
 xdotool mouseup 1
