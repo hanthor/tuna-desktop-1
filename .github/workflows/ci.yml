@@ -5761,6 +5761,11 @@ jobs:
             -t localhost/marlin-tuna-preview:ci .
           sudo podman build -f packaging/marlin/vm-lane/Containerfile \
             -t localhost/marlin-tuna-vm:ci .
+          if [[ "$MATRIX_PROFILE" == lifecycle ]]; then
+            sudo podman build -f packaging/marlin/vm-lane/Containerfile.lifecycle \
+              -t localhost/marlin-tuna-vm-lifecycle:ci .
+            sudo podman tag localhost/marlin-tuna-vm-lifecycle:ci localhost/marlin-tuna-vm:ci
+          fi
           if [[ "$MATRIX_PROFILE" == colour ]]; then
             sudo podman build -f packaging/marlin/vm-lane/Containerfile.colour \
               -t localhost/marlin-tuna-vm-colour:ci .

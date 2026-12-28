@@ -321,9 +321,10 @@ class InstalledVmTest(unittest.TestCase):
         self.assertEqual(len(got["problems"]), 1, got)
         self.assertIn("tuna-compositor process", got["problems"][0])
 
-    def test_only_the_integration_colour_explicit_sync_and_tuna_reference_legs_set_the_flag(self):
+    def test_only_the_integration_colour_explicit_sync_lifecycle_and_tuna_reference_legs_set_the_flag(self):
         lane = ROOT / "packaging/marlin/vm-lane"
-        flagged = ("Containerfile.protocol-clients", "Containerfile.colour", "Containerfile.explicit-sync")
+        flagged = ("Containerfile.protocol-clients", "Containerfile.colour", "Containerfile.explicit-sync",
+                   "Containerfile.lifecycle")
         for name in flagged:
             self.assertRegex((lane / name).read_text(),
                              r"TUNA_HW_CURSOR=1\\n.*>> /usr/share/tuna-vm/environment\.conf", name)
@@ -357,6 +358,9 @@ class InstalledVmTest(unittest.TestCase):
         self.assertRegex(ci, r'if \[\[ "\$MATRIX_PROFILE" == integration \]\]; then\n\s+sudo podman build -f '
                              r'packaging/marlin/vm-lane/Containerfile\.protocol-clients ')
         self.assertEqual(ci.count("Containerfile.protocol-clients"), 1)
+        self.assertRegex(ci, r'if \[\[ "\$MATRIX_PROFILE" == lifecycle \]\]; then\n\s+sudo podman build -f '
+                             r'packaging/marlin/vm-lane/Containerfile\.lifecycle ')
+        self.assertEqual(ci.count("Containerfile.lifecycle"), 1)
 
     def test_the_probe_and_the_lane_read_it_back_into_the_integration_artifacts(self):
         probe = (ROOT / "packaging/marlin/vm-lane/tuna-vm-app-integration").read_text()
@@ -824,6 +828,149 @@ class TunaReferenceLegTest(unittest.TestCase):
         self.assertIn("no tuna-input thread", receipt["problems"][0])
         self.assertNotIn(("qmp", "quit"), calls)
         self.assertIn("V-NATIVE-REFERENCE fail TUNA_HW_CURSOR=1 did not reach the compositor", assertions)
+
+
+class LifecycleLegTest(unittest.TestCase):
+    """The flag-on check of marlin-vm's lifecycle leg (#1931): the guest
+    helper's `hw-cursor` action reads the compositor, scripts/tuna-vm-lane
+    judges it and fails V-DISPLAY-MANAGER."""
+
+    GUEST = ROOT / "packaging/marlin/vm-lane/tuna-vm-lifecycle"
+    LANE = ROOT / "scripts/tuna-vm-lane"
+
+    @classmethod
+    def helper(cls):
+        with mock.patch("pwd.getpwnam", return_value=types.SimpleNamespace(pw_uid=1000)):
+            return runpy.run_path(str(cls.GUEST), run_name="lifecycle")
+
+    @classmethod
+    def lane_module(cls):
+        loader = importlib.machinery.SourceFileLoader("tuna_vm_lane_lifecycle_hw_cursor", str(cls.LANE))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def probe(self, environ, threads, journal, returncode=0, processes=None):
+        namespace = self.helper()
+        found = [{"pid": 7, "uid": 1000, "executable": "tuna-compositor", "start_ticks": 1}] \
+            if processes is None else processes
+        with tempfile.TemporaryDirectory() as proc:
+            task = Path(proc, "7")
+            task.joinpath("task").mkdir(parents=True)
+            task.joinpath("environ").write_bytes(environ)
+            for number, name in enumerate(threads):
+                task.joinpath("task", str(number)).mkdir()
+                task.joinpath("task", str(number), "comm").write_text(name + "\n")
+            real_path = Path
+            fake_pathlib = types.SimpleNamespace(
+                Path=lambda *parts: real_path(proc, *parts[1:]) if parts[:1] == ("/proc",) else real_path(*parts))
+            run = types.SimpleNamespace(stdout=journal, stderr="boom", returncode=returncode)
+            with mock.patch.dict(namespace["hw_cursor"].__globals__,
+                                 {"inventory": lambda: {"processes": found}, "pathlib": fake_pathlib,
+                                  "COMPOSITOR": "tuna-compositor"}), \
+                    mock.patch.object(namespace["subprocess"], "run", return_value=run) as sub_run:
+                return namespace["hw_cursor"](), sub_run
+
+    def test_without_the_flag_the_guest_reads_nothing_more(self):
+        for environ, expected in ((b"A=b\0", None), (b"TUNA_HW_CURSOR=0\0", "0")):
+            got, sub_run = self.probe(environ, THREADS, "x: cursor plane y\n")
+            self.assertEqual(got, {"flag": expected})
+            sub_run.assert_not_called()
+            self.assertIsNone(hw.guest_receipt(got, "lifecycle"))
+
+    def test_the_guest_reports_the_thread_and_the_refused_lines_with_the_flag(self):
+        got, sub_run = self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "noise\n" + REFUSAL + "\n")
+        self.assertEqual(got, {"flag": "1", "pid": 7, "threads": sorted(THREADS), "log": REFUSAL})
+        sub_run.assert_called_once_with(
+            ["journalctl", "--boot", "--no-pager", "--output=cat", "--grep", "cursor plane "],
+            capture_output=True, text=True, errors="replace", timeout=10)
+        self.assertEqual(hw.guest_receipt(got, "lifecycle")["problems"], [REFUSAL])
+        got, _ = self.probe(b"TUNA_HW_CURSOR=1\0", ["tuna-compositor"], "")
+        self.assertEqual(len(hw.guest_receipt(got, "lifecycle")["problems"]), 1)
+        got, _ = self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "")
+        self.assertEqual(hw.guest_receipt(got, "lifecycle")["problems"], [])
+
+    def test_an_empty_grep_is_a_healthy_boot_and_a_failed_journalctl_is_not(self):
+        got, _ = self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "", returncode=1)
+        self.assertEqual(got["log"], "")
+        with self.assertRaisesRegex(RuntimeError, "journalctl failed: boom"):
+            self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "", returncode=2)
+
+    def test_no_compositor_or_two_of_them_is_an_error_not_a_pass(self):
+        other = {"pid": 8, "uid": 1000, "executable": "tuna-shell-gtk", "start_ticks": 2}
+        compositor = {"pid": 7, "uid": 1000, "executable": "tuna-compositor", "start_ticks": 1}
+        for processes in ([], [other], [compositor, {**compositor, "pid": 9}]):
+            with self.subTest(processes=processes), self.assertRaisesRegex(RuntimeError, "expected one"):
+                self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "", processes=processes)
+        got, _ = self.probe(b"TUNA_HW_CURSOR=1\0", THREADS, "", processes=[other, compositor])
+        self.assertEqual(got["pid"], 7)
+
+    def test_the_entry_point_dispatches_hw_cursor(self):
+        namespace = self.helper()
+        out = io.StringIO()
+        with mock.patch.dict(namespace["main"].__globals__, {"hw_cursor": lambda: {"flag": "1"}}), \
+                mock.patch.object(namespace["os"], "geteuid", return_value=0), \
+                mock.patch.object(sys, "argv", ["tuna-vm-lifecycle", "hw-cursor"]), \
+                contextlib.redirect_stdout(out):
+            namespace["main"]()
+        self.assertEqual(json.loads(out.getvalue()), {"flag": "1"})
+
+    def judge(self, sample, error=None):
+        lane = self.lane_module()
+        calls = []
+
+        class Agent:
+            def run(self, action, *arguments, timeout=30):
+                calls.append((action, arguments, timeout))
+                if error is not None:
+                    raise error
+                return sample
+
+        with tempfile.TemporaryDirectory() as out:
+            problems = lane.hw_cursor_problems(Agent(), out)
+            path = Path(out, "hw-cursor.json")
+            receipt = json.loads(path.read_text()) if path.exists() else None
+        self.assertEqual(calls, [("hw-cursor", (), 30)])
+        return problems, receipt
+
+    def test_the_lane_checks_nothing_and_writes_nothing_without_the_flag(self):
+        self.assertEqual(self.judge({"flag": None}), ([], None))
+        self.assertEqual(self.judge({"flag": "0"}), ([], None))
+
+    def test_the_lane_keeps_the_receipt_and_passes_a_clean_session_without_a_plane(self):
+        problems, receipt = self.judge({"flag": "1", "pid": 7, "threads": THREADS, "log": ""})
+        self.assertEqual(problems, [])
+        self.assertEqual(receipt, {"lifecycle": "lifecycle", "pid": 7, "flag": "TUNA_HW_CURSOR=1",
+                                   "thread": "tuna-input", "problems": []})
+
+    def test_the_lane_fails_without_the_thread_or_on_a_refused_plane_call(self):
+        problems, receipt = self.judge({"flag": "1", "pid": 7, "threads": ["tuna-compositor"], "log": ""})
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("TUNA_HW_CURSOR=1 did not reach the compositor: "), problems)
+        self.assertIn("tuna-input", problems[0])
+        self.assertEqual(len(receipt["problems"]), 1)
+        problems, _ = self.judge({"flag": "1", "pid": 7, "threads": THREADS, "log": REFUSAL})
+        self.assertIn(REFUSAL, problems[0])
+
+    def test_a_probe_that_cannot_read_the_compositor_fails(self):
+        problems, receipt = self.judge(None, error=RuntimeError("guest exploded"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("guest exploded", problems[0])
+        self.assertIsNone(receipt)
+
+    def test_the_layer_and_the_lane_agree(self):
+        layer = (ROOT / "packaging/marlin/vm-lane/Containerfile.lifecycle").read_text()
+        self.assertRegex(layer, r"(?m)^ARG BASE_IMAGE=localhost/marlin-tuna-vm:ci\nFROM \$\{BASE_IMAGE\}$")
+        self.assertRegex(layer, r"(?m)^RUN printf 'TUNA_HW_CURSOR=1\\n' >> /usr/share/tuna-vm/environment\.conf$")
+        self.assertIn("Revert by deleting this.", layer)
+        self.assertIn("#1931", layer)
+        lane = self.LANE.read_text()
+        self.assertEqual(lane.count("hw_cursor_problems("), 2)
+        self.assertIn("hw_cursor_failures = hw_cursor_problems(agent, out)", lane)
+        self.assertIn('record("V-DISPLAY-MANAGER", manager_ready and not hw_cursor_failures,', lane)
+        self.assertNotIn("V-HW-CURSOR", lane)
+        self.assertNotIn("D-CURSOR", lane)
 
 
 class HotplugStormTest(unittest.TestCase):
