@@ -26,6 +26,7 @@ import struct
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -823,18 +824,27 @@ class World:
             self.close_settings()
             return {"released": True}
         assert sub == "read", sub
-        session_owners = {"org.freedesktop.PackageKit": None,
-                          "org.gnome.Software": {"pid": 910, "comm": "gnome-software"}
-                          if "updates-software-owned" in self.quirks else None}
-        system_owners = {"org.freedesktop.PackageKit": {"pid": 920, "comm": "packagekitd"}
-                         if "updates-packagekit-owned" in self.quirks else None,
+        session_owners = {"org.freedesktop.PackageKit": None}
+        if "updates-omitted-service" not in self.quirks:
+            session_owners["org.gnome.Software"] = (
+                {"pid": 910, "comm": "gnome-software"} if "updates-software-owned" in self.quirks else None
+            )
+        system_pk = None
+        if "updates-packagekit-owned" in self.quirks:
+            system_pk = {"pid": 920, "comm": "packagekitd"}
+        elif "updates-packagekit-pid-none" in self.quirks:
+            system_pk = {"pid": None}
+        system_owners = {"org.freedesktop.PackageKit": system_pk,
                          "org.gnome.Software": None}
         session_act = ["org.freedesktop.Notifications"] + (
             ["org.gnome.Software"] if "updates-software-activatable" in self.quirks else [])
         system_act = ["org.freedesktop.Accounts"] + (
             ["org.freedesktop.PackageKit"] if "updates-packagekit-activatable" in self.quirks else [])
-        return {"session": {"owners": session_owners, "activatable": session_act},
-                "system": {"owners": system_owners, "activatable": system_act}}
+        buses = {"session": {"owners": session_owners, "activatable": session_act},
+                 "system": {"owners": system_owners, "activatable": system_act}}
+        if "updates-missing-bus" in self.quirks:
+            del buses["session"]
+        return buses
 
     def sharing_probe(self, sub):
         if sub == "settings":
@@ -1065,6 +1075,10 @@ class World:
                 sidebar.append("Sharing")
             rows = [node("frame", shown, 1), *[node("list item", name, 10) for name in sidebar],
                     node("label", "Offline \u2014 unable to connect accounts", 20)]
+            if "sharing-controls" in self.quirks:
+                rows.append(node("label", "File Sharing", 20))
+            if "sharing-no-toplevel" in self.quirks:
+                return rows
         return [{**n, "toplevel": shown} for n in rows]
 
     def settings_nodes(self):
@@ -2902,9 +2916,12 @@ class EndToEnd(unittest.TestCase):
         for quirk, message in (
                 ("updates-row", "Software Updates row"),
                 ("updates-packagekit-owned", "org.freedesktop.PackageKit is owned on the system bus"),
+                ("updates-packagekit-pid-none", "org.freedesktop.PackageKit is owned on the system bus ({'pid': None})"),
                 ("updates-packagekit-activatable", "org.freedesktop.PackageKit is activatable on the system bus"),
                 ("updates-software-owned", "org.gnome.Software is owned on the session bus"),
-                ("updates-software-activatable", "org.gnome.Software is activatable on the session bus")):
+                ("updates-software-activatable", "org.gnome.Software is activatable on the session bus"),
+                ("updates-omitted-service", "the session bus reading omitted org.gnome.Software"),
+                ("updates-missing-bus", "the session bus reading is missing owners or activatable names")):
             with self.subTest(quirk):
                 _, result, evidence, dumps = self.settings_outcome("settings-updates", quirk)
                 self.assertIs(result["passed"], False)
@@ -2933,13 +2950,43 @@ class EndToEnd(unittest.TestCase):
                 ("sharing-schema", "org.gnome.desktop.file-sharing"),
                 ("sharing-rygel", "command -v rygel succeeded"),
                 ("sharing-panel", "Sharing panel or Sharing sidebar row"),
-                ("sharing-sidebar-row", "Sharing panel or Sharing sidebar row")):
+                ("sharing-sidebar-row", "Sharing panel or Sharing sidebar row"),
+                ("sharing-controls", "Settings showed Sharing controls"),
+                ("sharing-no-toplevel", "Settings showed no panel frame")):
             with self.subTest(quirk):
                 _, result, evidence, dumps = self.settings_outcome("settings-sharing", quirk)
                 self.assertIs(result["passed"], False)
                 self.assertIn(message, result["detail"])
                 self.assertIn(message, evidence["failure"])
                 self.assertIn("settings-sharing-tree.json", dumps)
+
+    def test_settled_settings_tree_requires_predicate_and_two_matching_reads(self):
+        gate = shell.ShellGates(mock.Mock(), mock.Mock(), ".", lambda *_a, **_k: None, lambda *_a: b"")
+        reads = [
+            [{"name": "Loading"}],
+            [{"name": "About"}],
+            [{"name": "About"}, {"name": "Extra"}],
+            [{"name": "About"}, {"name": "Extra"}],
+        ]
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(gate, "settings_tree", side_effect=lambda: reads.pop(0)), \
+                mock.patch.object(shell.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(shell.time, "sleep", side_effect=advance):
+            self.assertEqual(
+                gate.settled_settings_tree(lambda n: shell.has(n, "About"), "never settled", timeout=10),
+                [{"name": "About"}, {"name": "Extra"}],
+            )
+        self.assertEqual(reads, [])
+
+        with mock.patch.object(gate, "settings_tree", return_value=[{"name": "Loading"}]), \
+                mock.patch.object(shell.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(shell.time, "sleep", side_effect=advance):
+            with self.assertRaisesRegex(shell.GateError, "never settled"):
+                gate.settled_settings_tree(lambda n: shell.has(n, "About"), "never settled", timeout=1)
 
     def test_every_report_only_verdict_is_kept_for_the_end_of_the_lane(self):
         shell.VERDICTS.clear()
@@ -3079,7 +3126,123 @@ class PrintersGuest(unittest.TestCase):
 
 
 class UpdatesAndSharingGuest(unittest.TestCase):
-    """The guest's gates-updates and gates-sharing actions."""
+    """The guest's gates-updates, gates-sharing and --bus-services actions."""
+
+    def test_guest_constants_match_host_harness(self):
+        self.assertEqual(guest_constant("UPDATES_SERVICES"), shell.UPDATES_SERVICES)
+        self.assertEqual(guest_constant("FILE_SHARING_SCHEMA"), shell.FILE_SHARING_SCHEMA)
+
+    def test_bus_services_covers_unowned_owned_and_failed_pid_lookups_on_both_buses(self):
+        class FakeGError(Exception):
+            pass
+
+        class FakeVariant:
+            def __init__(self, sig, value):
+                self.sig = sig
+                self.value = value
+
+            def unpack(self):
+                return self.value
+
+        calls = []
+
+        class FakeBus:
+            def __init__(self, label, listed, pids, activatable):
+                self.label = label
+                self.listed = listed
+                self.pids = pids
+                self.activatable = activatable
+
+            def call_sync(self, dest, path, iface, method, variant, reply_type, flags, timeout, cancellable):
+                calls.append((self.label, dest, path, iface, method,
+                              (variant.sig, variant.value) if variant is not None else None,
+                              reply_type, flags, timeout, cancellable))
+                if method == "ListNames":
+                    return FakeVariant("(as)", (self.listed,))
+                if method == "ListActivatableNames":
+                    return FakeVariant("(as)", (self.activatable,))
+                if method == "GetConnectionUnixProcessID":
+                    assert variant is not None and variant.sig == "(s)"
+                    name, = variant.value
+                    outcome = self.pids[name]
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return FakeVariant("(u)", (outcome,))
+                raise AssertionError(method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp, "proc")
+            (proc / "1234").mkdir(parents=True)
+            (proc / "1234" / "comm").write_text("gnome-software\n")
+            # pid 5678 intentionally has no /proc/5678/comm to exercise the OSError fallback.
+
+            def fake_path(raw):
+                prefix = "/proc/"
+                if isinstance(raw, str) and raw.startswith(prefix):
+                    return proc / raw.removeprefix(prefix)
+                return Path(raw)
+
+            session_bus = FakeBus(
+                "session",
+                listed=["org.gnome.Software", "org.freedesktop.Notifications"],
+                pids={"org.gnome.Software": 1234},
+                activatable=["org.gnome.Software", "org.freedesktop.Notifications"],
+            )
+            system_bus = FakeBus(
+                "system",
+                listed=["org.freedesktop.PackageKit", "org.gnome.Software"],
+                pids={"org.freedesktop.PackageKit": FakeGError("NameHasNoOwner"),
+                      "org.gnome.Software": 5678},
+                activatable=["org.freedesktop.PackageKit", "org.freedesktop.Accounts"],
+            )
+            fake_gio = types.SimpleNamespace(
+                BusType=types.SimpleNamespace(SESSION=1, SYSTEM=2),
+                DBusCallFlags=types.SimpleNamespace(NONE=0),
+                bus_get_sync=lambda kind, cancellable: (
+                    session_bus if (kind, cancellable) == (1, None)
+                    else system_bus if (kind, cancellable) == (2, None)
+                    else None
+                ),
+            )
+            fake_glib = types.SimpleNamespace(Error=FakeGError, Variant=FakeVariant)
+            repository = types.SimpleNamespace(Gio=fake_gio, GLib=fake_glib)
+            gi_mod = types.SimpleNamespace(repository=repository)
+
+            scope = guest_scope(
+                "bus_services",
+                UPDATES_SERVICES=guest_constant("UPDATES_SERVICES"),
+                pathlib=types.SimpleNamespace(Path=fake_path),
+            )
+            with mock.patch.dict(sys.modules, {"gi": gi_mod, "gi.repository": repository}):
+                got = scope["bus_services"]()
+
+        self.assertEqual(got, {
+            "session": {
+                "owners": {
+                    "org.freedesktop.PackageKit": None,
+                    "org.gnome.Software": {"pid": 1234, "comm": "gnome-software"},
+                },
+                "activatable": ["org.freedesktop.Notifications", "org.gnome.Software"],
+            },
+            "system": {
+                "owners": {
+                    "org.freedesktop.PackageKit": {"pid": None},
+                    "org.gnome.Software": {"pid": None},
+                },
+                "activatable": ["org.freedesktop.Accounts", "org.freedesktop.PackageKit"],
+            },
+        })
+        # Never queries GetConnectionUnixProcessID for a name absent from ListNames.
+        self.assertNotIn(
+            ("session", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+             "GetConnectionUnixProcessID", ("(s)", ("org.freedesktop.PackageKit",)), None, 0, 5000, None),
+            calls,
+        )
+        self.assertTrue(all(
+            dest == "org.freedesktop.DBus" and path == "/org/freedesktop/DBus"
+            and iface == "org.freedesktop.DBus" and flags == 0 and timeout == 5000
+            for _, dest, path, iface, _, _, _, flags, timeout, _ in calls
+        ))
 
     def test_updates_opens_system_reads_bus_services_and_closes(self):
         calls, closed = [], []

@@ -2334,7 +2334,9 @@ class ShellGates(Gates):
                 continue
             owners, activatable = bus["owners"], set(bus["activatable"])
             for service in UPDATES_SERVICES:
-                if owners.get(service) is not None:
+                if service not in owners:
+                    problems.append(f"the {bus_name} bus reading omitted {service}")
+                elif owners[service] is not None:
                     problems.append(f"{service} is owned on the {bus_name} bus ({owners[service]})")
                 if service in activatable:
                     problems.append(f"{service} is activatable on the {bus_name} bus")
