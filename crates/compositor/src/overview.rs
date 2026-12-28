@@ -2261,6 +2261,13 @@ impl OverviewMotion {
         }
     }
 
+    /// Whether a revert's 750 ms fade is still running. GNOME's window
+    /// drag ends (`_onWindowDragEnd`, so the dash fades back) only once
+    /// that transition completes.
+    pub fn reverting(&self) -> bool {
+        self.revert.as_ref().is_some_and(|(_, t)| !t.done())
+    }
+
     /// A drop that moved the window: the scene's own change animates it.
     pub fn drag_released(&mut self) {
         self.dragging = false;
@@ -8074,6 +8081,67 @@ mod tests {
                 (opacity - alpha).abs() <= 1.0,
                 "{what}: opacity {opacity}, GNOME {alpha}"
             );
+        }
+    }
+
+    /// GNOME 51.2's accepted drop that changes nothing (run 52192615687,
+    /// artifact gnome51-overview-drag, image `b8a58560…`, the
+    /// `drag-revert` direction): the dragged preview is back in its slot
+    /// at once and its opacity eases from 0 to 255 over 750 ms
+    /// `EASE_OUT_QUAD`, sampled at these times. The dash fades back only
+    /// when that ends, so the window drag lasts as long as the revert.
+    #[test]
+    fn the_window_drag_revert_matches_the_gnome_51_capture() {
+        const TIMES: [f64; 11] = [
+            0.0, 125.0, 250.0, 375.0, 500.0, 625.0, 750.0, 813.0, 875.0, 900.0, 950.0,
+        ];
+        const OPACITY: [f64; 11] = [
+            0.0, 77.0, 141.0, 191.0, 226.0, 247.0, 255.0, 255.0, 255.0, 255.0, 255.0,
+        ];
+        const REST: [f64; 4] = [195.0, 256.3984, 428.5, 299.9531];
+        assert_eq!(REVERT_MS, 750.0);
+        let windows = [win(1, 0, 320, 182, 640, 448)];
+        let mut base = layout(output(), 32, &[0], 0, &windows);
+        let [x, y, w, h] = REST;
+        base.previews[0].rect = Rectangle::new((195, 256).into(), (429, 300).into());
+        base.previews[0].exact = Rectangle::new((x, y).into(), (w, h).into());
+        let start = Point::from((x + w / 2.0, y + h / 2.0));
+        let held = Point::from((start.x + 60.0, start.y + 60.0));
+        let drag = Some((1, start));
+        let mut motion = OverviewMotion::default();
+        opened(&mut motion);
+        motion.step_scene(0.0, &base, cues(false, false), None, start);
+        motion.drag_begin(FULL);
+        motion.step_scene(DRAG_SCALE_MS, &base, cues(false, false), drag, held);
+        assert!(!motion.reverting());
+        // The capture's pointer is off the preview, so it takes no hover.
+        motion.drag_revert(1, FULL);
+        let mut at = 0.0;
+        for (t, alpha) in TIMES.into_iter().zip(OPACITY) {
+            motion.step_scene(t - at, &base, cues(false, false), None, AWAY);
+            at = t;
+            let scene = motion.scene(&base, None, AWAY, output(), 32, &windows);
+            let p = *scene.previews.iter().find(|p| p.id == 1).unwrap();
+            let what = format!("drag-revert {t} ms {:?}", p.exact);
+            // GNOME sets the actor back at once: the slot, from the start.
+            for (ours, gnome) in [
+                (p.exact.loc.x, x),
+                (p.exact.loc.y, y),
+                (p.exact.size.w, w),
+                (p.exact.size.h, h),
+            ] {
+                assert!(
+                    (ours - gnome).abs() <= 0.15,
+                    "{what}: {ours}, GNOME {gnome}"
+                );
+            }
+            let opacity = (f64::from(p.alpha) * 255.0).floor();
+            assert!(
+                (opacity - alpha).abs() <= 1.0,
+                "{what}: opacity {opacity}, GNOME {alpha}"
+            );
+            // The window drag, and so the dimmed dash, ends with the fade.
+            assert_eq!(motion.reverting(), t < REVERT_MS, "{what}");
         }
     }
 

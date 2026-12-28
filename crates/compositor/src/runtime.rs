@@ -7951,9 +7951,12 @@ impl Runtime {
             (Vec::new(), None)
         };
         self.control.set_overview_previews(previews, hovered);
-        // The dash fades while a preview is dragged (GNOME's window-drag).
+        // The dash fades while a preview is dragged (GNOME's window-drag),
+        // and, for a drop that changes nothing, until its 750 ms revert
+        // ends: `_onWindowDragEnd` runs when that transition completes.
         self.control.set_overview_window_drag(
-            self.control.overview_open() && self.overview_dragged().is_some(),
+            self.control.overview_open()
+                && (self.overview_dragged().is_some() || self.overview_motion.reverting()),
         );
     }
 
