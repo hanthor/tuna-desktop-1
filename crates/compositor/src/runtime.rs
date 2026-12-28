@@ -1494,6 +1494,9 @@ pub struct Runtime {
     /// Overview search is showing results: the workspace card and
     /// previews hide (GNOME). Reset whenever the overview closes.
     overview_search: bool,
+    /// A scroll over the overview's scroll-mode workspace column, on its
+    /// way to a step. Reset whenever the overview closes.
+    overview_wheel: crate::overview::WheelSteps,
     /// The overview shows the app grid: workspaces become thumbnails
     /// along the top (GNOME's app grid state). Reset on close.
     overview_app_grid: bool,
@@ -2499,6 +2502,7 @@ impl Runtime {
             #[cfg(feature = "xwayland")]
             x11_frames: crate::x11_frames::X11Frames::new(),
             overview_search: false,
+            overview_wheel: crate::overview::WheelSteps::default(),
             overview_app_grid: false,
             overview_drag: None,
             overview_close_requests: Vec::new(),
@@ -3708,6 +3712,9 @@ impl Runtime {
                         }
                     }
                 }
+            }
+            if self.overview_wheel_input(&input) {
+                return;
             }
             if self.types_ahead(&input) {
                 return;
@@ -5037,6 +5044,45 @@ impl Runtime {
             }
             self.manager.switch_relative(&mut self.state, 1);
         }
+    }
+
+    /// A vertical scroll over the window picker of scroll mode moves its
+    /// column of workspaces one at a time, the windows staying where they
+    /// are in each card. Not over the dash, a menu or other shell surface
+    /// (they scroll themselves), the app grid or the search results.
+    /// Whether the scroll was consumed.
+    fn overview_wheel_input(&mut self, input: &ManagerInput) -> bool {
+        let ManagerInput::Axis {
+            vertical,
+            source,
+            stop,
+            time,
+            ..
+        } = *input
+        else {
+            return false;
+        };
+        if !self.control.overview_open()
+            || self.manager.session_mode() != crate::windows::SessionMode::Scroll
+            || self.overview_app_grid
+            || self.overview_search
+            || self.swipe_over_secondary()
+        {
+            return false;
+        }
+        let pos = self.manager.pointer_pos();
+        if crate::layer::topmost_layer_at(&self.state, pos.x as i32, pos.y as i32).is_some()
+            || self.manager.popup_at(&self.state, pos).is_some()
+        {
+            return false;
+        }
+        let step = self
+            .overview_wheel
+            .feed(vertical, source, stop.vertical, time);
+        if step != 0 {
+            self.manager.switch_relative(&mut self.state, step);
+        }
+        true
     }
 
     /// Whether a key waits for the search entry of an overview that opens
@@ -9181,6 +9227,7 @@ impl Runtime {
         if !self.control.overview_open() {
             self.overview_search = false;
             self.overview_app_grid = false;
+            self.overview_wheel.reset();
         }
         // Administrative lockdown (#357): the live key arrives from its
         // settings watch, which wakes the loop when it changes; the shell
