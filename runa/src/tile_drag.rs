@@ -407,6 +407,7 @@ pub fn menu(m: &MenuState, (width, height): (f32, f32)) -> Option<El> {
     });
     let rows = col()
         .role("menu")
+        .label("Toggle Menu")
         .directional_focus()
         .on_key(|m: &mut MenuState, key: &KeyEvent, tx: &mut Tx| {
             let escape = key.key == Key::Escape;
@@ -421,17 +422,12 @@ pub fn menu(m: &MenuState, (width, height): (f32, f32)) -> Option<El> {
     let x = menu.at[0].min(width - w).max(0.0);
     let y = menu.at[1].min(height - h).max(0.0);
     let card = shell::dimmed_menu(12.0, MENU_PADDING, rows);
-    let scrim = el()
-        .w_full()
-        .h_full()
-        .hit()
-        .on_press(|m: &mut MenuState, tx: &mut Tx| close_menu(m, tx));
     Some(
         el().w_full()
             .h_full()
             .absolute(0.0, 0.0)
-            .child(scrim)
-            .child(el().w(w).h(h).absolute(x, y).child(card)),
+            .child(el().w(w).h(h).absolute(x, y).child(card))
+            .modal_tx(true, |m: &mut MenuState, tx: &mut Tx| close_menu(m, tx)),
     )
 }
 

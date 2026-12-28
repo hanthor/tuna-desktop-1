@@ -177,12 +177,48 @@ fn nothing_is_dragged_without_the_setting() {
 }
 
 fn context_menu(menu: &mut Surface<MenuState>, key: &str) {
+    open_with(menu, key, rune::edit::Key::ContextMenu, Default::default());
+}
+
+fn open_with(
+    menu: &mut Surface<MenuState>,
+    key: &str,
+    pressed: rune::edit::Key,
+    mods: rune::edit::Mods,
+) {
     menu.runtime.update(|_, tx| tx.focus(key, true));
-    menu.runtime.key(rune::edit::KeyEvent {
-        key: rune::edit::Key::ContextMenu,
-        mods: Default::default(),
-    });
+    menu.runtime
+        .key(rune::edit::KeyEvent { key: pressed, mods });
     menu.settle();
+}
+
+#[test]
+fn shift_f10_opens_the_menu_of_a_toggle() {
+    let mut menu = open(tiles(&[], &[]));
+    let shift = rune::edit::Mods {
+        shift: true,
+        ..Default::default()
+    };
+    open_with(&mut menu, "wifi", rune::edit::Key::Function(10), shift);
+    assert!(menu.is_drawn("move-later"));
+}
+
+#[test]
+fn the_opened_menu_is_a_menu_with_its_first_item_focused() {
+    let mut menu = open(tiles(&[], &[]));
+    context_menu(&mut menu, "bluetooth");
+    assert_eq!(menu.runtime.presented_focus_key(), Some("move-earlier"));
+    let said = menu.read();
+    assert!(
+        said.contains(r#""name":"Toggle Menu","role":"menu""#),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            r#""key":"move-earlier","name":"Move Earlier","role":"menu-item","states":["focused"]"#
+        ),
+        "{said}"
+    );
 }
 
 #[test]
