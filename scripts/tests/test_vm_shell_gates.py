@@ -2516,22 +2516,26 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out, mock.patch("time.sleep", clock.sleep), \
                 mock.patch("time.monotonic", clock.monotonic):
             qmp, agent = FakeQmp(world), FakeAgent(world)
-            shell.run(qmp, agent, out, lambda name, ok, detail: records.__setitem__(name, ok),
+            shell.run(qmp, agent, out, lambda name, ok, detail: records.__setitem__(name, (ok, detail)),
                       lambda _path: accent(world))
-            result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
-                                for name in ("settings-network-result.json", "settings-network.json"))
+            network_ok, network_detail = records.pop("V-SETTINGS-NETWORK")
+            # Gating: the verdict is the lane record, and no result file is written.
+            result = {"passed": network_ok, "detail": network_detail}
+            evidence = json.loads(Path(out, "shell-gates", "settings-network.json").read_text())
+            self.assertFalse(Path(out, "shell-gates", "settings-network-result.json").exists())
             frames = sorted(path.stem for path in Path(out, "shell-gates").glob("settings-network*.png"))
             self.assertTrue(shell.run_sound_profile_restart(qmp, agent, out, mock.Mock()),
                             "the restart half still works")
-        self.assertEqual(records, dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE}, True))
+        self.assertEqual({name: ok for name, (ok, _) in records.items()},
+                         dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE, "V-SETTINGS-NETWORK"}, True))
         self.assertFalse(world.qs, "quick settings is closed")
         self.assertNotIn(90, world.windows, "Settings is closed")
         self.assertIsNone(world.wired_saved, "the release action ran")
         return world, result, evidence, frames, [(action, *args[:1]) for action, args in agent.calls]
 
-    def test_settings_network_is_report_only_and_runs_after_every_other_shell_gate(self):
-        self.assertIn("V-SETTINGS-NETWORK", shell.REPORT_ONLY_GATES)
-        self.assertNotIn("V-SETTINGS-NETWORK", shell.GATES)
+    def test_settings_network_is_blocking_and_runs_after_every_other_shell_gate(self):
+        self.assertIn("V-SETTINGS-NETWORK", shell.GATES)
+        self.assertNotIn("V-SETTINGS-NETWORK", shell.REPORT_ONLY_GATES)
         world, result, evidence, frames, actions = self.network_outcome()
         self.assertIs(result["passed"], True, result)
         self.assertEqual(world.wired, WIRED)
@@ -2807,8 +2811,7 @@ class EndToEnd(unittest.TestCase):
         verdicts = {gate: (passed, detail) for gate, passed, detail in shell.report_only_verdicts()}
         self.assertEqual(tuple(verdicts), shell.REPORT_ONLY_GATES)
         self.assertEqual({gate: passed for gate, (passed, _) in verdicts.items()},
-                         {"V-SETTINGS-USERS": True, "V-SETTINGS-PRINTER-ADD": False,
-                          "V-SETTINGS-NETWORK": True})
+                         {"V-SETTINGS-USERS": True, "V-SETTINGS-PRINTER-ADD": False})
         self.assertIn("CUPS has no queue", verdicts["V-SETTINGS-PRINTER-ADD"][1])
 
     def test_the_restart_half_never_raises(self):

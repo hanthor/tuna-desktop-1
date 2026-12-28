@@ -40,7 +40,7 @@ V-SOUND-PROFILE, V-SOUND-BALANCE and V-SOUND-PROFILE-RESTART), dispatch
 `marlin-vm` lifecycle leg alone, plus `check` and the packages it needs
 (`scripts/ci-select-lanes --sound-gates-only`), and the report jobs of the
 report-only gates, such as `settings-users-report` and
-`settings-network-report`. So the same
+`settings-printer-add-report`. So the same
 dispatch also measures V-SETTINGS-USERS, which changes the user's Full Name in
 GNOME Settings, and V-SETTINGS-NETWORK, which switches the wired connection
 there.
