@@ -1070,6 +1070,26 @@ class AutotzLegTest(unittest.TestCase):
             r'\s+fi',
         )
 
+    def test_docs_account_for_flagged_and_unflagged_vm_legs(self):
+        lifecycle = " ".join((ROOT / "docs/vm-lifecycle.md").read_text().split())
+        self.assertNotIn("On that leg alone", lifecycle)
+        self.assertIn("Containerfile.lifecycle", lifecycle)
+        self.assertIn("Containerfile.autotz", lifecycle)
+
+        adr = " ".join((ROOT / "docs/adr/0015-off-main-loop-hardware-cursor.md").read_text().split())
+        self.assertNotIn("the remaining `marlin-vm` leg, `gnome-reference`, is GNOME-only", adr)
+        regions = (
+            ("Still open: the DRM", "which no run has recorded yet."),
+            ("- Without it:", "- The nested lanes"),
+            ("stays open for the DRM lanes", "### As read: the flag-on performance run"),
+            ("- Open: the rest of (d)(ii)", "([runbook]"),
+        )
+        for start, end in regions:
+            begin = adr.index(start)
+            section = adr[begin:adr.index(end, begin)]
+            for name in ("suite-search", "native-core-apps", "gnome-reference"):
+                self.assertIn(name, section, f"{name} missing in {start!r}")
+
 
 class HotplugStormTest(unittest.TestCase):
     """The hotplug storm's second run, with the flag."""
