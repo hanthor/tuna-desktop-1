@@ -6726,6 +6726,9 @@ def main():
                     record_wayland_0(owner, record)
                 if not a.published and a.profile == "lifecycle":
                     record_wayland_info(agent, out, record)
+                if not a.published and a.profile == "lifecycle" and not a.app_integration:
+                    # The lifecycle leg's own boots only: the integration leg's
+                    # app-integration boot gates its flag in app_integration.run.
                     hw_cursor_failures = hw_cursor_problems(agent, out)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 log(f"guest session ownership probe failed: {error}")

@@ -972,6 +972,15 @@ class LifecycleLegTest(unittest.TestCase):
         self.assertNotIn("V-HW-CURSOR", lane)
         self.assertNotIn("D-CURSOR", lane)
 
+    def test_the_check_runs_on_the_lifecycle_legs_own_boots_not_the_app_integration_boot(self):
+        # The integration leg's `--app-integration` boot also has the default
+        # `--profile lifecycle`, and `app_integration.run` already gates its flag
+        # (`app-hw-cursor`, V-PROTOCOL-CLIENTS), so it is not gated a second time.
+        lane = self.LANE.read_text()
+        call = lane.index("hw_cursor_failures = hw_cursor_problems(agent, out)")
+        guard = lane.rindex("if not a.published", 0, call)
+        self.assertIn('a.profile == "lifecycle" and not a.app_integration', lane[guard:call])
+
 
 class HotplugStormTest(unittest.TestCase):
     """The hotplug storm's second run, with the flag."""
