@@ -5497,6 +5497,10 @@ impl Runtime {
                 };
                 return;
             }
+            ScrollModeSwipe::Ignored => {
+                self.swipe_target = SwipeTarget::None;
+                return;
+            }
             ScrollModeSwipe::Gnome => {}
         }
         self.swipe_target = match orientation {
@@ -12699,9 +12703,11 @@ struct Scene {
     /// drawn in front of `elements[index..]`, in physical pixels.
     snapshots: Vec<(usize, SnapshotElement, f32)>,
     /// The snapshots (by element id) drawn with their corners clipped round.
+    /// With the size of the whole snapshot, which a clip may cut.
     snapshot_corners: Vec<(
         smithay::backend::renderer::element::Id,
         crate::scaled_surface::Corner,
+        smithay::utils::Size<i32, smithay::utils::Physical>,
     )>,
     brightness: Vec<f32>,
     dim_program: Option<smithay::backend::renderer::gles::GlesTexProgram>,
@@ -14610,11 +14616,15 @@ fn scene_elements(
                 snapshots.extend(
                     crate::size_change::snapshot_element(renderer, snapshot, &frame, view, clip)
                         .map(|element| {
-                            if let Some(corner) = corner {
+                            if let (Some(corner), Some(whole)) = (
+                                corner,
+                                crate::size_change::snapshot_destination(&frame, view),
+                            ) {
                                 snapshot_corners.push((
                                     smithay::backend::renderer::element::Element::id(&element)
                                         .clone(),
                                     corner,
+                                    whole.size,
                                 ));
                             }
                             (elements.len(), element, manager.modal_dim().multiplier(id))
@@ -15605,7 +15615,7 @@ fn draw_slots(
                 let element = &scene.elements[index];
                 rounded_draw(
                     element.corner().filter(|_| !colors.manages(element.id())),
-                    element.geometry(scale.into()).size,
+                    element.quad(scale.into()).size,
                     scale,
                     tint,
                     brightness,
@@ -15617,11 +15627,11 @@ fn draw_slots(
                 let corner = scene
                     .snapshot_corners
                     .iter()
-                    .find(|(id, _)| id == element.id())
-                    .map(|(_, corner)| corner);
+                    .find(|(id, ..)| id == element.id())
+                    .map(|(_, corner, whole)| (corner, *whole));
                 rounded_draw(
-                    corner,
-                    element.geometry(1.0.into()).size,
+                    corner.map(|(corner, _)| corner),
+                    corner.map_or_else(|| element.geometry(1.0.into()).size, |(_, whole)| whole),
                     scale,
                     tint,
                     brightness,
