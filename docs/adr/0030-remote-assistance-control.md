@@ -325,3 +325,15 @@ covers it, and replacing that arm with `pending()` fails it and no other. A mess
 ends can reach `Control::apply` with control off, so `control_ending_resets_the_input_stream_and_discards_what_is_in_flight`
 calls `apply` then and checks that nothing is passed or counted; without the discard it fails. So every
 check disabled in this method, one at a time, now fails at least one of the 20 gate tests.
+
+A third pass, on the review of the first two, mutated `key_allowed` and `button_allowed` one range edge at a time
+(`183..=194` to `183..=200`, `86..=88` to `85..=88`, `0x110..=0x114` to `0x110..=0x113`): all passed, because
+the tests checked sample codes. `the_input_bounds_and_tables_are_the_adrs` now compares both tables with the ADR's
+ranges for every code of `u16`, and the input-passing test pins the scroll limit at 16 and 17 on both axes and in
+both directions. The same pass re-ran the 60 or so changes (one at a time, in `input.rs` and the dispatch of
+`session.rs`) against the gate tests and found two that still passed: the host stopping the input stream with its
+own code after an overrun, and a host's `control-request` being refused. A check was added for each, in
+`a_two_second_overrun_ends_control_and_not_the_view` and `the_helper_follows_the_hosts_answers_in_the_same_order`.
+One change still passes and is equivalent: the helper's `control_input` taking `input::host`, because its
+frame reader takes the one stream its limit allows first. The test binary's handshake and every wait are bounded
+(`WAIT`, 10 s), and the 20 gate tests run in under 5 s.

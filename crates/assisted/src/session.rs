@@ -1569,7 +1569,40 @@ pub(crate) mod tests {
         for code in [30, 28, 29, 56, 111, 103, 194] {
             assert!(key_allowed(code), "{code}");
         }
-        assert!(button_allowed(0x110) && !button_allowed(0x100) && !button_allowed(0x115));
+        // Every code of the whole range, so that moving the edge of any range
+        // of either table fails: the keys are the ADR's, written out here by
+        // their ends, and no other.
+        const KEYS: [(u16, u16); 7] = [
+            (1, 83),
+            (86, 88),
+            (96, 100),
+            (102, 111),
+            (119, 119),
+            (125, 127),
+            (183, 194),
+        ];
+        let mut keys = 0;
+        for code in 0..=u16::MAX {
+            let listed = KEYS
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&code));
+            assert_eq!(key_allowed(code), listed, "key {code}");
+            keys += usize::from(listed);
+        }
+        assert_eq!(keys, 83 + 3 + 5 + 10 + 1 + 3 + 12);
+        // The buttons are 0x110 to 0x114: the left, right, middle, side and
+        // extra ones.
+        for code in 0..=u16::MAX {
+            assert_eq!(
+                button_allowed(code),
+                (0x110..=0x114).contains(&code),
+                "button {code:#x}"
+            );
+        }
+        for code in 0x110..=0x114 {
+            assert!(button_allowed(code), "{code:#x}");
+        }
+        assert!(!button_allowed(0x10f) && !button_allowed(0x115));
     }
 
     #[test]
@@ -1706,6 +1739,21 @@ pub(crate) mod tests {
         assert_eq!(event(&mut session).await, SessionEvent::ControlEnded);
         // The host side's notices are not the helper's, and the reverse.
         assert!(!session.send(Notice::ControlGranted) && !session.send(Notice::ControlEnded));
+        // The helper's own are not the host's: nothing is asked for, nor queued.
+        let (host, _peer) = linked(Role::Host, CALM, 1 << 16).await;
+        assert!(!host.send(Notice::ControlRequest) && !host.send(Notice::ControlStop));
+        assert!(!host.control.is_on());
+        // A host's stream is the helper's frame stream, and is not read as
+        // input: the helper takes none, and its session goes on.
+        let mut frames = session.take_frames().unwrap();
+        let mut video = timeout(WAIT, peer.connection.open_uni())
+            .await
+            .expect("the helper's one stream for frames")
+            .unwrap();
+        video.write_all(&on_wire(b"a frame")).await.unwrap();
+        let got = timeout(WAIT, frames.next()).await.expect("a frame");
+        assert_eq!(got.as_deref(), Some(&b"a frame"[..]));
+        assert!(session.ended.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1873,6 +1921,13 @@ pub(crate) mod tests {
             },
             InputMessage::Scroll { dx: 0, dy: -2 },
             InputMessage::Scroll { dx: 100, dy: 0 },
+            // The largest step is 16, in either direction and on either axis.
+            InputMessage::Scroll { dx: 16, dy: -16 },
+            InputMessage::Scroll { dx: -16, dy: 16 },
+            InputMessage::Scroll { dx: 17, dy: 0 },
+            InputMessage::Scroll { dx: 0, dy: 17 },
+            InputMessage::Scroll { dx: -17, dy: 0 },
+            InputMessage::Scroll { dx: 0, dy: -17 },
             // A release of what is not held.
             InputMessage::Key {
                 code: 31,
@@ -1886,7 +1941,7 @@ pub(crate) mod tests {
         ] {
             put(&mut input, message).await;
         }
-        wait_for(|| recorder.count() == 7).await;
+        wait_for(|| recorder.count() == 9).await;
         assert_eq!(
             recorder.seen(),
             [
@@ -1896,10 +1951,12 @@ pub(crate) mod tests {
                 Seen::Button(0x110, true),
                 Seen::Button(0x110, false),
                 Seen::Scroll(0, -2),
+                Seen::Scroll(16, -16),
+                Seen::Scroll(-16, 16),
                 Seen::Motion(65535, 3),
             ]
         );
-        assert_eq!(session.input_dropped(), 6);
+        assert_eq!(session.input_dropped(), 10);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1927,6 +1984,15 @@ pub(crate) mod tests {
         assert_eq!(event(&mut session).await, SessionEvent::ControlOverrun);
         hears(&mut peer.recv, CONTROL_ENDED).await;
         assert!(!session.control.is_on());
+        // The host stops the input stream with its own code, not the one a
+        // dropped stream is stopped with.
+        let told = timeout(WAIT, input.stopped())
+            .await
+            .expect("the stream to be stopped");
+        assert!(
+            matches!(told, Ok(Some(code)) if code == VarInt::from_u32(1)),
+            "{told:?}"
+        );
         // The view is not ended, and the helper may ask again.
         peer.frame(&[CONTROL_REQUEST]).await;
         assert_eq!(event(&mut session).await, SessionEvent::ControlRequested);
