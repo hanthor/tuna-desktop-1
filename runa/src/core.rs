@@ -1753,14 +1753,7 @@ fn start_own_notices(core: &Shared) {
     if let Some(shell) = &shell {
         let core = core.clone();
         let tour = core.borrow().layout_tour.is_some();
-        let changed = {
-            let core = core.clone();
-            move || {
-                let core = core.clone();
-                glib::idle_add_local_once(move || refresh(&core));
-            }
-        };
-        Greeter::start(shell, tour, Rc::new(changed), move |greeter| {
+        Greeter::start(shell, tour, move |greeter| {
             core.borrow_mut().greeter = Some(greeter);
             refresh(&core);
         });
@@ -2940,6 +2933,34 @@ fn execute(core: &Shared, cmd: Cmd) {
                 }) => open_app(c, &app_id, true),
                 Ok(Invoked::Gtk { .. }) => leave_overview(c),
                 Err(e) => eprintln!("runa-tuna: notification {id}: {e:?}"),
+            }
+            Ok(())
+        }
+        (Cmd::Activate(id), _) => {
+            if c.session.locked {
+                return;
+            }
+            c.messages_changed = true;
+            let used = {
+                let center = c.center.lock().unwrap_or_else(|e| e.into_inner());
+                messages::used(&center, id)
+            };
+            let Some(used) = used else {
+                return;
+            };
+            let _ = c.bus.dismiss_banner(id as u32, DISMISSED);
+            {
+                let mut center = c.center.lock().unwrap_or_else(|e| e.into_inner());
+                for other in &used.others {
+                    let _ = c.bus.dismiss_banner(*other as u32, DISMISSED);
+                    center.remove(*other);
+                }
+                if !used.resident {
+                    center.remove(id);
+                }
+            }
+            if let Some(app) = used.app {
+                open_app(c, &app, true);
             }
             Ok(())
         }
