@@ -447,7 +447,8 @@ provenance; take current state from the living documents above.
 - [soak/2026-10-31-24h/](soak/2026-10-31-24h/README.md) — the first 24-hour
   endurance soak.
 - [marlin/](marlin/) — dated evidence bundles from Marlin VM runs (journeys,
-  settings, privacy, RDP, polkit, published-image diagnosis).
+  settings, privacy, RDP, polkit, published-image diagnosis, the 2026-12-28
+  smart-card image probe record).
 - [variants/2026-10-31/](variants/2026-10-31/) — variant qualification
   matrices and receipts.
 - [gnome-parity/](gnome-parity/) — paired GNOME 51 frames behind
