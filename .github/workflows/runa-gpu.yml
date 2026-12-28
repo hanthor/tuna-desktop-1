@@ -342,6 +342,13 @@ jobs:
           mkdir -p session-report; s=0
           runa/scrolling bin bin/runa-tuna >session-report/scrolling.log 2>&1 || s=$?
           cat session-report/scrolling.log; exit "$s"
+      - name: The screenshot tool's windows
+        if: '!cancelled()'
+        env: *programs
+        run: |
+          mkdir -p session-report; s=0
+          runa/screenshot-windows bin bin/runa-tuna >session-report/screenshot-windows.log 2>&1 || s=$?
+          cat session-report/screenshot-windows.log; exit "$s"
       - name: The tours of the desktop and its layouts
         if: '!cancelled()'
         env: *programs

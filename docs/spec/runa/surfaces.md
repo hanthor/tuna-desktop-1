@@ -79,6 +79,9 @@ and the size of pictures, which it decodes there too.
 The compositor takes all pictures. The tool uses its `ScreenshotOutputs` and `ScreenshotWindows`,
 which answer the supervised shell only and not while the screen is locked; Runa takes their files
 away as it reads them. `disable-save-to-disk` is read for each picture.
+`runa/screenshot-windows` checks that Window mode lists the open windows in both layouts.
+A compositor that answers a reply of another shape than `a(tsbiiiiss)` leaves it empty, so Runa and
+the compositor must come from the same commit.
 
 Show Pointer (P) puts the pointer into the frozen screen, and so into a picture of an area or a
 monitor, where it was when the tool opened. It is off at first and stays as it was left until the
