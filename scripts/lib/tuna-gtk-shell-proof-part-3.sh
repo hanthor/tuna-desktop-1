@@ -3832,6 +3832,21 @@ tour_start
 tour_step 1 "Open a window"
 xdotool key super+shift+t
 tour_gone "Super+Shift+T" "$tour_count"
+xdotool key Super_L
+cstate '.overview_open' "overview for the tour search" ||
+    fail G-TOUR-SEARCH "the overview did not open"
+xdotool type --delay 40 "scrolling tour"
+a11y_until "$ARTIFACTS/a11y-tour-search.json" \
+    'any(.[]; .showing and .name == "Scrolling Tour") and all(.[]; (.showing and .name == "Mosaic Tour") | not)' ||
+    fail G-TOUR-SEARCH "typing scrolling tour in the overview did not list the Scrolling Tour alone"
+scrot -o "$ARTIFACTS/24o-tour-search.png" >/dev/null
+xdotool key Return
+tour_started "the overview search"
+tour_step 1 "Open a window"
+"$PY" "$ROOT/scripts/lib/tuna-a11y-dump.py" tuna-shell-gtk "$ARTIFACTS/a11y-scroll-tour.json" 20 --press "Skip the Scrolling Tour" ||
+    fail G-TOUR-SEARCH "could not press Skip"
+tour_gone "Skip after the overview search" "$tour_count"
+pass G-TOUR-SEARCH "typing scrolling tour in the overview lists the Scrolling Tour, and Return on it turns Scrolling on and shows the tour's card; Skip puts the layout back"
 # From the shortcuts overlay, by keyboard alone: Shift+Tab goes from the
 # search entry round to the footer's button.
 tour_from_overlay() {

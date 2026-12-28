@@ -4849,7 +4849,13 @@ fn build(app: &adw::Application) {
     });
     if layout_tour.available() {
         let layout_tour = layout_tour.clone();
-        shortcuts_overlay.set_tour(move |layout| layout_tour.start(layout));
+        shortcuts_overlay.set_tour({
+            let layout_tour = layout_tour.clone();
+            move |layout| layout_tour.start(layout)
+        });
+        overview_ui
+            .borrow()
+            .attach_tours(move |layout| layout_tour.start(layout));
     }
 
     // GNOME's on-screen keyboard (#349): typed through the compositor,
