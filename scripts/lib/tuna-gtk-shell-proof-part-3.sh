@@ -3504,14 +3504,14 @@ scroll_order_cols_before="$(column_order)"
 # window-id order.
 SCROLL_ORDER_PIDS=""
 for order_n in 1 2; do
-    WAYLAND_DISPLAY="$SOCKET_NAME" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" "Overview Order $order_n" '#2ec27e' >"$ARTIFACTS/scroll-overview-order-$order_n.log" 2>&1 &
+    WAYLAND_DISPLAY="$SOCKET_NAME" TUNA_TEST_APP_ID="tuna-test-overview-order-$order_n" "$PY" "$ROOT/scripts/lib/tuna-test-window.py" "Overview Order $order_n" '#2ec27e' >"$ARTIFACTS/scroll-overview-order-$order_n.log" 2>&1 &
     SCROLL_ORDER_PIDS="$SCROLL_ORDER_PIDS $!"
     cstate "(.windows | length) == $((scroll_order_count + order_n)) and .focused_app_id == \"tuna-test-overview-order-$order_n\"" "overview order column $order_n" ||
         fail G-SCROLL-OVERVIEW-ORDER "column $order_n for the overview order check did not map"
 done
 order_moved="$(jq .focused "$CSTATE")"
 xdotool key super+ctrl+Home
-cstate ".focused == $order_moved and ${COLUMN_ORDER}[0] == $order_moved" "overview order column moved first" ||
+cstate ".focused == $order_moved and ${COLUMN_ORDER}[0] == $order_moved and (.strip_animating | not)" "overview order column moved first" ||
     fail G-SCROLL-OVERVIEW-ORDER "Super+Ctrl+Home did not move column $order_moved to the first place"
 # The strip's order on the active workspace, and the previews' reading
 # order (rows by their bottom edge, which GNOME's spread aligns across
