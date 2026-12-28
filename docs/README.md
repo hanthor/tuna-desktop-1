@@ -364,6 +364,10 @@ format. Architecture decisions are recorded there, not in other documents.
   portal, and frames over the paired connection. Accepted on the maintainer's
   behalf; steps 1 to 3, 4a, 4b-i, 4b-ii, 5, 6a, 6b and 6c are built.
   The granted screen is sent to the paired helper, whose app shows it.
+- [0032](adr/0032-live-compositor-replacement.md) — live `tuna-compositor`
+  replacement without dropping clients: compares `exec` fd handoff + state
+  serialisation, `tuna-session` socket holding, and no live replacement
+  (recommended). Proposed; no code changes.
 - [0031](adr/0031-kms-overlay-planes.md) — KMS overlay planes for
   non-fullscreen clients extend the `GbmBufferedSurface` path, not
   `DrmCompositor`. Accepted for the first slice; the commit is not built.
