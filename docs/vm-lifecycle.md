@@ -31,14 +31,16 @@ which gdm-wayland-session imports from the user manager; the per-login Orca
 test secret comes from a user environment generator.
 The ordinary CLI profile is `--profile lifecycle` (the default); its matrix
 member is the `marlin-vm` artifact.
-On that leg alone the fixture image gets one more layer,
-`packaging/marlin/vm-lane/Containerfile.lifecycle`, which writes
-`TUNA_HW_CURSOR=1` (#1931, ADR 0015) to the session's `environment.d`, so the
-compositor moves the hardware cursor on its `tuna-input` thread. Each of the
-leg's own boots (not the integration leg's `--app-integration` boot, which
-gates its flag through `app-hw-cursor`) then fails V-DISPLAY-MANAGER unless
-that thread exists and no cursor-plane call was refused (`hw-cursor.json`). No
-cursor plane has to be in use.
+On the lifecycle leg the fixture image gets one more layer,
+`packaging/marlin/vm-lane/Containerfile.lifecycle`, which appends
+`TUNA_HW_CURSOR=1` (#1931, ADR 0015) to `/usr/share/tuna-vm/environment.conf`
+(the integration, autotz, colour, explicit-sync, and `tuna-reference` legs add
+the same flag in their own layers), so the compositor moves the hardware cursor
+on its `tuna-input` thread. Each of the lifecycle leg's own boots (not the
+integration leg's `--app-integration` boot, which gates its flag through
+`app-hw-cursor`) then fails V-DISPLAY-MANAGER unless that thread exists and no
+cursor-plane call was refused (`hw-cursor.json`). No cursor plane has to be in
+use.
 
 The lifecycle leg drives the image's own Arch Orca 51 through every
 V-ORCA-* gate the parity ledger cites. The fixture layer refuses to build
@@ -490,6 +492,15 @@ There is no dispatch, secret or repository-variable waiver.
 The leg never reuses a retained native product: that capsule's receipt binds
 only the lifecycle members, so this image is always built fresh from the
 same run's package and checkout.
+
+On the current-build leg, `packaging/marlin/vm-lane/Containerfile.autotz`
+appends `TUNA_HW_CURSOR=1` (#1931, ADR 0015) to
+`/usr/share/tuna-vm/environment.conf` for `matrix.profile == autotz`, so the
+compositor moves the hardware cursor on its `tuna-input` thread. After the
+session ownership probe on `--profile autotz` (not `--published` and not the
+non-gating `--settings-probe` boot), `scripts/tuna-vm-lane` requires the flag,
+that thread, and no refused cursor-plane call (`hw-cursor.json`), failing
+`V-DISPLAY-MANAGER` otherwise. No cursor plane has to be in use.
 
 The final immutable image receipt binds the exact executing source commit,
 original package hash and original installed ELF hashes, lifecycle helper,
