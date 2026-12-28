@@ -475,11 +475,10 @@ The GTK shell's own files say when (`runa/src/notify.rs` stands in for its `noti
 - A network with a login page. A click opens GNOME's portal helper, where that is installed.
 - A drive that was mounted, with the apps for what is on it. An encrypted one [asks for its
   password](prompts.md) first.
-- The welcome, once for a user who isn't root and not on a live medium. It offers the whole
-  [tour](#tours), online accounts and setting up an AI agent, each where it is there
-  (`welcome_offers.rs`). Choosing one sets the dialog aside in a window (`runa/src/welcome.rs`),
-  which the tour takes away until it ends. An agent whose app is still to be installed is offered
-  once, when it comes. `runa/welcome` checks this.
+- The welcome, once for a user who isn't root and not on a live medium. It offers the
+  [tour](#tours) (`welcome_offers.rs`), which takes the dialog away until it ends and returns it as
+  a window (`runa/src/welcome.rs`). Online accounts and AI agent setup are GNOME Initial Setup's.
+  `runa/welcome` checks this.
 
 What is louder than 100 % is turned down when the shell starts and when the user doesn't allow it
 any more, and stays muted if it was.

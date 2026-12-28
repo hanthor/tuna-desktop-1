@@ -2613,29 +2613,12 @@ fn execute(core: &Shared, cmd: Cmd) {
     }
     if let Cmd::Welcomed(id, offer) = cmd {
         let greeter = core.borrow().greeter.clone();
-        let was_modal = core
-            .borrow()
-            .session
-            .welcome
-            .as_ref()
-            .is_some_and(|w| w.modal);
-        let Some(offer) = greeter.and_then(|g| g.choose(id, offer)) else {
+        let Some(Offer::Tour) = greeter.and_then(|g| g.choose(id, offer)) else {
             return;
         };
         execute(core, Cmd::CloseOverview);
-        match offer {
-            Offer::Tour => {
-                let whole = layout_guide::Answer::Take(Layout::Windowed);
-                execute(core, Cmd::LayoutTour(whole));
-            }
-            // It comes up over the window that the dialog becomes first.
-            _ if was_modal => {
-                let wait = adw::shell::time(adw::shell::FADE) + 0.25;
-                let open = move || offer.open();
-                glib::timeout_add_local_once(Duration::from_secs_f32(wait), open);
-            }
-            _ => offer.open(),
-        }
+        let whole = layout_guide::Answer::Take(Layout::Windowed);
+        execute(core, Cmd::LayoutTour(whole));
         return;
     }
     if let Cmd::LayoutTour(answer) = cmd {
