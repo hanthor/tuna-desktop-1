@@ -12,8 +12,12 @@
 //! Nothing calls it from the render path yet: the commit of the placed
 //! framebuffers follows in a later slice.
 
-// The render path does not use this yet.
-#![allow(dead_code)]
+// Until then only the tests call it. `expect` fails the build once the render
+// path does, so that this line is removed with the slice that wires it.
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the render path does not call it yet")
+)]
 
 use std::ffi::OsStr;
 
@@ -24,7 +28,7 @@ use super::direct_scanout::{frame_blocker, scannable, Conditions, Fallback};
 use crate::native_repaint::FrameSignature;
 
 /// Set to `1` to offer client buffers to the KMS overlay planes.
-pub(crate) const ENV: &str = "TUNA_OVERLAY_PLANES";
+pub const ENV: &str = "TUNA_OVERLAY_PLANES";
 
 /// Whether [`ENV`]'s value turns overlay planes on: only exactly `1`.
 pub(crate) fn enabled(value: Option<&OsStr>) -> bool {
@@ -68,6 +72,13 @@ pub(crate) enum Reason {
     /// Every plane that reads its format is taken, or lies below a plane
     /// that a nearer element has, or the CRTC has no overlay plane.
     NoFreePlane,
+    /// The CRTC has overlay planes, but none lists the buffer's format and
+    /// modifier. The kernel was not asked.
+    NoPlaneReadsFormat,
+    /// The element reaches outside the output, which a plane cannot show
+    /// (its CRTC position would be negative or past the mode). The kernel
+    /// was not asked.
+    OffOutput,
     /// A composited element in front of it overlaps it, and the primary
     /// plane lies beneath every overlay.
     Covered,
@@ -105,7 +116,10 @@ fn eligible(candidate: &Candidate) -> Result<Dmabuf, Fallback> {
 
 /// Give the elements of `candidates` (front to back) planes out of `planes`
 /// (lowest first), as far as the frame and `accepts`, the kernel's atomic
-/// test of one element on one plane, allow.
+/// test, allow. `accepts` is given the element, the plane it is offered and
+/// the placements made so far, because the kernel's limits on bandwidth,
+/// scalers and `zpos` are joint: the test has to cover the primary plane and
+/// every overlay already chosen, not the element alone.
 ///
 /// Every overlay lies above the primary plane, so an element may only leave
 /// the composite if no composited element in front of it overlaps it, and a
@@ -115,7 +129,7 @@ pub(crate) fn assign(
     signature: &FrameSignature,
     planes: &[Plane],
     candidates: &[Candidate],
-    mut accepts: impl FnMut(&Candidate, &Plane) -> bool,
+    mut accepts: impl FnMut(&Candidate, &Plane, &[Placement]) -> bool,
 ) -> Assignment {
     let mut out = Assignment::default();
     if let Some(blocker) = frame_blocker(conditions, signature) {
@@ -128,7 +142,17 @@ pub(crate) fn assign(
     let mut ceiling = planes.len();
     let mut composited_above: Vec<Rectangle<i32, Physical>> = Vec::new();
     for (element, candidate) in candidates.iter().enumerate() {
-        let placed = place(candidate, planes, ceiling, &composited_above, &mut accepts);
+        let placed = place(
+            candidate,
+            signature,
+            planes,
+            ceiling,
+            &Placed {
+                above: &composited_above,
+                placements: &out.placed,
+            },
+            &mut accepts,
+        );
         match placed {
             Ok(index) => {
                 ceiling = index;
@@ -146,25 +170,37 @@ pub(crate) fn assign(
     out
 }
 
+/// What the elements in front of the one being placed have come to.
+struct Placed<'a> {
+    /// The geometry of every composited element so far.
+    above: &'a [Rectangle<i32, Physical>],
+    placements: &'a [Placement],
+}
+
 /// The index in `planes` of the highest plane below `ceiling` that takes
 /// `candidate`.
 fn place(
     candidate: &Candidate,
+    signature: &FrameSignature,
     planes: &[Plane],
     ceiling: usize,
-    composited_above: &[Rectangle<i32, Physical>],
-    accepts: &mut impl FnMut(&Candidate, &Plane) -> bool,
+    placed: &Placed<'_>,
+    accepts: &mut impl FnMut(&Candidate, &Plane, &[Placement]) -> bool,
 ) -> Result<usize, Reason> {
     let dmabuf = eligible(candidate).map_err(Reason::Fallback)?;
-    if composited_above
+    if !Rectangle::from_size(signature.size.into()).contains_rect(candidate.geometry) {
+        return Err(Reason::OffOutput);
+    }
+    if placed
+        .above
         .iter()
         .any(|above| above.overlaps(candidate.geometry))
     {
         return Err(Reason::Covered);
     }
     let reads = |plane: &Plane| plane.formats.contains(&dmabuf.format);
-    if !planes.iter().any(reads) && !planes.is_empty() {
-        return Err(Reason::Fallback(Fallback::Refused));
+    if !planes.is_empty() && !planes.iter().any(reads) {
+        return Err(Reason::NoPlaneReadsFormat);
     }
     if !planes[..ceiling].iter().any(reads) {
         return Err(Reason::NoFreePlane);
@@ -174,7 +210,7 @@ fn place(
         .enumerate()
         .rev()
         .filter(|(_, plane)| reads(plane))
-        .find(|(_, plane)| accepts(candidate, plane))
+        .find(|(_, plane)| accepts(candidate, plane, placed.placements))
         .map(|(index, _)| index)
         .ok_or(Reason::Fallback(Fallback::Refused))
 }
@@ -238,7 +274,7 @@ mod tests {
     }
 
     fn run(planes: &[Plane], candidates: &[Candidate]) -> Assignment {
-        assign(LIT, &signature(), planes, candidates, |_, _| true)
+        assign(LIT, &signature(), planes, candidates, |_, _, _| true)
     }
 
     #[test]
@@ -308,13 +344,99 @@ mod tests {
             modifier: Modifier::Linear,
         };
         let found = run(&[plane(10, &[xrgb])], &[window(0, 300, 200)]);
-        assert_eq!(found.composited, [(0, Reason::Fallback(Fallback::Refused))]);
+        assert_eq!(found.composited, [(0, Reason::NoPlaneReadsFormat)]);
         // A plane that does is found below one that does not.
         let found = run(
             &[plane(10, &[ARGB]), plane(11, &[xrgb])],
             &[window(0, 300, 200)],
         );
         assert_eq!(found.placed[0].plane, 10);
+    }
+
+    #[test]
+    fn a_nearer_element_on_a_lower_plane_leaves_the_farther_one_composited() {
+        let xrgb = Format {
+            code: Fourcc::Xrgb8888,
+            modifier: Modifier::Linear,
+        };
+        // Plane 11 is free but does not read the format, and lies above the
+        // plane the nearer window took: the farther window may not use it.
+        let planes = [plane(10, &[ARGB]), plane(11, &[xrgb])];
+        let found = run(&planes, &[window(0, 300, 200), window(400, 300, 200)]);
+        assert_eq!(
+            found.placed,
+            [Placement {
+                element: 0,
+                plane: 10
+            }]
+        );
+        assert_eq!(found.composited, [(1, Reason::NoFreePlane)]);
+    }
+
+    #[test]
+    fn an_element_reaching_outside_the_output_stays_composited() {
+        let planes = [plane(10, &[ARGB])];
+        let mut asked = 0;
+        for x in [-100, 1280 - 299, 1280] {
+            let found = assign(
+                LIT,
+                &signature(),
+                &planes,
+                &[window(x, 300, 200)],
+                |_, _, _| {
+                    asked += 1;
+                    true
+                },
+            );
+            assert!(found.placed.is_empty(), "{x}");
+            assert_eq!(found.composited, [(0, Reason::OffOutput)], "{x}");
+        }
+        let mut tall = window(0, 300, 200);
+        tall.geometry.loc.y = 700;
+        let found = run(&planes, &[tall]);
+        assert_eq!(found.composited, [(0, Reason::OffOutput)]);
+        assert_eq!(asked, 0);
+        // Flush against both edges is inside.
+        let found = run(&planes, &[window(1280 - 300, 300, 200)]);
+        assert_eq!(found.placed.len(), 1);
+    }
+
+    #[test]
+    fn the_kernel_is_asked_with_the_placements_made_before() {
+        let planes = [plane(10, &[ARGB]), plane(11, &[ARGB]), plane(12, &[ARGB])];
+        let candidates = [window(0, 300, 200), window(400, 300, 200)];
+        let mut seen = Vec::new();
+        let found = assign(
+            LIT,
+            &signature(),
+            &planes,
+            &candidates,
+            |candidate, plane, placed| {
+                seen.push((candidate.geometry.loc.x, plane.id, placed.len()));
+                true
+            },
+        );
+        assert_eq!(found.placed.len(), 2);
+        assert_eq!(seen, [(0, 12, 0), (400, 11, 1)]);
+    }
+
+    #[test]
+    fn what_passes_alone_but_not_with_the_placements_before_is_composited() {
+        // A joint limit: the kernel takes one overlay, as a single scaler or
+        // a bandwidth budget would allow, however many planes are offered.
+        let planes = [plane(10, &[ARGB]), plane(11, &[ARGB])];
+        let candidates = [window(0, 300, 200), window(400, 300, 200)];
+        let found = assign(LIT, &signature(), &planes, &candidates, |_, _, placed| {
+            placed.is_empty()
+        });
+        assert_eq!(
+            found.placed,
+            [Placement {
+                element: 0,
+                plane: 11
+            }]
+        );
+        assert_eq!(found.composited, [(1, Reason::Fallback(Fallback::Refused))]);
     }
 
     #[test]
@@ -325,7 +447,7 @@ mod tests {
             &signature(),
             &planes,
             &[window(0, 300, 200)],
-            |_, _| false,
+            |_, _, _| false,
         );
         assert!(refused.placed.is_empty());
         assert_eq!(
@@ -337,7 +459,7 @@ mod tests {
             &signature(),
             &planes,
             &[window(0, 300, 200)],
-            |_, plane| plane.id == 10,
+            |_, plane, _| plane.id == 10,
         );
         assert_eq!(lower.placed[0].plane, 10);
     }
@@ -416,7 +538,7 @@ mod tests {
         ];
         for (conditions, signature, reason) in cases {
             // The test says yes to anything: the frame decides.
-            let found = assign(conditions, &signature, &planes, &candidates, |_, _| true);
+            let found = assign(conditions, &signature, &planes, &candidates, |_, _, _| true);
             assert!(found.placed.is_empty(), "{reason:?}");
             assert_eq!(
                 found.composited,
@@ -431,7 +553,7 @@ mod tests {
         let mut shm = window(0, 300, 200);
         shm.dmabuf = None;
         let mut asked = 0;
-        assign(LIT, &signature(), &planes, &[shm], |_, _| {
+        assign(LIT, &signature(), &planes, &[shm], |_, _, _| {
             asked += 1;
             true
         });

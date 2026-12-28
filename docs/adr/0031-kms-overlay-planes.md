@@ -41,8 +41,14 @@ default.
   `direct_scanout::plan`: unlit CRTC, lock screen, magnifier, HDR composition,
   tint, blanking and rotation. An element is also kept in the composite when it
   is colour managed, has no whole dmabuf, is cropped, scaled, upside down, of an
-  unnamed or YUV layout, covered by a composited element in front of it, left
-  without a plane, or turned down by the atomic test.
+  unnamed or YUV layout, reaches outside the output, is covered by a composited
+  element in front of it, is in a layout no overlay plane lists, is left
+  without a plane, or is turned down by the atomic test. Each has its own
+  reason in the result, so that a later state-file report can name it.
+- The atomic test has the last word, on the whole placement and not on one
+  element: `assign` hands its callback the placements made so far, because
+  bandwidth, scaler and `zpos` limits are joint. An element the test turns
+  down with those placements stays composited.
 - Order: the primary plane lies beneath every
   overlay, so an element leaves the composite only when no composited element in
   front of it overlaps it, and a nearer element takes a higher plane.
