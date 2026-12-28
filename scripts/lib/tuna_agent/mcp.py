@@ -31,11 +31,22 @@ def tool(name, text, call, required=(), read_only=False, /, **properties):
                             "required": list(required), "additionalProperties": False}}
 
 
-def start(server, width=1280, height=800, scale=1.0, bin_dir=None):
+def start(server, width=1280, height=800, scale=1.0, bin_dir=None, shell="gtk"):
     if not (320 <= width <= 7680 and 240 <= height <= 4320):
         raise AgentError("the screen must be between 320x240 and 7680x4320")
-    server.desktop = Desktop(Session.start(server.name, (width, height), bin_dir, scale))
-    return f"session {server.name} is ready, files in {server.desktop.session.dir}"
+    server.desktop = Desktop(Session.start(server.name, (width, height), bin_dir, scale, shell=shell))
+    return f"session {server.name} ({shell}) is ready, files in {server.desktop.session.dir}"
+
+
+def sessions(server):
+    return json.dumps([{"name": s.record["name"], "shell": s.shell, "size": list(s.size),
+                        "uptime_seconds": round(s.uptime()), "dir": str(s.dir)}
+                       for s in Session.names()], indent=1)
+
+
+def attach_env(server):
+    session = server.attached().session
+    return json.dumps({**session.attach_env(), "TUNA_AGENT_SESSION": session.record["name"]}, indent=1)
 
 
 def stop(server):
@@ -63,7 +74,12 @@ def act(method):
 ARGV = {"type": "array", "items": STR, "minItems": 1}
 TOOLS = [
     tool("start", "Start the isolated desktop (about 3 s).", start,
-         width=INT, height=INT, scale=NUM, bin_dir=STR),
+         width=INT, height=INT, scale=NUM, bin_dir=STR,
+         shell={"type": "string", "enum": ["gtk", "runa"],
+                "description": "gtk: tuna-shell-gtk; runa: runa-tuna"}),
+    tool("list", "Running sessions with shell, size and uptime.", sessions, (), True),
+    tool("env", "The environment variables that attach another tool to this session.",
+         attach_env, (), True),
     tool("stop", "Stop the desktop and every app in it.", stop),
     tool("open", "Start an app by command, e.g. [\"gnome-calculator\"], and wait for its window.",
          lambda server, argv: server.attached().open(*argv), ["argv"], argv=ARGV),

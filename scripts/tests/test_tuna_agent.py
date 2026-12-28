@@ -16,9 +16,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lib"))
-from tuna_agent import AgentError, Desktop, Session, mcp  # noqa: E402
+from tuna_agent import AgentError, Desktop, Session, mcp, remote  # noqa: E402
 from tuna_agent.a11y import Node, Tree  # noqa: E402
-from tuna_agent.session import process_start  # noqa: E402
+from tuna_agent.session import find_shell, process_start  # noqa: E402
 
 
 def node(parent, role, name="", extents=None, states=("showing", "visible", "sensitive"), path=None):
@@ -202,6 +202,53 @@ class Reading(unittest.TestCase):
         self.assertEqual(found["System"].app.name, "shell")
 
 
+class Reach(unittest.TestCase):
+    def test_runa_is_found_beside_the_compositor_or_reported_missing(self):
+        with tempfile.TemporaryDirectory() as empty, \
+                mock.patch.dict(os.environ, {"RUNA_TARGET_DIR": empty, "PATH": empty}):
+            with self.assertRaisesRegex(AgentError, "runa-tuna was not found"):
+                find_shell("runa", Path(empty))
+            (Path(empty) / "runa-tuna").touch()
+            self.assertEqual(find_shell("runa", Path(empty)), Path(empty).resolve() / "runa-tuna")
+            self.assertEqual(find_shell("gtk", Path(empty)), Path(empty) / "tuna-shell-gtk")
+            with self.assertRaisesRegex(AgentError, "unknown shell"):
+                find_shell("kde", Path(empty))
+
+    def test_the_host_option_is_stripped_and_the_command_quoted_for_the_remote(self):
+        argv = ["click", "--host", "me@box", "button:Save As", "--host=x"]
+        self.assertEqual(remote.without_host(argv), ["click", "button:Save As"])
+        with mock.patch.dict(os.environ, {"TUNA_AGENT_REMOTE_ROOT": "/r", "TUNA_AGENT_REMOTE_PREFIX":
+                                          "distrobox enter box --"}):
+            self.assertEqual(remote.remote_command(["click", "button:Save As"]),
+                             "exec distrobox enter box -- env -u TUNA_AGENT_HOST "
+                             "/r/scripts/tuna-agent click 'button:Save As'")
+
+    def test_the_environment_names_the_default_host(self):
+        with mock.patch.dict(os.environ, {"TUNA_AGENT_HOST": "me@box"}):
+            self.assertEqual(remote.host_from(None), "me@box")
+            self.assertEqual(remote.host_from("you@there"), "you@there")
+
+    def test_a_remote_screenshot_is_copied_back(self):
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            shim = work / "bin" / "ssh"
+            shim.parent.mkdir()
+            shim.write_text('#!/bin/sh\nfor last; do :; done\neval "$last"\n')
+            shim.chmod(0o755)
+            tool = work / "root" / "scripts" / "tuna-agent"
+            tool.parent.mkdir(parents=True)
+            tool.write_text(f'#!/bin/sh\necho PNG > {work}/remote.png\necho {work}/remote.png\n')
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=f"{shim.parent}:{os.environ['PATH']}",
+                       TUNA_AGENT_REMOTE_ROOT=str(work / "root"))
+            done = subprocess.run([str(ROOT / "scripts/tuna-agent"), "screenshot",
+                                   str(work / "here.png"), "--host", "me@box"],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((work / "here.png").read_text(), "PNG\n")
+            self.assertEqual(done.stdout.strip(), str(work / "here.png"))
+
+
 class Sessions(unittest.TestCase):
     def test_an_exited_child_nobody_reaped_counts_as_gone(self):
         child = subprocess.Popen(["true"])
@@ -235,6 +282,12 @@ class Server(unittest.TestCase):
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
             self.assertIs(schema["additionalProperties"], False)
             self.assertNotIn("call", listed)
+
+    def test_sessions_are_listed_and_attachable_over_mcp(self):
+        names = {t["name"] for t in mcp.TOOLS}
+        self.assertLessEqual({"desktop_list", "desktop_env"}, names)
+        start = next(t for t in mcp.TOOLS if t["name"] == "desktop_start")
+        self.assertEqual(start["inputSchema"]["properties"]["shell"]["enum"], ["gtk", "runa"])
 
     def test_every_action_accepts_the_arguments_its_schema_offers(self):
         import inspect

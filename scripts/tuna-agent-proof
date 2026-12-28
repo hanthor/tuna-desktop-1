@@ -14,6 +14,9 @@ assertions.txt ("<ID> pass|fail <description>"), screenshots and logs:
   G-AGENT-MCP-LIVE  tuna-mcp's set_setting changes the running shell, and
                     the undo it returns puts it back
   G-AGENT-MCP-UI    the tuna-agent MCP server reads and clicks the session
+  G-AGENT-REACH     a second named session is listed with its shell, size and
+                    uptime and prints its attach environment, and --host runs
+                    a command and brings a screenshot back through ssh
   G-AGENT-CLEAN     nothing crashed or logged a critical, and stopping the
                     session leaves none of its processes
 
@@ -133,6 +136,36 @@ class Proof:
             raise AgentError(f"unexpected answers: {tree[:300]} / {clicked}")
         self.expect("the window to close", lambda: not self.desktop.windows())
 
+    def reach(self):
+        agent = [str(ROOT / "scripts/tuna-agent")]
+        shim = self.artifacts / "bin"
+        shim.mkdir(exist_ok=True)
+        (shim / "ssh").write_text('#!/bin/sh\nfor last; do :; done\neval "$last"\n')
+        (shim / "ssh").chmod(0o755)
+        env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}", TUNA_AGENT_REMOTE_ROOT=str(ROOT))
+
+        def tool(*args):
+            done = subprocess.run(agent + list(args), env=env, capture_output=True, text=True,
+                                  timeout=90)
+            if done.returncode:
+                raise AgentError(f"tuna-agent {' '.join(args)}: {done.stderr[-400:]}")
+            return done.stdout
+
+        tool("start", "--name", "pool", "--shell", "gtk", "--size", "800x600",
+             "--bin-dir", self.desktop.session.record["bin_dir"])
+        try:
+            rows = {line.split("\t")[0]: line.split("\t") for line in tool("list").splitlines()}
+            if rows.get("pool", [None] * 3)[1:3] != ["gtk", "800x600"] or "proof" not in rows:
+                raise AgentError(f"list shows {rows}")
+            if "export WAYLAND_DISPLAY=tuna-agent-pool" not in tool("env", "--name", "pool"):
+                raise AgentError("env lacks the session's Wayland display")
+            shot = tool("screenshot", str(self.artifacts / "05-remote.png"),
+                        "--name", "pool", "--host", "proof@localhost").strip()
+            if not Path(shot).read_bytes().startswith(b"\x89PNG"):
+                raise AgentError("the copied screenshot is not a PNG")
+        finally:
+            tool("stop", "--name", "pool")
+
     def clean(self):
         session = self.desktop.session
         problems = self.desktop.logs(problems=True)
@@ -154,6 +187,8 @@ STEPS = (
     ("G-AGENT-APP", Proof.app, "The search entry is filled and read back, and an application's "
      "switch is clicked by name and its setting follows"),
     ("G-AGENT-MCP-UI", Proof.server, "The tuna-agent MCP server reads and clicks the session"),
+    ("G-AGENT-REACH", Proof.reach, "A second named session is listed and attachable, and --host "
+     "brings a screenshot back over ssh"),
     ("G-AGENT-CLEAN", Proof.clean, "No crash or critical was logged and stopping leaves no process"),
 )
 
