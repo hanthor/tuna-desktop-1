@@ -2878,7 +2878,14 @@ mod tests {
             ("niri", three, off, Some(three), None, three),
             ("niri", four, off, Some(four), None, three),
             ("niri", off, off, None, None, three),
-            ("gnome", four, four, None, Some("sideways with three"), three),
+            (
+                "gnome",
+                four,
+                four,
+                None,
+                Some("sideways with three"),
+                three,
+            ),
         ] {
             settings.set_string("touchpad-swipe", mode).unwrap();
             settings.set_string("strip-swipe-fingers", strip).unwrap();

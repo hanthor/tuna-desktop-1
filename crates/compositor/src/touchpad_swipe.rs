@@ -379,7 +379,11 @@ mod tests {
                 [Strip, Ignored, Ignored],
                 [Workspaces, Gnome, Gnome],
             ),
-            ("four", [Ignored, Strip, Ignored], [Gnome, Workspaces, Gnome]),
+            (
+                "four",
+                [Ignored, Strip, Ignored],
+                [Gnome, Workspaces, Gnome],
+            ),
             ("disabled", IGNORED, NONE),
         ] {
             for (place, sideways, vertical) in [
