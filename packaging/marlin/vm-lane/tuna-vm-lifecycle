@@ -902,7 +902,7 @@ SSSD_CONFIG = pathlib.Path("/etc/sssd")
 # smart-card unlock leg on pinned marlin:tuna-testing; smartcard-unlock-stop
 # removes what start created and stops sssd cleanly.
 SSSD_UNLOCK_STATE = pathlib.Path("/run/tuna-vm-smartcard-unlock.json")
-SSSD_UNLOCK_CONF = SSSD_CONFIG / "conf.d/90-tuna-vm-smartcard.conf"
+SSSD_UNLOCK_CONF = SSSD_CONFIG / "sssd.conf"
 SSSD_CA_DB = SSSD_CONFIG / "pki/sssd_auth_ca_db.pem"
 TUNA_VM_DIR = pathlib.Path("/usr/share/tuna-vm")
 # V-LOCK-KEYRING (#366): the login keyring as the installed gdm-password
@@ -1816,7 +1816,8 @@ def smartcard_unlock_start(ca_b64):
         raise RuntimeError(f"smart-card PAM modules missing: {missing}")
     if "pam_sss.so" not in pam_text or "require_cert_auth" not in pam_text:
         raise RuntimeError(f"{service} does not run pam_sss.so require_cert_auth")
-    if SSSD_UNLOCK_STATE.exists() or SSSD_UNLOCK_CONF.exists() or SSSD_CA_DB.exists():
+    if (SSSD_UNLOCK_STATE.exists() or SSSD_UNLOCK_CONF.exists()
+            or any(SSSD_CONFIG.glob("conf.d/*.conf")) or SSSD_CA_DB.exists()):
         raise RuntimeError("smart-card unlock sssd state already exists")
     pcscd_enabled = call("systemctl", "is-enabled", "pcscd.socket", check=False) == "enabled"
     pcscd_active = call("systemctl", "is-active", "pcscd.socket", check=False) == "active"
@@ -1849,9 +1850,14 @@ def smartcard_unlock_start(ca_b64):
         "proxy_lib_name = files\n"
         "auth_provider = proxy\n"
         "proxy_pam_target = sssd-shadowutils\n"
-        "proxy_fast_alias = True\n\n"
+        "proxy_fast_alias = True\n"
+        "local_auth_policy = enable:smartcard\n\n"
+        # For proxy/files local accounts, certmap_local_check expects the
+        # expanded maprule in (...) as the local username rather than an LDAP
+        # attribute filter, so pin both EKU and CN=tuna-test and map CN.
         "[certmap/shadowutils/tuna-test]\n"
-        "matchrule = KRB5:<EKU>clientAuth\n"
+        "matchrule = KRB5:&&<EKU>clientAuth<SUBJECT>^CN=tuna-test$\n"
+        "maprule = LDAPU1:({subject_dn_component.CN})\n"
         "domains = shadowutils\n"
     )
     os.chmod(SSSD_UNLOCK_CONF, 0o600)

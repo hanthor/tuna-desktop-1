@@ -28,14 +28,14 @@ GOOD_TRACE = [
     'tuna-compositor: lock conversation {"event": "query", "service": "password", "secret": true, "question": "Password:"}',
     'tuna-compositor: lock conversation {"event": "retired", "service": "password", "authenticated": false, "canceled": true}',
     'tuna-compositor: lock conversation {"event": "begin", "service": "smartcard", "backend": "gdm"}',
-    'tuna-compositor: lock verification backend {"service": "smartcard", "backend": "gdm"}',
+    'tuna-compositor: lock verification backend {"service": "gdm-smartcard", "backend": "gdm"}',
     'tuna-compositor: lock conversation {"event": "query", "service": "smartcard", "secret": true, "question": "PIN for tuna-test:"}',
-    'tuna-shell-gtk: lock auth query service=smartcard question=PIN for tuna-test:',
+    'tuna-shell-gtk: lock auth query service=smartcard step=1 secret=true question=PIN for tuna-test:',
     'tuna-compositor: lock conversation {"event": "info", "service": "smartcard", "text": "Authentication failure"}',
     'tuna-compositor: lock conversation {"event": "retired", "service": "smartcard", "authenticated": false, "canceled": false}',
     'tuna-compositor: lock conversation {"event": "begin", "service": "smartcard", "backend": "gdm"}',
     'tuna-compositor: lock conversation {"event": "query", "service": "smartcard", "secret": true, "question": "PIN for tuna-test:"}',
-    'tuna-shell-gtk: lock auth query service=smartcard question=PIN for tuna-test:',
+    'tuna-shell-gtk: lock auth query service=smartcard step=1 secret=true question=PIN for tuna-test:',
     'tuna-compositor: lock conversation {"event": "retired", "service": "smartcard", "authenticated": true, "canceled": false}',
 ]
 
@@ -170,6 +170,19 @@ class Judgement(unittest.TestCase):
         ok, _ = gate.judge(report)
         self.assertFalse(ok)
 
+    def test_runtime_error_and_malformed_trace_rejected(self):
+        report = good_report()
+        report["error"] = "RuntimeError: lock failed"
+        ok, detail = gate.judge(report)
+        self.assertFalse(ok)
+        self.assertIn("RuntimeError: lock failed", detail)
+
+        report = good_report()
+        report["trace"].append({"kind": "malformed", "service": "gdm-smartcard"})
+        ok, detail = gate.judge(report)
+        self.assertFalse(ok)
+        self.assertIn("malformed", detail)
+
 
 class EmulatedCardCreation(unittest.TestCase):
     def test_creates_three_certs_in_nss_db_with_only_one_client_auth(self):
@@ -217,20 +230,24 @@ class Drive(unittest.TestCase):
 
         def keys(self, *keys):
             self.sent.append(("keys", keys))
-            if keys == ("super_l",):
+            if keys == ("meta_l", "l"):
                 self.drive.locked = True
+            elif keys == ("esc",) and self.drive.locked:
                 self.drive.rows.extend([
                     'tuna-compositor: lock conversation {"event": "begin", "service": "password", "backend": "gdm"}',
                     'tuna-compositor: lock conversation {"event": "query", "service": "password", "secret": true, "question": "Password:"}',
                 ])
             elif keys == ("spc",) and sum(1 for k in self.sent if k == ("keys", ("spc",))) == 2:
+                tabs = sum(1 for k in self.sent if k == ("keys", ("tab",)))
+                if tabs != 4:
+                    return
                 self.drive.rows.extend([
                     "tuna-shell-gtk: lock auth select service=smartcard",
                     'tuna-compositor: lock conversation {"event": "retired", "service": "password", "authenticated": false, "canceled": true}',
                     'tuna-compositor: lock conversation {"event": "begin", "service": "smartcard", "backend": "gdm"}',
-                    'tuna-compositor: lock verification backend {"service": "smartcard", "backend": "gdm"}',
+                    'tuna-compositor: lock verification backend {"service": "gdm-smartcard", "backend": "gdm"}',
                     'tuna-compositor: lock conversation {"event": "query", "service": "smartcard", "secret": true, "question": "PIN for tuna-test:"}',
-                    "tuna-shell-gtk: lock auth query service=smartcard question=PIN for tuna-test:",
+                    "tuna-shell-gtk: lock auth query service=smartcard step=1 secret=true question=PIN for tuna-test:",
                 ])
             elif keys == ("ret",):
                 if self.drive.last_text == gate.WRONG_PIN:
@@ -239,7 +256,7 @@ class Drive(unittest.TestCase):
                         'tuna-compositor: lock conversation {"event": "retired", "service": "smartcard", "authenticated": false, "canceled": false}',
                         'tuna-compositor: lock conversation {"event": "begin", "service": "smartcard", "backend": "gdm"}',
                         'tuna-compositor: lock conversation {"event": "query", "service": "smartcard", "secret": true, "question": "PIN for tuna-test:"}',
-                        "tuna-shell-gtk: lock auth query service=smartcard question=PIN for tuna-test:",
+                        "tuna-shell-gtk: lock auth query service=smartcard step=1 secret=true question=PIN for tuna-test:",
                     ])
                 elif self.drive.last_text == gate.CARD_PIN and not self.drive.fail_correct_pin:
                     self.drive.locked = False
@@ -305,6 +322,9 @@ class Drive(unittest.TestCase):
             self.assertEqual(records[0][0], gate.GATE)
             self.assertTrue(records[0][1], records[0][2])
             self.assertEqual(pw_calls, [])
+            self.assertIn(("keys", ("meta_l", "l")), qmp.sent)
+            self.assertNotIn(("keys", ("super_l",)), qmp.sent)
+            self.assertEqual(sum(1 for item in qmp.sent if item == ("keys", ("tab",))), 4)
             typed = [item[1] for item in qmp.sent if item[0] == "type_text"]
             self.assertEqual(typed, [gate.WRONG_PIN, gate.CARD_PIN])
             self.assertEqual(agent.calls[0][0], "smartcard-unlock-start")
@@ -452,7 +472,7 @@ class GuestHelpers(unittest.TestCase):
             scope["SSSD_CONFIG"] = sssd_dir
             scope["SSSD_UNLOCK_STATE"] = root / "run/tuna-vm-smartcard-unlock.json"
             scope["SSSD_UNLOCK_STATE"].parent.mkdir(parents=True, exist_ok=True)
-            scope["SSSD_UNLOCK_CONF"] = conf_d / "90-tuna-vm-smartcard.conf"
+            scope["SSSD_UNLOCK_CONF"] = sssd_dir / "sssd.conf"
             scope["SSSD_CA_DB"] = pki_dir / "sssd_auth_ca_db.pem"
             scope["TUNA_VM_DIR"] = tuna_vm_dir
 
@@ -463,17 +483,25 @@ class GuestHelpers(unittest.TestCase):
             self.assertEqual(started["tested_package"], "tuna-desktop 1.0.0beta.5-1")
             self.assertTrue(started["sssd_service"]["active"])
             self.assertTrue(started["enabled"])
-            conf_text = (conf_d / "90-tuna-vm-smartcard.conf").read_text()
+            conf_text = (sssd_dir / "sssd.conf").read_text()
             self.assertIn("pam_cert_auth = True", conf_text)
+            self.assertIn("local_auth_policy = enable:smartcard", conf_text)
             self.assertIn("[certmap/shadowutils/tuna-test]", conf_text)
+            self.assertIn("matchrule = KRB5:&&<EKU>clientAuth<SUBJECT>^CN=tuna-test$", conf_text)
+            self.assertIn("maprule = LDAPU1:({subject_dn_component.CN})", conf_text)
             self.assertIn("proxy_lib_name = files", conf_text)
             self.assertEqual((pki_dir / "sssd_auth_ca_db.pem").read_text(), ca_pem)
 
             stopped = scope["smartcard_unlock_stop"]()
             self.assertEqual(stopped, {"restored": True, "errors": []})
-            self.assertFalse((conf_d / "90-tuna-vm-smartcard.conf").exists())
+            self.assertFalse((sssd_dir / "sssd.conf").exists())
             self.assertFalse((pki_dir / "sssd_auth_ca_db.pem").exists())
             self.assertFalse(commands.sssd_active)
+
+            conf_d.mkdir(parents=True, exist_ok=True)
+            (conf_d / "existing.conf").write_text("[sssd]\n")
+            with self.assertRaises(RuntimeError):
+                scope["smartcard_unlock_start"](ca_b64)
 
 
 class ContainerfileAndLaneContract(unittest.TestCase):
@@ -491,6 +519,7 @@ class ContainerfileAndLaneContract(unittest.TestCase):
             self.assertIn(pkg, cf)
         self.assertIn("/etc/pam.d/gdm-smartcard", cf)
         self.assertIn("pcscd.socket", cf)
+        self.assertIn("serial-getty@ttyS0.service", cf)
 
     def test_lane_wires_smartcard_unlock_profile_and_qemuccid(self):
         lane = (ROOT / "scripts/tuna-vm-lane").read_text()

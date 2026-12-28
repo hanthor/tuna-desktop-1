@@ -158,6 +158,8 @@ def _step_rows(report, name):
 
 def problems(report):
     found = []
+    if report.get("error"):
+        found.append(str(report["error"]))
     start = report.get("start")
     if start is None:
         found.append("guest preflight did not run")
@@ -182,6 +184,8 @@ def problems(report):
     rows = report.get("trace") or []
     if rows and isinstance(rows[0], str):
         rows = conversation(rows)
+    if any(row.get("kind") == "malformed" for row in rows):
+        found.append("the lock's trace has a malformed record")
     if not any(row.get("kind") == "select" and row.get("service") == "smartcard" for row in rows):
         found.append("Smartcard was not selected in Login Options")
     if not any(row.get("canceled") is True and row.get("authenticated") is False
@@ -283,13 +287,15 @@ def run(qmp, agent, evidence, record, serial_mark, records_since, password_unloc
             raise RuntimeError("the session started locked")
 
         marks.append(serial_mark())
-        qmp.keys("super_l")
+        qmp.keys("meta_l", "l")
         if not until("locked", lambda v: v["locked"] is True, LOCK_TIMEOUT):
             raise RuntimeError("Super+L did not lock the session")
 
         qmp.keys("esc")
-        time.sleep(0.3)
-        for keys in (("shift", "tab"), ("shift", "tab"), ("spc",), ("tab", "tab", "tab", "tab"), ("spc",)):
+        if not until("asked", lambda v: v["locked"] is not True or bool(_event_rows(trace_now(), "password", "query")),
+                     QUESTION_TIMEOUT):
+            raise RuntimeError("the lock never asked for the password")
+        for keys in (("shift", "tab"), ("shift", "tab"), ("spc",), ("tab",), ("tab",), ("tab",), ("tab",), ("spc",)):
             time.sleep(KEY_PAUSE)
             qmp.keys(*keys)
 

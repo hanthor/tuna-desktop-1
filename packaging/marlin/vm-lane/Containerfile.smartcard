@@ -52,11 +52,11 @@ RUN --mount=type=bind,source=packaging/marlin/vm-lane/tuna-vm-published-pacman,t
     && pacman -Q > /usr/share/tuna-vm/fixture-packages.txt \
     && useradd -M -d /home/tuna-test -s /bin/bash -U tuna-test \
     && echo 'tuna-test:tuna' | chpasswd \
-    && printf 'TUNA_COMPOSITOR_STATE=/run/user/%s/tuna-vm-state.json\nTUNA_LOCK_TRACE=1\nTUNA_POINTER_TRACE=1\nTUNA_FORCE_ANIMATIONS=1\n' \
+    && printf 'TUNA_COMPOSITOR_STATE=/run/user/%s/tuna-vm-state.json\nTUNA_LOCK_TRACE=1\nTUNA_POINTER_TRACE=1\nLC_ALL=C.UTF-8\nLANGUAGE=C\nTUNA_FORCE_ANIMATIONS=1\n' \
          "$(id -u tuna-test)" > /usr/share/tuna-vm/environment.conf \
     && systemctl enable tuna-vm-health.service \
     && systemctl add-wants multi-user.target qemu-guest-agent.service \
-    && systemctl mask uupd.timer uupd.service bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service podman-auto-update.timer podman-auto-update.service \
+    && systemctl mask serial-getty@ttyS0.service uupd.timer uupd.service bootc-fetch-apply-updates.timer bootc-fetch-apply-updates.service podman-auto-update.timer podman-auto-update.service \
     && systemctl --global mask podman-auto-update.timer podman-auto-update.service \
     && sha256sum /usr/bin/tuna-compositor /usr/bin/tuna-greeter /usr/bin/tuna-auth-prompt /usr/bin/tuna-shell-gtk \
          /etc/pam.d/gdm-smartcard /etc/gdm/custom.conf /usr/lib/systemd/system/gdm.service > /usr/share/tuna-vm/shipped-payload.sha256 \
