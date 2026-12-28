@@ -203,8 +203,14 @@ the CPU package out of deep sleep
 from the benchmark above: one phase takes under a minute, and it lets the
 screen blank. It waits 8 s, then records over 30 s the residency of each
 package state, RAPL package watts, i915 interrupts per second, AC or battery,
-the USB devices and the powered PCH blocks. A source it cannot read is shown
-as `unreadable`.
+the USB devices and the powered PCH blocks. At the end of the window it also
+reads the display state, to pair the depth with the ten-bit scanout issue
+([#2924](https://github.com/tuna-os/tuna-desktop/issues/2924)): the i915 FBC
+and eDP PSR status (`i915_fbc_status`, `i915_edp_psr_status` in
+`/sys/kernel/debug/dri/*/`, read by the benchmark's own `display_status`) and
+the pixel format of the visible primary plane from `i915_display_info`, with
+its bits per channel (`XR30` is ten bits, `XR24` eight). A source it cannot
+read is shown as `unreadable`; the JSON keeps the FBC and PSR text whole.
 
 Run the phases in this order, on battery, from one directory (results go to
 `./package-sleep/`). Change only what the step names.
@@ -247,10 +253,14 @@ Then print the phases side by side:
 scripts/tuna-package-sleep compare package-sleep
 ```
 
-It names the deepest state each phase reached (at least 1 % of the window) and
-judges each step from one phase to the next, in the order measured. A change
-is called a blocker only when the deepest state differs across it. A step is
-not comparable if the power source changed. Where a step changed more than one
+It names the deepest state each phase reached (at least 1 % of the window) and,
+right under it, each phase's FBC, PSR and scanout format, so a change in depth
+can be read against them. Display state is a second thing that can differ
+between two phases: when a step changes the format (ten-bit to eight-bit, say),
+FBC and PSR may change with it, so read the step's verdict with those rows. It judges each step from one phase
+to the next, in the order measured. A change is called a blocker only when the
+deepest state differs across it. A step is not comparable if the power source
+changed. Where a step changed more than one
 thing (another desktop, say), pass just the two files to compare.
 
 ## Confounders
