@@ -1454,6 +1454,99 @@ class PublicOrcaNavigation(unittest.TestCase):
                     execute()
                 self.assertNotIn(("V-ORCA-SHELL-LOGOUT", True), events)
 
+    def calendar_gate(self, speech_fails=None, stuck=False, restarted=False):
+        file = Path(__file__).resolve().parents[1] / "tuna-vm-lane"
+        tree = ast.parse(file.read_text())
+        names = ("public_focus", "running_session", "open_calendar", "focus_next_month", "close_calendar")
+        helpers = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
+        gate = next(n for n in ast.walk(tree) if isinstance(n, ast.Try) and n.finalbody
+                    and ast.unparse(n.finalbody[0]) == "close_calendar()")
+        parent = next(n for n in ast.walk(tree) if isinstance(n, ast.Try) and gate in n.body)
+        start = next(i for i, n in enumerate(parent.body)
+                     if ast.unparse(n).startswith("calendar_session = "))
+        end = next(i for i, n in enumerate(parent.body)
+                   if ast.unparse(n).startswith("record('V-ORCA-SHELL-CALENDAR'"))
+        events, clock, shown = [], iter(range(1000)), {"focus": None, "inventories": 0}
+        def keys(*chord):
+            events.append(chord)
+            if chord == ("meta_l", "v"):
+                shown["focus"] = "Previous month"
+            elif chord == ("tab",):
+                shown["focus"] = "Next month"
+            elif chord == ("esc",) and not stuck:
+                shown["focus"] = None
+        def run(action, *arguments):
+            if action == "inventory":
+                shown["inventories"] += 1
+                ticks = 2 if restarted and shown["inventories"] > 1 else 1
+                return {"session": {"Id": "3"}, "processes": [
+                    {"executable": "tuna-shell-gtk", "pid": 9, "start_ticks": ticks}]}
+            if action == "orca-read":
+                return "reader"
+            controls = [] if shown["focus"] is None else [
+                {"label": label, "role": "push button", "focused": label == shown["focus"]}
+                for label in ("Previous month", "Next month")]
+            return {"orca": "reader", "focus": {"principal": "shell", "atspi_owner": ":1.2",
+                                               "public_controls": controls}}
+        def public_capture(label, expected, action, *also):
+            events.append((label, expected, *also))
+            action()
+            if label == speech_fails:
+                raise RuntimeError("no speech")
+        scope = {"public_capture": public_capture, "agent": SimpleNamespace(run=run),
+                 "qmp": SimpleNamespace(keys=keys, type_text=lambda text: self.fail("the calendar takes no text")),
+                 "shell_control": lane.shell_control,
+                 "time": SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda seconds: None),
+                 "navigation": [], "same_reader": lambda actual: actual == "reader",
+                 "shell_identity": "shell", "shell_owner": ":1.2",
+                 "restore_input": lambda: events.append("restore"),
+                 "record": lambda name, ok, detail: events.append((name, ok))}
+        code = compile(ast.Module(body=helpers + parent.body[start:end + 1], type_ignores=[]),
+                       str(file), "exec")
+        return events, lambda: exec(code, scope)
+
+    def test_calendar_gate_opens_on_previous_month_tabs_once_and_closes(self):
+        events, execute = self.calendar_gate()
+        execute()
+        self.assertEqual(events, [
+            ("orca-calendar", "previous month"), ("meta_l", "v"),
+            ("orca-calendar-next", "next month"), ("tab",), ("esc",),
+            "restore", ("V-ORCA-SHELL-CALENDAR", True)])
+
+    def test_calendar_gate_escapes_after_either_failed_capture(self):
+        for capture in ("orca-calendar", "orca-calendar-next"):
+            events, execute = self.calendar_gate(speech_fails=capture)
+            with self.subTest(capture=capture):
+                with self.assertRaisesRegex(RuntimeError, "no speech"):
+                    execute()
+                self.assertEqual(events[-1], ("esc",))
+                self.assertNotIn(("V-ORCA-SHELL-CALENDAR", True), events)
+
+    def test_calendar_gate_fails_when_the_calendar_stays_or_the_shell_restarts(self):
+        for arguments, message in (({"stuck": True}, "did not close"), ({"restarted": True}, "disturbed")):
+            events, execute = self.calendar_gate(**arguments)
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    execute()
+                self.assertNotIn(("V-ORCA-SHELL-CALENDAR", True), events)
+
+    def test_public_speech_tokens_keep_only_the_fixed_calendar_button_names(self):
+        entries = [{"kind": "speech", "text": "Previous month button"},
+                   {"kind": "speech", "text": "Next month"},
+                   {"kind": "speech", "text": "07 button"},
+                   {"kind": "speech", "text": "Monday, March 9 2026"}]
+        self.assertEqual(lane.public_speech_tokens(entries), ["next month", "previous month"])
+        self.assertEqual(lane.public_speech_tokens(entries[2:]), [])
+
+    def test_focus_receipt_names_only_the_fixed_calendar_buttons(self):
+        module = self.focus_module()
+        for label in ("Previous month", "Next month"):
+            self.assertEqual(module.public_node(label, "push button", True, True, False),
+                             {"label": label, "role": "push button", "focused": True, "active": False})
+        self.assertIsNone(module.public_node("07", "push button", True, True, False))
+        self.assertIsNone(module.public_node("March 2026", "push button", True, True, False))
+        self.assertIsNone(module.public_node("Next month", "push button", False, True, False))
+
     def test_power_menu_row_can_be_focused_without_pressing_it(self):
         for press, expected in ((False, [("meta_l", "s"), ("ret",)]),
                                 (True, [("meta_l", "s"), ("ret",), ("ret",)])):
