@@ -309,5 +309,5 @@ package() {
     # The opt-in drop-in of the cloud drive's placeholders: documentation,
     # which nothing installs into place.
     install -Dm0644 "$root/share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf" \
-        "$pkgdir/usr/share/doc/$pkgname/examples/tuna-clouddrive/placeholders.conf"
+        "$pkgdir/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
 }

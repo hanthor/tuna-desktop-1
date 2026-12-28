@@ -229,7 +229,7 @@ def clouddrive_defaults_problems(state):
         if any("--placeholders" in value for key, value in directives if key == "ExecStart"):
             problems.append("shipped unit must not pass --placeholders")
     if not state.get("example_exists"):
-        problems.append("example drop-in /usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf is missing")
+        problems.append("example drop-in /usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf is missing")
     else:
         example_directives = _unit_directives(state.get("example_text") or "")
         if not any("--placeholders" in value for key, value in example_directives if key == "ExecStart"):

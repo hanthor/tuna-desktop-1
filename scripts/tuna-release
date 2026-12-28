@@ -217,7 +217,7 @@ install -Dm0644 share/systemd/user/tuna-clouddrive.service \
 # The opt-in that mounts drive folders with placeholders (ADR 0020, 3f): an
 # example for the documentation, never installed into place.
 install -Dm0644 share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf \
-    "$STAGE/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+    "$STAGE/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
 # Retained regular session bridge: hidden from menus, still resolvable by ID.
 # tuna-rename: keep-begin
 install -m0644 share/compat/wayland-sessions/roost.desktop \

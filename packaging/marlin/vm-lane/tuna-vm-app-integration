@@ -2550,7 +2550,7 @@ CLOUDDRIVE_DAV_ROOT = "/cloud/remote.php/dav/"
 CLOUDDRIVE_WEBDAV = "/cloud/remote.php/webdav"
 CLOUDDRIVE_SYSTEM_PATHS = {
     "unit": pathlib.Path("/usr/lib/systemd/user/tuna-clouddrive.service"),
-    "example": pathlib.Path("/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"),
+    "example": pathlib.Path("/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"),
 }
 CLOUDDRIVE_FOLDERS = ("", "docs")
 
