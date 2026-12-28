@@ -62,6 +62,14 @@ pub enum Fallback {
     /// The shield fades the frame to black.
     Blanking,
     Transform,
+    /// An element is dimmed (modal dim, size-change snapshot), which a plane
+    /// cannot do.
+    Dimmed,
+    /// The renderer draws something in front of the scene's elements: a pass
+    /// above the scene, or the tile preview between them.
+    DrawnOver,
+    /// An element is not fully opaque (fading in or out).
+    Translucent,
     /// More than one surface shows, or the one that does is not opaque,
     /// upright and exactly as large as the output.
     NotFullscreen,
