@@ -263,9 +263,16 @@ const LINES: usize = 6;
 pub fn text<S: Sends>(n: &Notice, open: bool, high: f32, told: fn(&mut S, u64, f32)) -> El {
     let id = n.id;
     let all = n.body.draw::<S>(LINES, true);
+    // A scroll moves the text every frame, which reports its layout; only a new height is news.
     let all = all
         .key(format!("text-{id}"))
-        .on_layout(move |s: &mut S, [_, _, _, high]| told(s, id, high));
+        .on_layout_tx(move |s: &mut S, [_, _, _, now], tx| {
+            if (now - high).abs() < 0.5 {
+                tx.live_only();
+            } else {
+                told(s, id, now);
+            }
+        });
     shell::expanding_text(n.body.draw::<S>(1, true), all, open, high)
 }
 
