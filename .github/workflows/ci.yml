@@ -5794,6 +5794,11 @@ jobs:
               -t localhost/marlin-tuna-vm-lifecycle:ci .
             sudo podman tag localhost/marlin-tuna-vm-lifecycle:ci localhost/marlin-tuna-vm:ci
           fi
+          if [[ "$MATRIX_PROFILE" == autotz ]]; then
+            sudo podman build -f packaging/marlin/vm-lane/Containerfile.autotz \
+              -t localhost/marlin-tuna-vm-autotz:ci .
+            sudo podman tag localhost/marlin-tuna-vm-autotz:ci localhost/marlin-tuna-vm:ci
+          fi
           if [[ "$MATRIX_PROFILE" == colour ]]; then
             sudo podman build -f packaging/marlin/vm-lane/Containerfile.colour \
               -t localhost/marlin-tuna-vm-colour:ci .

@@ -491,6 +491,15 @@ The leg never reuses a retained native product: that capsule's receipt binds
 only the lifecycle members, so this image is always built fresh from the
 same run's package and checkout.
 
+On the current-build leg, `packaging/marlin/vm-lane/Containerfile.autotz`
+appends `TUNA_HW_CURSOR=1` (#1931, ADR 0015) to
+`/usr/share/tuna-vm/environment.conf` for `matrix.profile == autotz`, so the
+compositor moves the hardware cursor on its `tuna-input` thread. After the
+session ownership probe on `--profile autotz` (not `--published` and not the
+non-gating `--settings-probe` boot), `scripts/tuna-vm-lane` requires the flag,
+that thread, and no refused cursor-plane call (`hw-cursor.json`), failing
+`V-DISPLAY-MANAGER` otherwise. No cursor plane has to be in use.
+
 The final immutable image receipt binds the exact executing source commit,
 original package hash and original installed ELF hashes, lifecycle helper,
 normal GeoClue policy helper and four fixed native-session observers:
