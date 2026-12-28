@@ -641,6 +641,7 @@ jobs:
       - run: python3 scripts/tests/test_vm_notify_settings.py
       - run: python3 scripts/tests/test_vm_usb_protection.py
       - run: python3 scripts/tests/test_vm_lock_smartcard.py
+      - run: python3 scripts/tests/test_vm_lock_smartcard_unlock.py
       # The probe for a published marlin digest that carries tunaOS's smart-card login (#3123);
       # the marlin-vm lane runs scripts/tuna-marlin-smartcard-image-proof, the gate the ledger cites.
       - run: python3 scripts/tests/test_marlin_smartcard_image.py
@@ -5769,6 +5770,22 @@ jobs:
             -t localhost/marlin-tuna-vm:ci .
           printf '%s\n' sha256:104870f1a05fa0a75649ee4ed9952027b29ab12e53af83931ae69e8636e44c3f > /mnt/vm/base-digest
           sudo podman image inspect localhost/marlin-tuna-vm:ci --format '{{.Id}}' > /mnt/vm/image-id
+      - name: Install host smartcard NSS tools and libcacard
+        if: matrix.profile == 'smartcard-unlock'
+        run: scripts/ci-apt-get install -y --no-install-recommends libnss3-tools libcacard0 openssl
+      - name: Build the smart-card unlock VM fixture on pinned marlin:tuna-testing
+        if: matrix.profile == 'smartcard-unlock'
+        run: |
+          shopt -s nullglob
+          packages=(arch-artifacts/tuna-desktop-[0-9]*.pkg.tar.zst)
+          test "${#packages[@]}" -eq 1
+          cp "${packages[0]}" ./tuna.pkg.tar.zst
+          sudo podman build --platform linux/amd64 -f packaging/marlin/vm-lane/Containerfile.smartcard \
+            --build-arg TUNA_PKG=tuna.pkg.tar.zst \
+            --build-arg "TUNA_PKG_SHA256=$(sha256sum tuna.pkg.tar.zst | cut -d' ' -f1)" \
+            -t localhost/marlin-tuna-vm:ci .
+          printf '%s\n' sha256:29a62068724c87d5c8bcbe54a3058d26a0b0c7dec5c6f020970ebbfda25b85fd > /mnt/vm/base-digest
+          sudo podman image inspect localhost/marlin-tuna-vm:ci --format '{{.Id}}' > /mnt/vm/image-id
       - name: Build the Marlin Tuna Desktop image and the VM test layer
         id: build-fixture
         if: (matrix.profile == 'lifecycle' && steps.native-product.outputs.restored == 'false') || matrix.profile == 'integration' || matrix.profile == 'autotz' || matrix.profile == 'suite-search' || matrix.profile == 'colour' || matrix.profile == 'explicit-sync'
@@ -5991,6 +6008,15 @@ jobs:
           --meta "base_image=ghcr.io/tuna-os/marlin:gnome@$(cat /mnt/vm/base-digest)"
           --meta "test_image_id=$(cat /mnt/vm/image-id)"
           --meta "commit=$PRODUCT_COMMIT"
+      - name: Prove smart-card lock-screen unlock with real sssd and emulated card
+        if: matrix.profile == 'smartcard-unlock'
+        run: >-
+          scripts/tuna-vm-lane --profile smartcard-unlock --require-kvm --boots 1
+          --disk /mnt/vm/disk.raw --out vm-lane-artifacts
+          --meta "base_image=ghcr.io/tuna-os/marlin@$(cat /mnt/vm/base-digest)"
+          --meta "test_image_id=$(cat /mnt/vm/image-id)"
+          --meta "tuna_package=$(basename arch-artifacts/tuna-desktop-[0-9]*.pkg.tar.zst)"
+          --meta "commit=$GITHUB_SHA"
       - name: Observe the actual paired native switcher member
         if: matrix.profile == 'gnome-reference' || matrix.profile == 'tuna-reference'
         env:
@@ -6701,6 +6727,10 @@ jobs:
           path: ledger-in/marlin-vm-autotz
       - uses: actions/download-artifact@v8.0.2
         with:
+          name: marlin-vm-smartcard
+          path: ledger-in/marlin-vm-smartcard
+      - uses: actions/download-artifact@v8.0.2
+        with:
           name: native-explicit-sync
           path: ledger-in/native-explicit-sync
       - uses: actions/download-artifact@v8.0.2
@@ -6855,6 +6885,7 @@ jobs:
             --assertions ledger-in/native-colour/colour/native-colour-capture/assertions.txt \
             --assertions ledger-in/marlin-vm-integration/app-integration/assertions.txt \
             --assertions ledger-in/marlin-vm-autotz/assertions.txt \
+            --assertions ledger-in/marlin-vm-smartcard/assertions.txt \
             --assertions ledger-in/native-explicit-sync/assertions.txt \
             --assertions ledger-in/remote-security/assertions.txt \
             --assertions ledger-in/portal-security/assertions.txt \
