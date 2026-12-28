@@ -6127,8 +6127,6 @@ jobs:
             gate: V-SETTINGS-USERS
           - report: settings-printer-add
             gate: V-SETTINGS-PRINTER-ADD
-          - report: settings-network
-            gate: V-SETTINGS-NETWORK
     steps:
       # marlin-vm can fail before it uploads its artifact; the report step
       # then says that the result file is missing.

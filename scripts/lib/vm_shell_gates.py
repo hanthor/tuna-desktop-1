@@ -80,7 +80,7 @@ checking the same user-visible claim on the real Marlin session:
                                  a print server on the guest's loopback and adds
                                  that queue. CUPS has it, the shell's Printers
                                  tile names it, and it is removed
-  V-SETTINGS-NETWORK  P-ST-10    (report-only) real clicks on the Wired switch
+  V-SETTINGS-NETWORK  P-ST-10    real clicks on the Wired switch
                                  of stock Settings' Network panel take the
                                  VM's virtio-net device down and up again:
                                  NetworkManager reports it disconnected, then
@@ -147,7 +147,7 @@ from vm_strip_acceptance import exposed_point
 GATES = ("V-OVERVIEW-PICKER", "V-APP-GRID", "V-OVERVIEW-FOCUS", "V-NOTIFY", "V-NOTIFY-DND",
          "V-CAPTIVE-PORTAL", "V-SOUND-FEEDBACK", "V-TILING-KEYS", "V-WORKSPACE-KEYS", "V-TOUCHPAD-SWIPE",
          "V-WINDOW-MOVE-RESIZE", "V-ACCENT-COLOR", "V-A11Y-TREE", "V-SOUND-BALANCE", "V-SOUND-PROFILE",
-         "V-SOUND-PROFILE-RESTART", "V-SETTINGS-REGION")
+         "V-SOUND-PROFILE-RESTART", "V-SETTINGS-REGION", "V-SETTINGS-NETWORK")
 # Judged after the guest's reboot by run_sound_profile_restart, not by run().
 # The lane fails it if that is never reached.
 RESTART_GATE = "V-SOUND-PROFILE-RESTART"
@@ -155,7 +155,7 @@ RESTART_GATE = "V-SOUND-PROFILE-RESTART"
 # Report-only gates run and report in the job log and in
 # shell-gates/<name>-result.json, but never call record(), so they cannot fail
 # the lane. A gate moves into GATES only after a marlin-vm run shows it passing.
-REPORT_ONLY_GATES = ("V-SETTINGS-USERS", "V-SETTINGS-PRINTER-ADD", "V-SETTINGS-NETWORK")
+REPORT_ONLY_GATES = ("V-SETTINGS-USERS", "V-SETTINGS-PRINTER-ADD")
 # Their verdicts, gate -> (passed, detail), for the lane's last lines.
 VERDICTS = {}
 # QEMU's USB sound card with its 5.1 and 7.1 alternate settings, present only
@@ -183,7 +183,6 @@ UNBALANCED_SHARE, SHARE_TOLERANCE, SHELL_STEPS, MOVED = 0.8, 0.02, 10, 0.05
 # NMDeviceState values the gate waits for, and the kernel driver of the lane's
 # one network card (tuna-vm-lane's -nic user,model=virtio-net-pci).
 WIRED, NM_DISCONNECTED, NM_ACTIVATED, NETWORK_DRIVER = "Wired", 30, 100, "virtio_net"
-# The settings-network report job prints only the last 8 KB of the evidence.
 NETWORK_EVIDENCE_BYTES = 6000
 # V-SETTINGS-USERS: the Full Name typed into Settings' Name row, the shell's
 # power menu button and row, the text only its end-session dialog has, and the
@@ -2953,7 +2952,7 @@ def run(qmp, agent, out, record, read_ppm):
         gates.gate("V-SETTINGS-REGION", gates.settings_region)
         gates.report_only("V-SETTINGS-PRINTER-ADD", "settings-printer-add-result.json", gates.settings_printer_add)
         # Last: it takes the guest's network down, which no gate above may see.
-        gates.report_only("V-SETTINGS-NETWORK", "settings-network-result.json", gates.settings_network)
+        gates.gate("V-SETTINGS-NETWORK", gates.settings_network)
     except (GateError, RuntimeError, ValueError, KeyError, TypeError, OSError) as error:
         setup_error = f"{type(error).__name__}: {error}"
     finally:

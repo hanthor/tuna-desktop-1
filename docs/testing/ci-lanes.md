@@ -40,10 +40,11 @@ V-SOUND-PROFILE, V-SOUND-BALANCE and V-SOUND-PROFILE-RESTART), dispatch
 `marlin-vm` lifecycle leg alone, plus `check` and the packages it needs
 (`scripts/ci-select-lanes --sound-gates-only`), and the report jobs of the
 report-only gates, such as `settings-users-report` and
-`settings-network-report`. So the same
+`settings-printer-add-report`. So the same
 dispatch also measures V-SETTINGS-USERS, which changes the user's Full Name in
-GNOME Settings, and V-SETTINGS-NETWORK, which switches the wired connection
-there.
+GNOME Settings. V-SETTINGS-NETWORK, which switches the wired connection there,
+is a blocking gate with no report job: it runs in the `marlin-vm` leg, and a
+failure there fails the leg.
 The four sound gates are blocking: their results show in the `marlin-vm` job
 itself. In this dispatch only, a report whose gate did not
 pass fails, and its log ends with the evidence and the verdict line. It is a

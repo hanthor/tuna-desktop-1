@@ -21,6 +21,7 @@
 - cargo:a_question_that_cannot_be_shown_is_denied_and_not_saved
 - cargo:a_stale_request_number_is_ignored
 - proof:V-SETTINGS-REGION
+- proof:V-SETTINGS-NETWORK
 
 **Evidence:**
 
@@ -29,9 +30,9 @@ with no print server the tile and menu say No Print Service (`crates/shell-gtk/s
 Mobile broadband and location services run against live service shapes in the nested proof: the Mobile Network menu reads modems through NetworkManager `Udi` and ModemManager `Modem3gpp` (operator, signal, APN) and its tile flips `WwanEnabled`;
 the shell's GeoClue2 agent registers, `InUse` drives the panel indicator, and `AuthorizeApp` answers from the permission store under the Settings-owned switch and `max-accuracy-level` ceiling with first-use consent;
 without ModemManager or GeoClue the tile and indicator hide and grants stay gated (`crates/shell-gtk/src/wwan.rs`, `crates/shell-agents/src/location.rs`; the consent dialog is `crates/shell-gtk/src/location.rs`).
-Network panel on the source-built Marlin image, report-only: `V-SETTINGS-NETWORK` passed in ci run [51614747092](https://github.com/tuna-os/tuna-desktop/actions/runs/51614747092), switching the wired connection from stock Settings with the shell's Wired tile following. A report-only pass does not qualify the panel.
+Network panel on the source-built Marlin image: `V-SETTINGS-NETWORK` switches the wired connection from stock Settings with the shell's Wired tile following. It passed report-only in the `marlin-vm` job of runs [51614584111](https://github.com/tuna-os/tuna-desktop/actions/runs/51614584111) (main, 2026-12-24) and [51614747092](https://github.com/tuna-os/tuna-desktop/actions/runs/51614747092). Promoted to gating on 2026-12-28 on those two passes: the `marlin-vm` leg now fails when the gate does.
 Users panel on the same image, report-only: `V-SETTINGS-USERS` passed in ci run [51649809034](https://github.com/tuna-os/tuna-desktop/actions/runs/51649809034); a Full Name changed in stock Settings reached AccountsService and the shell's Log Out dialog, and the original name was restored. A report-only pass does not qualify the panel.
-The Network, Bluetooth, online accounts, users and updates panels on Marlin and printer discovery/add through cups-pk-helper remain unqualified ([#1206](https://github.com/tuna-os/tuna-desktop/issues/1206)).
+The Bluetooth, online accounts, users and updates panels on Marlin and printer discovery/add through cups-pk-helper remain unqualified ([#1206](https://github.com/tuna-os/tuna-desktop/issues/1206)).
 Sharing disposition: GNOME Settings 51.2.1 hides its Sharing panel (file and media sharing) unless the `org.gnome.desktop.file-sharing` schema or the `rygel` program is present.
 On the source-built image the probe of ci run [51614747092](https://github.com/tuna-os/tuna-desktop/actions/runs/51614747092) lists no such schema and no Sharing row, so `gnome-control-center sharing` stayed on the last panel, Online Accounts. There is no panel to qualify on this image, and no other argument reaches it.
 Remote desktop is a page of the System panel (`system remote-desktop`), not recorded or qualified yet.
