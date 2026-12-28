@@ -3520,7 +3520,8 @@ scroll_order_point="$(jq -r '(.workspace_cards[] | select(.active) | .rect) as $
     | (.[0] // empty) | "\(.[0]) \(.[1])"' "$CSTATE")"
 [ -n "$scroll_order_point" ] ||
     fail G-SCROLL-OVERVIEW-ORDER "no empty spot on the active card to scroll over"
-read -r scroll_order_x scroll_order_y <<<"$scroll_order_point"
+scroll_order_x=${scroll_order_point%% *}
+scroll_order_y=${scroll_order_point##* }
 xdotool mousemove --window "$WID" "$scroll_order_x" "$scroll_order_y"
 sleep 0.3
 xdotool click 5
