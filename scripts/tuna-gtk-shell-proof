@@ -1615,6 +1615,7 @@ CD_STUB_PID=""
 INHIBITOR_PID=""
 SCROLL_PROBE_PID=""
 SIZES_PIDS=""
+SCROLL_ORDER_PIDS=""
 SET_FONTS_PID=""
 HOT_CORNER_PID=""
 OCCLUSION_PIDS=""
@@ -1653,6 +1654,7 @@ cleanup() {
     fi
     if [ -n "$SCROLL_PROBE_PID" ]; then kill "$SCROLL_PROBE_PID" 2>/dev/null || true; fi
     for sizes_pid in $SIZES_PIDS; do kill "$sizes_pid" 2>/dev/null || true; done
+    for order_pid in $SCROLL_ORDER_PIDS; do kill "$order_pid" 2>/dev/null || true; done
     if [ -n "$SET_FONTS_PID" ]; then kill "$SET_FONTS_PID" 2>/dev/null || true; fi
     if [ -n "$HOT_CORNER_PID" ]; then kill "$HOT_CORNER_PID" 2>/dev/null || true; fi
     if [ -n "$A11Y_INPUT_PID" ]; then kill "$A11Y_INPUT_PID" 2>/dev/null || true; fi
