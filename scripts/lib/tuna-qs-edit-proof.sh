@@ -30,23 +30,24 @@ qs_point() {
     qs_dump "$1" >/dev/null || return 1
     "$PY" "$ROOT/scripts/lib/tuna-qs-point.py" "$ARTIFACTS/$1" "$CSTATE" "$2" "$3" "${4:-0}" "${5:-0}"
 }
-# Press at X1 Y1, move past the pick-up distance, carry to X2 Y2 and let go:
-# $5 "cancel" presses Escape first, any other $5 names a frame taken while
-# the toggle is held.
+# Press at FROM ("X Y"), move past the pick-up distance, carry to TO and let
+# go: $3 "cancel" presses Escape first, any other $3 names a frame taken
+# while the toggle is held.
 qs_drag() {
-    xdotool mousemove --window "$WID" "$1" "$2"
+    x1=${1% *} y1=${1#* } x2=${2% *} y2=${2#* }
+    xdotool mousemove --window "$WID" "$x1" "$y1"
     sleep 0.3
     xdotool mousedown 1
     sleep 0.2
     for i in $(seq 1 20); do
-        xdotool mousemove --window "$WID" $(($1 + ($3 - $1) * i / 20)) $(($2 + ($4 - $2) * i / 20))
+        xdotool mousemove --window "$WID" $((x1 + (x2 - x1) * i / 20)) $((y1 + (y2 - y1) * i / 20))
         sleep 0.03
     done
     sleep 0.5
-    case "${5:-}" in
+    case "${3:-}" in
         "") ;;
         cancel) xdotool key Escape && sleep 0.3 ;;
-        *) scrot -o "$ARTIFACTS/$5.png" >/dev/null ;;
+        *) scrot -o "$ARTIFACTS/$3.png" >/dev/null ;;
     esac
     xdotool mouseup 1
     sleep 1.5
@@ -83,14 +84,12 @@ qs_editor_proof() {
     fi
     target_point="$(qs_point a11y-qs-edit-on.json "Night Light" "toggle button" -60 0)" ||
         fail G-QS-EDIT "Night Light has no place on screen"
-    # shellcheck disable=SC2086
-    qs_drag $source_point $target_point cancel
+    qs_drag "$source_point" "$target_point" cancel
     case "$(gsettings get org.tuna.shell.quick-settings layout)" in
         "@as []" | "[]") ;;
         *) fail G-QS-EDIT "Escape did not cancel the drag" ;;
     esac
-    # shellcheck disable=SC2086
-    qs_drag $source_point $target_point
+    qs_drag "$source_point" "$target_point"
     layout="$(gsettings get org.tuna.shell.quick-settings layout)"
     case "$layout" in *"'dark-style', 'night-light'"*) ;; *)
         fail G-QS-EDIT "dropping Dark Style before Night Light saved $layout" ;;
@@ -105,8 +104,7 @@ qs_editor_proof() {
     tray_point="$("$PY" "$ROOT/scripts/lib/tuna-qs-point.py" "$ARTIFACTS/a11y-qs-before-hide.json" "$CSTATE" "Hidden tray" button)" ||
         fail G-QS-EDIT "the panel has no place for the hidden tray"
     echo "tuna-gtk-shell-proof: G-QS-EDIT drags Wi-Fi from $wifi_point to the tray at $tray_point" >&2
-    # shellcheck disable=SC2086
-    qs_drag $wifi_point $tray_point qs-edit-held
+    qs_drag "$wifi_point" "$tray_point" qs-edit-held
     qs_hidden_is "['wifi']" ||
         fail G-QS-EDIT "dropping Wi-Fi on the tray saved hidden $(gsettings get org.tuna.shell.quick-settings hidden)"
     qs_dump a11y-qs-hidden.json || fail G-QS-EDIT "could not inspect the grid with Wi-Fi hidden"
@@ -123,8 +121,7 @@ qs_editor_proof() {
         fail G-QS-EDIT "the tray's Wi-Fi has no place on screen"
     first_point="$(qs_point a11y-qs-tray.json "Dark Style" "toggle button" -60 0)" ||
         fail G-QS-EDIT "Dark Style has no place on screen"
-    # shellcheck disable=SC2086
-    qs_drag $chip_point $first_point
+    qs_drag "$chip_point" "$first_point"
     qs_hidden_is "[]" || fail G-QS-EDIT "dragging Wi-Fi back from the tray left it hidden"
     qs_dump a11y-qs-restored.json || fail G-QS-EDIT "could not inspect the restored grid"
     qs_toggle_showing "$ARTIFACTS/a11y-qs-restored.json" "Wi-Fi" ||
