@@ -45,7 +45,7 @@ for path in \
     usr/bin/tuna-assist-app \
     usr/share/applications/org.tunaos.AssistApp.desktop \
     usr/lib/systemd/user/tuna-clouddrive.service \
-    usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf \
+    usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf \
     usr/share/applications/org.tuna.CloudDrive.desktop \
     usr/share/applications/org.tuna.CloudDrive.Open.desktop \
     usr/share/mime/packages/org.tuna.CloudDrive.xml \
@@ -148,7 +148,7 @@ STARTED="$(grep -rIlE '^[[:space:]]*(Wants|Requires|BindsTo|Upholds|OnFailure|On
     || fail "tuna-clouddrive.service must have no [Install] section"
 # The opt-in drop-in that turns on placeholders is documentation: no unit
 # directory has it, so nothing lowers the unit's hardening by itself.
-EXAMPLE="$DIR/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
+EXAMPLE="$DIR/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf"
 grep -Fxq 'ExecStart=/usr/bin/tuna-clouddrive --placeholders' "$EXAMPLE" \
     || fail "the cloud drive example drop-in does not turn placeholders on"
 DROP_IN="$(find "$DIR" -name 'tuna-clouddrive.service.d' -o -name 'placeholders.conf' -path '*/systemd/*')"

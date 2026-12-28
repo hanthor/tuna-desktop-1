@@ -183,7 +183,7 @@ install -Dpm0644 share/compat/pam.d/roost-lock %{buildroot}%{_sysconfdir}/pam.d/
 install -Dpm0644 docs/nested-session.md %{buildroot}%{_docdir}/%{name}/nested-session.md
 # The opt-in drop-in of the cloud drive's placeholders: documentation, which
 # nothing installs into place.
-install -Dpm0644 share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf %{buildroot}%{_docdir}/%{name}/examples/tuna-clouddrive/placeholders.conf
+install -Dpm0644 share/systemd/user/tuna-clouddrive.service.d-example/placeholders.conf %{buildroot}%{_datadir}/%{name}/examples/tuna-clouddrive/placeholders.conf
 
 %posttrans
 glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
@@ -194,7 +194,6 @@ glib-compile-schemas %{_datadir}/glib-2.0/schemas &>/dev/null || :
 %files
 %license LICENSE
 %doc %{_docdir}/%{name}/nested-session.md
-%doc %{_docdir}/%{name}/examples/tuna-clouddrive/placeholders.conf
 %{_bindir}/tuna-*
 %{_datadir}/wayland-sessions/tuna.desktop
 # tuna-rename: keep-begin

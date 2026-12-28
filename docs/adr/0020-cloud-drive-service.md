@@ -2178,7 +2178,7 @@ the evidence.
   and `packaging/marlin/vm-lane/tuna-vm-app-integration`): for the booted stock
   Marlin session (`marlin-vm-integration`), checks that
   `tuna-clouddrive.service` is inactive by default with its hardened shipped
-  unit and `/usr/share/doc/tuna-desktop/examples/tuna-clouddrive/placeholders.conf`,
+  unit and `/usr/share/tuna-desktop/examples/tuna-clouddrive/placeholders.conf`,
   copies that example drop-in, runs `systemctl --user daemon-reload`, verifies
   `systemctl --user show` reports `NoNewPrivileges=no`, `LockPersonality=no`,
   `RestrictRealtime=no` and `--placeholders` in `ExecStart`, stops any
