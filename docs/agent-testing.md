@@ -38,6 +38,20 @@ gnome-calculator:
     - text box [ref=e13] [focused] : "42"
 ```
 
+## Choose the shell, pool sessions, reach another machine
+
+`start --shell runa` runs `runa-tuna` instead of `tuna-shell-gtk` (found in
+`--bin-dir`, `runa/target/{debug,release}` or `RUNA_TARGET_DIR`). `list` shows
+each session's shell, size and uptime. `start` and `env` print the variables
+(`WAYLAND_DISPLAY`, `DISPLAY`, the buses) that attach another tool to a session;
+use `--name` to run several side by side.
+
+`--host USER@HOST` (or `TUNA_AGENT_HOST`) runs any command, `mcp` included, on
+that machine over one persistent ssh connection, in its checkout at the same path
+(`TUNA_AGENT_REMOTE_ROOT` changes it). `TUNA_AGENT_REMOTE_PREFIX` wraps the
+command, e.g. `distrobox enter tuna-build --`. Screenshots are copied back.
+Key-based ssh login must work without a prompt.
+
 ## Targets
 
 | Target | Means |

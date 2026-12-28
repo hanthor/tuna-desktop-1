@@ -19,6 +19,10 @@ user's own desktop. Full guide: `docs/agent-testing.md`.
    overlap or colour.
 5. `scripts/tuna-agent logs --problems`, then `scripts/tuna-agent stop`.
 
+`start --shell runa` runs Runa; `--host USER@HOST` (or `TUNA_AGENT_HOST`) runs
+every command on another machine; `list` and `env` show sessions and how to
+attach other tools.
+
 Use `--name` (or `TUNA_AGENT_SESSION`) when others may be running a session.
 
 Before calling something a bug: repeat it on a release build (a debug build is
