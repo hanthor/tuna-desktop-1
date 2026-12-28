@@ -174,7 +174,6 @@ pub(crate) struct Control {
     /// tell that its control is over.
     epoch: watch::Sender<u64>,
     notices: mpsc::UnboundedSender<u8>,
-    report: mpsc::UnboundedSender<SessionEvent>,
     connection: Connection,
     dropped: AtomicU64,
 }
@@ -186,11 +185,7 @@ impl fmt::Debug for Control {
 }
 
 impl Control {
-    pub(crate) fn new(
-        connection: Connection,
-        notices: mpsc::UnboundedSender<u8>,
-        report: mpsc::UnboundedSender<SessionEvent>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(connection: Connection, notices: mpsc::UnboundedSender<u8>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 state: State::Off,
@@ -202,7 +197,6 @@ impl Control {
             }),
             epoch: watch::channel(0).0,
             notices,
-            report,
             connection,
             dropped: AtomicU64::new(0),
         })
@@ -331,11 +325,11 @@ impl Control {
 
     /// An input overrun that lasted too long: ends control, and says so to
     /// both sides.
-    fn overran(&self) {
+    fn overran(&self, report: &mpsc::UnboundedSender<SessionEvent>) {
         let mut inner = self.lock();
         if self.end_locked(&mut inner) {
             let _ = self.notices.send(CONTROL_ENDED);
-            let _ = self.report.send(SessionEvent::ControlOverrun);
+            let _ = report.send(SessionEvent::ControlOverrun);
         }
     }
 
@@ -462,6 +456,7 @@ struct Limiter {
     overrun: Option<(Instant, Instant)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admit {
     Yes,
     Dropped,
@@ -515,7 +510,11 @@ enum Read {
 /// Accepts the host's one input stream of each grant and reads it, until the
 /// session ends. It returns only for a protocol error: a stream or a message
 /// the host does not accept. The helper has none to accept.
-pub(crate) async fn host(connection: &Connection, control: &Control) -> SessionEnd {
+pub(crate) async fn host(
+    connection: &Connection,
+    control: &Control,
+    report: &mpsc::UnboundedSender<SessionEvent>,
+) -> SessionEnd {
     loop {
         let Ok(mut recv) = connection.accept_uni().await else {
             // The connection closed: another branch says why.
@@ -524,7 +523,7 @@ pub(crate) async fn host(connection: &Connection, control: &Control) -> SessionE
         let Some(mut epoch) = control.accept_stream() else {
             return SessionEnd::Here(Cause::Protocol);
         };
-        match read(connection, control, &mut recv, &mut epoch).await {
+        match read(connection, control, report, &mut recv, &mut epoch).await {
             Read::Session(end) => return end,
             Read::Done => {}
         }
@@ -534,6 +533,7 @@ pub(crate) async fn host(connection: &Connection, control: &Control) -> SessionE
 async fn read(
     connection: &Connection,
     control: &Control,
+    report: &mpsc::UnboundedSender<SessionEvent>,
     recv: &mut RecvStream,
     epoch: &mut watch::Receiver<u64>,
 ) -> Read {
@@ -568,7 +568,7 @@ async fn read(
                 control.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Admit::Over => {
-                control.overran();
+                control.overran(report);
                 let _ = recv.stop(VarInt::from_u32(STOPPED));
                 return Read::Done;
             }
@@ -623,5 +623,65 @@ impl InputSender {
             .write_all(&frame)
             .await
             .map_err(RunError::connection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_prunes_the_one_second_window_and_resets_overrun() {
+        let start = Instant::now();
+        let mut limiter = Limiter::new();
+
+        // 200 admitted at t = 0; the 201st is dropped.
+        for _ in 0..MAX_INPUT_PER_SECOND {
+            assert_eq!(limiter.admit(start), Admit::Yes);
+        }
+        assert_eq!(limiter.admit(start), Admit::Dropped);
+
+        // At t = 1s (INPUT_WINDOW), the window has emptied and 200 more are admitted.
+        let at_window = start + INPUT_WINDOW;
+        for _ in 0..MAX_INPUT_PER_SECOND {
+            assert_eq!(limiter.admit(at_window), Admit::Yes);
+        }
+        assert_eq!(limiter.admit(at_window), Admit::Dropped);
+
+        // A burst of drops, a pause over 1 s, and another burst more than 2 s
+        // after the first drop returns Dropped and not Over.
+        let after_pause = at_window + OVERRUN_LIMIT + Duration::from_millis(100);
+        for _ in 0..MAX_INPUT_PER_SECOND {
+            assert_eq!(limiter.admit(after_pause), Admit::Yes);
+        }
+        assert_eq!(limiter.admit(after_pause), Admit::Dropped);
+
+        // Continuous drops for 2 s (starting cleanly after another pause) return Over.
+        let mut limiter = Limiter::new();
+        let base = Instant::now();
+        let mut first_drop = None;
+        let mut saw_over = false;
+        // 25 messages every 50 ms = 500 messages/s.
+        for step in 0..60u32 {
+            let now = base + Duration::from_millis(50) * step;
+            for _ in 0..25 {
+                match limiter.admit(now) {
+                    Admit::Yes => {}
+                    Admit::Dropped => {
+                        first_drop.get_or_insert(now);
+                    }
+                    Admit::Over => {
+                        let began = first_drop.expect("drops before Over");
+                        assert!(now - began >= OVERRUN_LIMIT);
+                        saw_over = true;
+                        break;
+                    }
+                }
+            }
+            if saw_over {
+                break;
+            }
+        }
+        assert!(saw_over, "continuous drops for 2 s should return Over");
     }
 }

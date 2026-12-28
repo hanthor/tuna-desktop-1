@@ -149,10 +149,9 @@ are added, one byte each, as the existing ones are:
 second cap.
 
 - After `control-granted` the helper opens one unidirectional stream to the host, for input. Today
-  the host accepts none. It raises that limit by one at each grant *(to verify that quinn takes a
-  raised limit after the connection is up, and that a stream opened without it is refused)*, and
-  stops reading and resets the stream at `control-ended`. A stream opened while control is off
-  ends the session. Input still in flight after `control-ended` is discarded and is not an error.
+  the host accepts none. It raises that limit by one at each grant, and stops reading and resets
+  the stream at `control-ended`. A stream opened while control is off ends the session. Input still
+  in flight after `control-ended` is discarded and is not an error.
 - The messages are `key`, `button`, `motion` and `scroll`, length-prefixed as the others, at most
   16 bytes. `key` carries a Linux evdev key code and press or release; `button` a pointer button
   code and press or release; `motion` an absolute position as two 16-bit fractions of the one
@@ -323,8 +322,13 @@ grant the host's limit is 2, because it is only raised, so a helper can open two
 second reaches the refusal in `input::read`; `a_second_input_stream_beside_the_first_ends_the_session`
 covers it, and replacing that arm with `pending()` fails it and no other. A message read as control
 ends can reach `Control::apply` with control off, so `control_ending_resets_the_input_stream_and_discards_what_is_in_flight`
-calls `apply` then and checks that nothing is passed or counted; without the discard it fails. So every
-check disabled in this method, one at a time, now fails at least one of the 20 gate tests.
+calls `apply` then and checks that nothing is passed or counted; without the discard it fails. That
+second pass left `Limiter::admit`'s one-second window pruning and overrun reset untested across a
+1-second boundary (every loopback rate test sent a single burst). Adding
+`input::tests::rate_limiter_prunes_the_one_second_window_and_resets_overrun` with synthetic
+`Instant`s closes both: disabling either the `recent` pruning loop or the `overrun` reset in
+`Limiter::admit` fails that test. So every check disabled in this method, one at a time, now fails
+at least one of the 21 gate tests.
 
 A third pass, on the review of the first two, mutated `key_allowed` and `button_allowed` one range edge at a time
 (`183..=194` to `183..=200`, `86..=88` to `85..=88`, `0x110..=0x114` to `0x110..=0x113`): all passed, because
@@ -336,4 +340,4 @@ own code after an overrun, and a host's `control-request` being refused. A check
 `a_two_second_overrun_ends_control_and_not_the_view` and `the_helper_follows_the_hosts_answers_in_the_same_order`.
 One change still passes and is equivalent: the helper's `control_input` taking `input::host`, because its
 frame reader takes the one stream its limit allows first. The test binary's handshake and every wait are bounded
-(`WAIT`, 10 s), and the 20 gate tests run in under 5 s.
+(`WAIT`, 10 s), and the 21 gate tests run in under 5 s.

@@ -254,7 +254,7 @@ impl Session {
                 Frames::In(give)
             }
         };
-        let control = Control::new(connection.clone(), notices.clone(), report.clone());
+        let control = Control::new(connection.clone(), notices.clone());
         let ends = Ends {
             queued,
             stopped,
@@ -443,7 +443,7 @@ async fn drive(
             Some(closed) => closed_by(closed),
             None => end,
         },
-        end = control_input(role, &connection, &control) => match connection.close_reason() {
+        end = control_input(role, &connection, &control, &report) => match connection.close_reason() {
             Some(closed) => closed_by(closed),
             None => end,
         },
@@ -479,9 +479,14 @@ async fn drive(
 
 /// The host's input stream. It returns only for a stream or message it does
 /// not accept. The helper has none.
-async fn control_input(role: Role, connection: &Connection, control: &Control) -> SessionEnd {
+async fn control_input(
+    role: Role,
+    connection: &Connection,
+    control: &Control,
+    report: &mpsc::UnboundedSender<SessionEvent>,
+) -> SessionEnd {
     match role {
-        Role::Host => input::host(connection, control).await,
+        Role::Host => input::host(connection, control, report).await,
         Role::Helper => pending().await,
     }
 }
@@ -2261,5 +2266,16 @@ pub(crate) mod tests {
         assert!(host.send(Notice::ControlEnded));
         assert_eq!(event(&mut helper).await, SessionEvent::ControlEnded);
         assert_eq!(recorder.seen()[1], Seen::Key(30, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_completes_once_the_session_ends() {
+        for role in [Role::Host, Role::Helper] {
+            let (session, _peer) = linked(role, QUICK, 1 << 16).await;
+            session.end();
+            timeout(WAIT, session.closed())
+                .await
+                .expect("closed to complete once the session ends");
+        }
     }
 }
