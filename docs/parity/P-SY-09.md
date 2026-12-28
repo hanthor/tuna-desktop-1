@@ -10,6 +10,9 @@
 
 - cargo:edge_states_follow_mutters_edge_constraints
 - cargo:a_dmabuf_the_renderer_cannot_import_is_refused
+- cargo:windows_take_planes_nearest_on_the_highest
+- cargo:a_frame_only_the_renderer_can_draw_is_composited_whole
+- cargo:a_buffer_the_plane_cannot_read_as_it_is_stays_composited
 - cargo:a_regular_file_fails_the_real_renderer_import_check
 - cargo:gtk3_v1_exports_import_through_either_version_and_revoke
 - cargo:wl_fixes_destroys_a_registry_and_its_announcements_stop
