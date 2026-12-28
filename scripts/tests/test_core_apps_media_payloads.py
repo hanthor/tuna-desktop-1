@@ -623,6 +623,75 @@ class ShowtimeClipEndControls(unittest.TestCase):
         self.assertIn("showtime-scale125-sound", d.labels)
 
 
+class ShowtimeReopenedSourceControls(unittest.TestCase):
+    """Run 52011199767 (`01322-failed-showtime-reopened-paused.json`): the
+    window had played the fixture for 1:30 before the broken file replaced
+    it, so reopening the fixture showed Showtime's Resume/Start Again choice
+    over a "Pause" transport and never a "Play" button."""
+
+    class Player(ShowtimeClipEndControls.Player):
+        def __init__(self, starts, prompt=True):
+            super().__init__(starts)
+            self.prompt, self.prompts, self.pressed = prompt, False, []
+
+        def tree(self, actor):
+            observed = super().tree(actor)
+            if self.prompts:
+                observed["nodes"] += [{"name": name, "role": "button", "path": [1, index], "showing": True,
+                                       "sensitive": True} for index, name in enumerate(("Resume", "Start Again"))]
+                if not any(n["name"] == "Pause" for n in observed["nodes"]):
+                    observed["nodes"].append({"name": "Pause", "role": "button", "path": [0, 9],
+                                              "showing": True, "sensitive": True})
+                observed["nodes"] = [n for n in observed["nodes"] if n["name"] != "Play"]
+            return observed
+
+        def open_file(self, *args, **kwargs):
+            super().open_file(*args, **kwargs)
+            self.prompts = self.prompt and self.opens == 2
+
+        def press(self, actor, name, role=None):
+            self.pressed.append(name)
+            if name in ("Resume", "Start Again"):
+                self.advance(1)
+                self.prompts = False
+                self.playing = True
+            else:
+                super().press(actor, name, role)
+
+    def run_probes(self, *starts, prompt=True):
+        d = self.Player(starts, prompt)
+        with mock.patch.object(core_apps_media.time, "monotonic", d.clock), \
+                mock.patch.object(core_apps_media, "_default_consumer", return_value={}), \
+                mock.patch.object(core_apps_media, "_audio_service_cycle",
+                                  side_effect=lambda d, actor, *a: (actor, {})), \
+                mock.patch.object(core_apps_media, "_codec_negative", return_value={}), \
+                mock.patch.object(core_apps_media, "_chooser_ime", return_value={}), \
+                mock.patch.object(core_apps_media, "_no_editable_interface", return_value={}), \
+                mock.patch.object(core_apps_media, "_wait_text"), \
+                mock.patch.object(core_apps_media, "_video", return_value={}):
+            core_apps_media._showtime(d, {"video": "v.webm", "video_control": {}})
+        return d
+
+    def test_the_resume_choice_is_answered_by_resuming_not_by_a_play_press(self):
+        d = self.run_probes()
+        self.assertEqual(d.pressed[:1], ["Resume"])
+        self.assertNotIn("Play", d.pressed)
+        self.assertNotIn("Start Again", d.pressed)
+
+    def test_a_reopen_without_the_choice_still_presses_play(self):
+        d = self.run_probes(prompt=False)
+        self.assertEqual(d.pressed[:1], ["Play"])
+        self.assertNotIn("Resume", d.pressed)
+
+    def test_a_choice_that_stays_up_after_resume_fails(self):
+        d = self.Player((), True)
+        d.press = lambda actor, name, role=None: d.pressed.append(name)
+        d.open_file(None, None)
+        d.open_file(None, None)
+        with self.assertRaisesRegex(TimeoutError, "showtime-resumed"):
+            core_apps_media._showtime_reopened(d, {})
+
+
 class MonitorVerdictControls(unittest.TestCase):
     def monitor(self, playing, heard):
         row = {"matches_tones": heard, "silence": not heard, "rms": .18 if heard else 0.0,

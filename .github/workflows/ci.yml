@@ -6162,8 +6162,6 @@ jobs:
         include:
           - report: settings-users
             gate: V-SETTINGS-USERS
-          - report: settings-region
-            gate: V-SETTINGS-REGION
           - report: settings-printer-add
             gate: V-SETTINGS-PRINTER-ADD
           - report: settings-network

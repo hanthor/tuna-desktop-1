@@ -69,7 +69,7 @@ checking the same user-visible claim on the real Marlin session:
                                  stock Settings' Users panel reaches
                                  AccountsService and the shell's Log Out dialog,
                                  which is cancelled
-  V-SETTINGS-REGION   P-ST-10    (report-only) another format picked in stock
+  V-SETTINGS-REGION   P-ST-10    another format picked in stock
                                  Settings' Formats chooser is stored in
                                  org.gnome.system.locale region, then restored.
                                  It applies at the next login and the shell
@@ -147,7 +147,7 @@ from vm_strip_acceptance import exposed_point
 GATES = ("V-OVERVIEW-PICKER", "V-APP-GRID", "V-OVERVIEW-FOCUS", "V-NOTIFY", "V-NOTIFY-DND",
          "V-CAPTIVE-PORTAL", "V-SOUND-FEEDBACK", "V-TILING-KEYS", "V-WORKSPACE-KEYS", "V-TOUCHPAD-SWIPE",
          "V-WINDOW-MOVE-RESIZE", "V-ACCENT-COLOR", "V-A11Y-TREE", "V-SOUND-BALANCE", "V-SOUND-PROFILE",
-         "V-SOUND-PROFILE-RESTART")
+         "V-SOUND-PROFILE-RESTART", "V-SETTINGS-REGION")
 # Judged after the guest's reboot by run_sound_profile_restart, not by run().
 # The lane fails it if that is never reached.
 RESTART_GATE = "V-SOUND-PROFILE-RESTART"
@@ -155,8 +155,7 @@ RESTART_GATE = "V-SOUND-PROFILE-RESTART"
 # Report-only gates run and report in the job log and in
 # shell-gates/<name>-result.json, but never call record(), so they cannot fail
 # the lane. A gate moves into GATES only after a marlin-vm run shows it passing.
-REPORT_ONLY_GATES = ("V-SETTINGS-USERS", "V-SETTINGS-REGION", "V-SETTINGS-PRINTER-ADD",
-                     "V-SETTINGS-NETWORK")
+REPORT_ONLY_GATES = ("V-SETTINGS-USERS", "V-SETTINGS-PRINTER-ADD", "V-SETTINGS-NETWORK")
 # Their verdicts, gate -> (passed, detail), for the lane's last lines.
 VERDICTS = {}
 # QEMU's USB sound card with its 5.1 and 7.1 alternate settings, present only
@@ -2951,7 +2950,7 @@ def run(qmp, agent, out, record, read_ppm):
         gates.gate("V-SOUND-BALANCE", gates.sound_balance)
         gates.gate("V-SOUND-PROFILE", gates.sound_profile)
         gates.report_only("V-SETTINGS-USERS", "settings-users-result.json", gates.settings_users)
-        gates.report_only("V-SETTINGS-REGION", "settings-region-result.json", gates.settings_region)
+        gates.gate("V-SETTINGS-REGION", gates.settings_region)
         gates.report_only("V-SETTINGS-PRINTER-ADD", "settings-printer-add-result.json", gates.settings_printer_add)
         # Last: it takes the guest's network down, which no gate above may see.
         gates.report_only("V-SETTINGS-NETWORK", "settings-network-result.json", gates.settings_network)
