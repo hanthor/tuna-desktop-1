@@ -20,8 +20,7 @@ _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 hot_patch = importlib.util.module_from_spec(_spec)
 _loader.exec_module(hot_patch)
 
-STUB = r'''#!/usr/bin/env python3
-import json, os, sys
+STUB = f"#!{sys.executable}\n" + r'''import json, os, sys
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 if name == "sudo":
@@ -102,6 +101,7 @@ class TunaHotPatchTests(unittest.TestCase):
         self.assertIn("/usr/bin/tuna-compositor", install_targets)
         self.assertIn("/usr/bin/tuna-session", install_targets)
         self.assertIn("/usr/bin/tuna-shell-gtk", install_targets)
+        self.assertIn("/usr/bin/tuna-extensions", install_targets)
         self.assertIn("/usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml", install_targets)
         self.assertIn("/usr/share/glib-2.0/schemas/org.tuna.dictation.gschema.xml", install_targets)
 
@@ -116,6 +116,8 @@ class TunaHotPatchTests(unittest.TestCase):
 
         pkill_calls = [args for name, args in calls if name == "pkill"]
         self.assertEqual(pkill_calls, [["-u", self.current_user(), "-x", "tuna-shell-gtk"]])
+        self.assertIn("five shell restarts", result.stdout)
+        self.assertIn("nested session", result.stdout)
         self.assertIn("logout/re-login is required", result.stdout)
 
     def test_writable_usr_skips_bootc_usr_overlay(self):
@@ -136,10 +138,12 @@ class TunaHotPatchTests(unittest.TestCase):
         self.assertNotIn("tuna-compositor", cargo_calls[0])
 
         install_targets = [args[-1] for name, args in calls if name == "install"]
-        self.assertEqual(install_targets, ["/usr/bin/tuna-shell-gtk"])
+        self.assertEqual(install_targets, ["/usr/bin/tuna-shell-gtk", "/usr/bin/tuna-extensions"])
         self.assertFalse(any(name == "glib-compile-schemas" for name, _ in calls))
         pkill_calls = [args for name, args in calls if name == "pkill"]
         self.assertEqual(pkill_calls, [["-u", self.current_user(), "-x", "tuna-shell-gtk"]])
+        self.assertIn("five shell restarts", result.stdout)
+        self.assertIn("nested session", result.stdout)
         self.assertNotIn("logout/re-login is required", result.stdout)
 
     def test_schemas_only_skips_cargo_and_pkill(self):
@@ -171,14 +175,23 @@ class TunaHotPatchTests(unittest.TestCase):
             [["-Dm0755", str(ROOT / "runa" / "target" / "debug" / "runa-tuna"), "/usr/bin/runa-tuna"]],
         )
         pkill_calls = [args for name, args in calls if name == "pkill"]
-        self.assertEqual(pkill_calls, [["-u", self.current_user(), "-x", "runa-tuna"]])
+        self.assertEqual(pkill_calls, [])
+        self.assertIn("not supervised by default", result.stdout)
+        self.assertIn("TUNA_SHELL_BIN", result.stdout)
         self.assertNotIn("logout/re-login is required", result.stdout)
+
+        dry_result, dry_calls = self.run_hot_patch("--dry-run", "runa-tuna", usr_ro=False)
+        self.assertEqual(dry_result.returncode, 0, dry_result.stderr)
+        self.assertEqual([name for name, _ in dry_calls if name != "findmnt"], [])
+        self.assertNotIn("[dry-run] pkill", dry_result.stdout)
+        self.assertIn("not supervised by default", dry_result.stdout)
 
     def test_component_flag_comma_separated_and_unknown_rejected(self):
         result, calls = self.run_hot_patch("--component", "shell-gtk,schemas", usr_ro=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         install_targets = [args[-1] for name, args in calls if name == "install"]
         self.assertIn("/usr/bin/tuna-shell-gtk", install_targets)
+        self.assertIn("/usr/bin/tuna-extensions", install_targets)
         self.assertIn("/usr/share/glib-2.0/schemas/org.tuna.shell.gschema.xml", install_targets)
         self.assertNotIn("/usr/bin/tuna-compositor", install_targets)
 
@@ -200,8 +213,11 @@ class TunaHotPatchTests(unittest.TestCase):
                     self.assertIn("already writable", result.stdout)
                 self.assertIn("/usr/bin/tuna-compositor", result.stdout)
                 self.assertIn("/usr/bin/tuna-shell-gtk", result.stdout)
+                self.assertIn("/usr/bin/tuna-extensions", result.stdout)
                 self.assertIn("glib-compile-schemas /usr/share/glib-2.0/schemas", result.stdout)
                 self.assertIn(f"pkill -u {self.current_user()} -x tuna-shell-gtk", result.stdout)
+                self.assertIn("five shell restarts", result.stdout)
+                self.assertIn("nested session", result.stdout)
                 self.assertIn("logout/re-login is required", result.stdout)
 
     def test_release_no_sudo_and_no_restart(self):
@@ -260,11 +276,24 @@ class TunaHotPatchTests(unittest.TestCase):
             with mock.patch.object(os, "statvfs", return_value=FakeStatVfs(0)):
                 self.assertFalse(hot_patch.is_usr_read_only(Path("/usr")))
 
+    def test_shell_gtk_install_does_not_depend_on_prebuilt_extensions_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_root = Path(tmp)
+            usr_dir = empty_root / "usr"
+            buf = []
+            with mock.patch("builtins.print", side_effect=lambda *a, **kw: buf.append(" ".join(str(x) for x in a))):
+                hot_patch.install_components(["shell-gtk"], empty_root, usr_dir, release=False, use_sudo=False, dry_run=True)
+            out = "\n".join(buf)
+            self.assertIn(str(usr_dir / "bin" / "tuna-shell-gtk"), out)
+            self.assertIn(str(usr_dir / "bin" / "tuna-extensions"), out)
+
     def test_missing_bootc_when_usr_read_only_fails_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
+            usr_dir = tmp_path / "usr"
+            usr_dir.mkdir()
             for name in ("findmnt", "cargo", "install", "glib-compile-schemas", "pkill", "sudo"):
                 stub_path = bin_dir / name
                 stub_path.write_text(STUB, encoding="utf-8")
@@ -272,7 +301,13 @@ class TunaHotPatchTests(unittest.TestCase):
             calls_file = tmp_path / "calls.jsonl"
             calls_file.touch()
             env = dict(os.environ, PATH=str(bin_dir), CALLS=str(calls_file), STUB_USR_RO="1")
-            result = subprocess.run([sys.executable, str(SCRIPT), "schemas"], env=env, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--usr-dir", str(usr_dir), "schemas"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("'bootc' was not found on PATH", result.stderr)
 

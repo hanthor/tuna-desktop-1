@@ -4,9 +4,11 @@
 Builds selected components (`compositor`, `shell-gtk`, `runa-tuna`, `schemas`),
 unlocks `/usr` with `bootc usr-overlay` when `/usr` is read-only, installs the
 updated binaries and GSettings schemas, compiles `/usr/share/glib-2.0/schemas`,
-restarts only the current user's supervised shell (`tuna-shell-gtk` or
-`runa-tuna`), and reports when a logout/re-login is required for compositor
-changes.
+restarts only the current user's supervised `tuna-shell-gtk` shell (spending
+one of the compositor's five shell restarts and also killing any nested
+session's `tuna-shell-gtk` for the same user; `runa-tuna` is not supervised by
+default and is not restarted automatically), and reports when a logout/re-login
+is required for compositor changes.
 
 Default components (when none are specified): compositor, shell-gtk, schemas.
 """
@@ -158,20 +160,9 @@ def install_components(selected: list[str], root: Path, usr_dir: Path, release: 
             )
 
     if "shell-gtk" in selected:
-        run_step(
-            privileged_cmd(
-                ["install", "-Dm0755", str(target_dir / "tuna-shell-gtk"), str(usr_bin / "tuna-shell-gtk")],
-                use_sudo,
-            ),
-            dry_run,
-        )
-        extensions_bin = target_dir / "tuna-extensions"
-        if extensions_bin.is_file():
+        for binary in ("tuna-shell-gtk", "tuna-extensions"):
             run_step(
-                privileged_cmd(
-                    ["install", "-Dm0755", str(extensions_bin), str(usr_bin / "tuna-extensions")],
-                    use_sudo,
-                ),
+                privileged_cmd(["install", "-Dm0755", str(target_dir / binary), str(usr_bin / binary)], use_sudo),
                 dry_run,
             )
 
@@ -209,9 +200,16 @@ def restart_shell_process(process_name: str, user: str, dry_run: bool) -> None:
     """Kill the current user's supervised shell process so the compositor relaunches it."""
     rc = run_step(["pkill", "-u", user, "-x", process_name], dry_run, check=False)
     if dry_run:
+        print(
+            f"tuna-hot-patch: note: restarting {process_name} spends one of the compositor's "
+            f"five shell restarts and also kills any nested session's {process_name} for user {user}."
+        )
         return
     if rc == 0:
-        print(f"tuna-hot-patch: restarted {process_name} for user {user}")
+        print(
+            f"tuna-hot-patch: restarted {process_name} for user {user} "
+            f"(spends one of the compositor's five shell restarts and also kills any nested session's {process_name} for this user)."
+        )
     elif rc == 1:
         print(f"tuna-hot-patch: no running {process_name} process for user {user}")
     else:
@@ -288,7 +286,14 @@ def main(argv: list[str] | None = None) -> int:
             if "shell-gtk" in selected:
                 restart_shell_process("tuna-shell-gtk", user, args.dry_run)
             if "runa-tuna" in selected:
-                restart_shell_process("runa-tuna", user, args.dry_run)
+                print(
+                    "tuna-hot-patch: runa-tuna is not supervised by default (the compositor only "
+                    "supervises tuna-shell-gtk unless started with TUNA_SHELL_BIN or --shell-bin), "
+                    "so it was not killed automatically. If your session was started with "
+                    "TUNA_SHELL_BIN=runa-tuna (or /usr/bin/runa-tuna), run "
+                    f"`pkill -u {user} -x runa-tuna` to restart it; sessions pointed at "
+                    "runa/target/... will not pick up /usr/bin/runa-tuna."
+                )
         if "compositor" in selected:
             print(
                 "tuna-hot-patch: tuna-compositor was replaced; live re-exec is not supported yet, "
