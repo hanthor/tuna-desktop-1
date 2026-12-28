@@ -1177,7 +1177,7 @@ class Workflow(unittest.TestCase):
         self.assertIs(fetch.get('continue-on-error'), True)
         download = fetch['with']
         self.assertEqual(download, {'name': 'marlin-vm', 'path': 'report-artifact'})
-        report, gate = 'settings-users', 'V-SETTINGS-USERS'
+        report, gate = 'settings-printer-add', 'V-SETTINGS-PRINTER-ADD'
 
         def run_step(root):
             summary = root / 'summary.md'
@@ -1271,7 +1271,7 @@ class Workflow(unittest.TestCase):
 
     def test_a_failed_sound_only_measurement_ends_with_its_reason(self):
         step = self.jobs['sound-feedback-report']['steps'][-1]
-        report, gate = 'settings-users', 'V-SETTINGS-USERS'
+        report, gate = 'settings-printer-add', 'V-SETTINGS-PRINTER-ADD'
 
         def run_step(files):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1290,11 +1290,11 @@ class Workflow(unittest.TestCase):
             self.assertEqual(lines[-2], f'::{stop[1]}::')
             return stop[1], lines[1:-2], lines[-1]
 
-        verdict = f'{gate} (report-only): FAIL no name row'
+        verdict = f'{gate} (report-only): FAIL no queue on the server'
         token, body, last = run_step({
             'verdict.txt': verdict + '\n',
             # Neither file ends in a newline: the resume line stays its own.
-            f'{report}-result.json': '{"passed": false,\n::error::injected\n"detail": "no name row"}',
+            f'{report}-result.json': '{"passed": false,\n::error::injected\n"detail": "no queue on the server"}',
             f'{report}.json': 'EARLY' + 'x' * 20000 + 'LATE'})
         self.assertEqual((body[0], last), (verdict, verdict))
         text = '\n'.join(body)
