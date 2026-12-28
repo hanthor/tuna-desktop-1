@@ -315,10 +315,11 @@ passes; until it has passed them, they are no evidence.
   `packaging/marlin/vm-lane/Containerfile.lifecycle` appends it to
   `/usr/share/tuna-vm/environment.conf`, the same way as the colour leg, and
   `ci.yml` builds and retags that layer only for `matrix.profile == lifecycle`.
-  After the session's ownership probe on each boot, `scripts/tuna-vm-lane`
-  calls `tuna-vm-lifecycle`'s `hw-cursor` action, which reads the flag from the
-  session compositor's environment, its `tuna-input` thread and the boot
-  journal's cursor plane lines. With the flag, V-DISPLAY-MANAGER fails unless
+  After the session's ownership probe on each of the leg's five boots (not the
+  integration leg's `--app-integration` boot, which `app-hw-cursor` already
+  gates), `scripts/tuna-vm-lane` calls `tuna-vm-lifecycle`'s `hw-cursor`
+  action, which reads the flag from the session compositor's environment, its
+  `tuna-input` thread and the boot journal's cursor plane lines. With the flag, V-DISPLAY-MANAGER fails unless
   the thread exists and no refused plane call was logged by then, and
   `hw-cursor.json` is the receipt. It does not require a cursor plane in use,
   since `virtio-vga` may offer none. Without the flag, as on a lifecycle image
