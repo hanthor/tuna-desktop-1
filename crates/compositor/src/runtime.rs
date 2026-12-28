@@ -5472,6 +5472,10 @@ impl Runtime {
                 };
                 return;
             }
+            ScrollModeSwipe::Ignored => {
+                self.swipe_target = SwipeTarget::None;
+                return;
+            }
             ScrollModeSwipe::Gnome => {}
         }
         self.swipe_target = match orientation {

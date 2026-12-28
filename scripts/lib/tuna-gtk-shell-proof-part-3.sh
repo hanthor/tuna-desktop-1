@@ -2921,10 +2921,8 @@ xdotool key Escape
 cstate '.overview_open == false' "overview closed after four fingers" || fail G-SCROLL-SWIPE "overview did not close"
 pass G-SCROLL-SWIPE "scroll mode's three-finger swipe moves the strip with niri's snapping and switches workspaces vertically, 300 units each; four fingers open the overview"
 # strip-swipe-fingers (#2028): the sideways swipe that scrolls the strip.
-# With any other count, or 'disabled', GNOME's workspace tracker takes the
-# swipe and the strip stays where it is. That swipe slides sideways, GNOME's
-# 400 units a workspace: 200 hold it half way. Brought back under half way,
-# held still and lifted, it returns to the same workspace.
+# With any other count, or 'disabled', the swipe moves nothing: workspaces
+# are stacked vertically in scroll mode, so no sideways swipe slides them.
 strip_fingers_start() {
     tuna_gsettings_set org.tuna.shell.strip strip-swipe-fingers "$1"
     cstate ".strip_swipe_fingers == $2" "strip-swipe-fingers $1" 10 ||
@@ -2937,8 +2935,8 @@ strip_fingers_start() {
 strip_fingers_still() {
     strip_swipe begin 0 0 "$3" "$2"
     strip_swipe update -200 0 "$(($3 + 10))"
-    cstate ".workspace_slide.in_flight | .following and .axis == \"horizontal\" and .target_dx != 0 and .target_dy == 0 and $swipe_half_way" "$2 fingers half way with $1" ||
-        fail G-SCROLL-SWIPE-FINGERS "200 units sideways with $2 fingers did not hold a sideways slide half way with strip-swipe-fingers $1: $(jq -c '.workspace_slide.in_flight' "$CSTATE")"
+    cstate ".workspace_slide.in_flight == null" "$2 fingers slide no workspace with $1" ||
+        fail G-SCROLL-SWIPE-FINGERS "200 units sideways with $2 fingers slid workspaces with strip-swipe-fingers $1: $(jq -c '.workspace_slide.in_flight' "$CSTATE")"
     cstate ".touchpad_swipe.active and .touchpad_swipe.fingers == $2 and .touchpad_swipe.orientation == \"horizontal\" and (.strip_swipe | not) and .strip_offset == 0 and .strip_view == 0" "$2 fingers leave the strip with $1" ||
         fail G-SCROLL-SWIPE-FINGERS "a $2-finger sideways swipe scrolled the strip with strip-swipe-fingers $1"
     strip_swipe update 50 0 "$(($3 + 20))"
@@ -2962,7 +2960,7 @@ strip_fingers_still disabled 4 47000
 tuna_gsettings_reset org.tuna.shell.strip strip-swipe-fingers
 cstate '.strip_swipe_fingers == 3' "strip-swipe-fingers default" 10 ||
     fail G-SCROLL-SWIPE-FINGERS "the compositor did not follow the strip-swipe-fingers reset"
-# By default a four-finger sideways swipe is the workspace swipe.
+# By default a four-finger sideways swipe moves nothing, as in niri.
 strip_fingers_still default 4 47300
 strip_swipe begin 0 0 48000
 strip_swipe update -150 0 48010
@@ -2971,7 +2969,7 @@ strip_swipe end 0 0 48020
 cstate "(.strip_swipe | not) and .focused == $full_column and .strip_offset > 0" "default flick" ||
     fail G-SCROLL-SWIPE-FINGERS "three fingers did not scroll the strip after strip-swipe-fingers was reset"
 strip_whole "column whole after the finger settings" || fail G-SCROLL-SWIPE-FINGERS "the swipe-focused column is not whole"
-pass G-SCROLL-SWIPE-FINGERS "strip-swipe-fingers four scrolls the strip with four fingers and not three, disabled with neither, live; the default is three; the other sideways swipes slide sideways, 400 units a workspace"
+pass G-SCROLL-SWIPE-FINGERS "strip-swipe-fingers four scrolls the strip with four fingers and not three, disabled with neither, live; the default is three; the other sideways swipes move nothing"
 # strip-swipe-sensitivity and strip-swipe-friction (#2028). The first
 # column takes the full width meanwhile, so it alone is whole at the
 # strip's start, and the strip is long enough for the longest held swipe.

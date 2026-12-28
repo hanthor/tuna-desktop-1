@@ -80,7 +80,7 @@
 - proof:G-SCROLL-WS-KEEP
 - proof:G-SCROLL-WS-VERTICAL
 - proof:G-SCROLL-OVERVIEW-SWIPE
-- cargo:touchpad_swipe::tests::the_window_picker_takes_only_the_vertical_workspace_swipe
+- cargo:touchpad_swipe::tests::scroll_mode_has_no_sideways_workspace_swipe
 - cargo:a_vertical_overview_swipe_takes_300_units_a_workspace
 - cargo:up_and_down_workspace_keys_act_in_scroll_mode_only
 - cargo:up_and_down_workspace_keys_use_the_users_accelerators
