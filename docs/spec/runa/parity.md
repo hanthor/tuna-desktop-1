@@ -164,12 +164,9 @@ Measured in CI run 51709523915, % of visibly different pixels:
 Not compared: blur, which needs a newer GTK than the comparison was made with, light style, high contrast, hovering and pressing (other than previews),
 and anything in motion.
 
-## What is left in the five widest gaps
+## The widest gaps left
 
-Measured in CI on Ubuntu 26.04; the numbers repeat from run to run. tray-menu (11.1 %) is the
-GTK shell's popover lighting up its first row, which GNOME does not do for a pointer click and
-Runa does not copy. drive, network-login, store-pages and app-menu differ in the whole-pixel
-letters of GTK 4.22 and a faint shadow edge, not in layout. Their limits are the measured value plus 0.4.
+tray-menu (11.1 %) is the GTK popover lighting its first row after a click; Runa does not. drive, network-login, store-pages and app-menu differ only in GTK 4.22's whole-pixel letters and a faint shadow edge.
 
 ## Improving an element
 
