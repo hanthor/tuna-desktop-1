@@ -1753,14 +1753,7 @@ fn start_own_notices(core: &Shared) {
     if let Some(shell) = &shell {
         let core = core.clone();
         let tour = core.borrow().layout_tour.is_some();
-        let changed = {
-            let core = core.clone();
-            move || {
-                let core = core.clone();
-                glib::idle_add_local_once(move || refresh(&core));
-            }
-        };
-        Greeter::start(shell, tour, Rc::new(changed), move |greeter| {
+        Greeter::start(shell, tour, move |greeter| {
             core.borrow_mut().greeter = Some(greeter);
             refresh(&core);
         });
