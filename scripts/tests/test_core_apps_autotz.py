@@ -1009,6 +1009,46 @@ class NightLightGeoclueControls(unittest.TestCase):
         self.assertIs(night_light["qualified"], False)
         self.assertNotIn("night-light-restore", desktop.calls)
 
+    def test_failure_message_names_cause_type_and_single_line_detail(self):
+        desktop, night_light = NightLightDesktop(broken={"watch-start"}), {}
+        with self.assertRaises(RuntimeError) as raised:
+            self.stage(desktop, night_light)
+        message = str(raised.exception)
+        self.assertIn("automatic-timezone stage failed", message)
+        self.assertIn("RuntimeError", message)
+        self.assertIn("guest watch-start failed second line", message)
+        self.assertNotIn("\n", message)
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        retained = desktop.retained["automatic-timezone-stage"]
+        self.assertEqual(retained["failure"],
+                         {"type": "RuntimeError",
+                          "detail": "guest watch-start failed\nsecond line"})
+        self.assertEqual(retained["cleanup_errors"], [])
+
+    def test_failure_message_truncates_long_detail_to_300_chars(self):
+        desktop, night_light = NightLightDesktop(), {}
+
+        def boom(domain, operation, **arguments):
+            if operation == "watch-start":
+                raise ValueError("v" * 500 + "\nsecond line")
+            return NightLightDesktop.guest(desktop, domain, operation, **arguments)
+
+        desktop.guest = boom
+        with self.assertRaises(RuntimeError) as raised:
+            self.stage(desktop, night_light)
+        message = str(raised.exception)
+        self.assertIn("ValueError", message)
+        self.assertIn("v" * 300, message)
+        self.assertNotIn("v" * 301, message)
+        self.assertNotIn("\n", message)
+
+    def test_passing_run_result_is_unchanged(self):
+        desktop, night_light = NightLightDesktop(), {}
+        result = self.stage(desktop, night_light)
+        self.assertTrue(result["qualified"])
+        self.assertNotIn("failure", result)
+        self.assertEqual(result["cleanup_errors"], [])
+
 
 class NightLightGuestControls(unittest.TestCase):
     """The guest operations over a mocked gsettings and session bus."""

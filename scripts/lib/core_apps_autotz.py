@@ -531,7 +531,10 @@ def run(desktop, *, manage_fixture=True, night_light=None):
         result["qualified"] = failure is None and not cleanup_errors
         desktop.retain("automatic-timezone-stage", result)
     if failure is not None:
-        raise RuntimeError("actual automatic-timezone stage failed; retained original evidence") from failure
+        detail = " ".join(str(failure).split())[:300]
+        raise RuntimeError(
+            f"actual automatic-timezone stage failed ({type(failure).__name__}: {detail}); "
+            "retained original evidence") from failure
     if cleanup_errors:
         raise RuntimeError("actual automatic-timezone fixture restoration failed: " + str(cleanup_errors))
     return result
