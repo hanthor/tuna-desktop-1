@@ -14,8 +14,11 @@ when it is known to be older than the tunaOS commit.
 
 The service file is found as Linux-PAM finds it: `/etc/pam.d` first, then
 `/usr/etc/pam.d` and `/usr/lib/pam.d`, and the first one present counts. The
-check reads the `auth` line that runs `pam_sss.so`, not the whole stack, so it
-shows what the image ships, not what a login does with it.
+check reads the file's own `auth` rules: some rule runs `pam_sss.so` with
+`require_cert_auth` in a control a failure cannot slip past, and no earlier
+`auth` rule can end the stack first (`sufficient`, `done`, a jump, an include
+the probe does not read). Other PAM files and what a login does with the module
+are not read, so PASS means the file enforces the card, not that a login was tried.
 """
 import argparse
 import hashlib
@@ -148,31 +151,77 @@ def compare_status(commit, fetch):
     return status if status in ("ahead", "identical", "behind", "diverged") else "unknown"
 
 
-# A failing `sufficient` rule falls through to the rules after it, so it does not count.
-STRONG_CONTROLS = ("required", "requisite")
-
-
 def pam_lines(text):
-    """The rules of a PAM file as (type, control, module, arguments): comments
-    cut at `#`, backslash continuations joined, a bracketed control kept whole,
-    and a leading `-` on the type (module may be missing) dropped."""
+    """The rules of a PAM file as (type, control, module, arguments), lowercased
+    where PAM ignores case: comments cut at `#`, backslash continuations
+    joined, a bracketed control kept whole, a leading `-` on the type (module
+    may be missing) dropped, and `@include name` read as `auth include name`
+    (it includes every type)."""
     rules = []
     for line in re.sub(r"\\\n", " ", text).splitlines():
         tokens = re.findall(r"\[[^\]]*\]|\S+", line.split("#", 1)[0])
+        if tokens and tokens[0] == "@include":
+            tokens = ["auth", "include"] + tokens[1:2]
         if len(tokens) >= 3:
-            rules.append((tokens[0].lstrip("-"), tokens[1], tokens[2], tokens[3:]))
+            control = tokens[1] if tokens[1].startswith("[") else tokens[1].lower()
+            rules.append((tokens[0].lstrip("-").lower(), control, tokens[2], tokens[3:]))
     return rules
+
+
+def bracket_actions(control):
+    """`[status=action ...]` as a dict, or None when it is not that."""
+    actions = {}
+    for pair in control[1:-1].split():
+        status, _, action = pair.partition("=")
+        if not status or not action:
+            return None
+        actions[status.lower()] = action.lower()
+    return actions
+
+
+def jumps_or_ends(action):
+    """Does this action skip rules (a number) or end the stack (`done`)?"""
+    return action == "done" or action.isdigit()
 
 
 def enforces_cert_auth(rule):
     """Is this the `auth` rule that makes pam_sss.so demand a certificate, in
-    a control that a failure of it cannot slip past?"""
+    a control that a failure of it cannot slip past? A required or requisite
+    rule, or a bracket control that maps `default` and every other status
+    except `success` to `die` or `bad`. `sufficient`, `optional`, `ignore`,
+    `ok`, `done`, `reset` and a jump let a failure fall through."""
     kind, control, module, arguments = rule
     if kind != "auth" or posixpath.basename(module) != "pam_sss.so" or "require_cert_auth" not in arguments:
         return False
     if control.startswith("["):
-        return bool(re.search(r"\bdefault=(die|bad)\b", control))
-    return control in STRONG_CONTROLS
+        actions = bracket_actions(control)
+        return bool(actions) and actions.get("default") in ("die", "bad") and all(
+            action in ("die", "bad") for status, action in actions.items() if status != "success")
+    return control in ("required", "requisite")
+
+
+def can_end_stack_early(rule):
+    """Can this earlier rule end the `auth` stack, or skip rules, so that a
+    login succeeds without reaching a later rule? `sufficient`, `done`, a
+    jump, and an include or substack of a file the probe does not read can;
+    a control it cannot parse is treated as one that can."""
+    kind, control, _, _ = rule
+    if kind != "auth":
+        return False
+    if control.startswith("["):
+        actions = bracket_actions(control)
+        return actions is None or any(jumps_or_ends(action) for action in actions.values())
+    return control not in ("required", "requisite", "optional")
+
+
+def card_enforced(rules):
+    """Does a login through these rules stop at the card check? Some `auth`
+    rule must enforce it, with no earlier `auth` rule able to end the stack
+    first."""
+    for index, rule in enumerate(rules):
+        if enforces_cert_auth(rule) and not any(can_end_stack_early(earlier) for earlier in rules[:index]):
+            return True
+    return False
 
 
 def socket_state(rootfs):
@@ -196,7 +245,7 @@ def judge(rootfs, commit, source, status):
     path = next((p for p in PAM_FILES if p in rootfs.files or p in rootfs.links), "")
     raw = rootfs.files.get(path, b"")
     text = raw.decode("utf-8", "replace")
-    enforced = any(enforces_cert_auth(rule) for rule in pam_lines(text))
+    enforced = card_enforced(pam_lines(text))
     checks["pam_service"] = {"path": "/" + path if path else "", "sha256": hashlib.sha256(raw).hexdigest() if path in rootfs.files
                              else "", "text": text, "pam_sss_require_cert_auth": enforced}
     if not path:
@@ -205,7 +254,8 @@ def judge(rootfs, commit, source, status):
         reasons.append(f"/{path} is a link to {rootfs.links[path]}, which the probe does not follow")
     elif not enforced:
         reasons.append(f"/{path} has no `auth` rule that runs pam_sss.so with require_cert_auth "
-                       "as required or requisite (or a bracket control with default=die or default=bad)")
+                       "as required or requisite (or a bracket control that sends default and every failure to die or bad), "
+                       "with no earlier `auth` rule that can end the stack first")
     checks["packages"] = {name: name in rootfs.packages for name in PACKAGES}
     reasons += [f"package {name} is not installed" for name in PACKAGES if name not in rootfs.packages]
     enabled, why = socket_state(rootfs)

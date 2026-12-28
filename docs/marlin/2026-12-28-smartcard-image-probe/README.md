@@ -6,7 +6,9 @@ tags below have moved since.
 
 The probe was run on 2026-12-28 against the registry (by digest, no podman).
 PASS needs `/etc/pam.d/gdm-smartcard` with an `auth` rule that runs
-`pam_sss.so require_cert_auth`, sssd, opensc, pcsclite and ccid installed,
+`pam_sss.so require_cert_auth` as `required` or `requisite` (or a bracket
+control sending every failure to `die` or `bad`) and no earlier `auth` rule that
+can end the stack (`sufficient`, `done`, a jump, an include), sssd, opensc, pcsclite and ccid installed,
 `pcscd.socket` enabled, and a base commit not older than tunaOS 56afba964.
 
 | Tag | Digest | Built | tunaOS base | Result |

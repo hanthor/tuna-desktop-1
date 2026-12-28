@@ -158,6 +158,26 @@ class PamRules(unittest.TestCase):
             b"auth [success=ok default=ignore] pam_sss.so require_cert_auth\n",
             # A failing `sufficient` rule falls through to the rules after it.
             b"auth sufficient pam_sss.so require_cert_auth\nauth required pam_permit.so\n",
+            # A failure status that is ignored or accepted lets a wrong or absent card through.
+            b"auth [success=done auth_err=ignore default=die] pam_sss.so require_cert_auth\n",
+            b"auth [success=done default=die auth_err=ok] pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die user_unknown=done] pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die authinfo_unavail=2] pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die cred_err=reset] pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die AUTH_ERR=IGNORE] pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=dies] pam_sss.so require_cert_auth\n",
+            b"auth [default] pam_sss.so require_cert_auth\n",
+            b"auth [] pam_sss.so require_cert_auth\n",
+            # An earlier rule that can end the stack, or skip the card check, comes first.
+            b"auth sufficient pam_permit.so\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth sufficient pam_unix.so\nauth required pam_sss.so require_cert_auth\n",
+            b"auth [success=done default=ignore] pam_unix.so\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth [success=1 default=ignore] pam_succeed_if.so uid = 0\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=ignore bogus] pam_unix.so\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth include system-auth\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth substack system-auth\nauth requisite pam_sss.so require_cert_auth\n",
+            b"@include common-auth\nauth requisite pam_sss.so require_cert_auth\n",
+            b"AUTH SUFFICIENT pam_permit.so\nauth requisite pam_sss.so require_cert_auth\n",
         ):
             with self.subTest(text):
                 self.assertEqual(len(self.reasons(text)), 1)
@@ -170,6 +190,14 @@ class PamRules(unittest.TestCase):
             b"-auth\t[success=done default=die]  pam_sss.so require_cert_auth\n",
             b"auth requisite pam_sss.so \\\n    require_cert_auth\n",
             b"#comment\n\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die auth_err=die user_unknown=bad] pam_sss.so require_cert_auth\n",
+            b"AUTH REQUISITE pam_sss.so require_cert_auth\n",
+            # Earlier rules that cannot end the stack before the card check.
+            b"auth required pam_env.so\nauth optional pam_faildelay.so\nauth requisite pam_sss.so require_cert_auth\n",
+            b"auth [success=ok default=die] pam_env.so\nauth requisite pam_sss.so require_cert_auth\n",
+            b"account include system-auth\nsession include system-auth\nauth requisite pam_sss.so require_cert_auth\n",
+            # A rule after the card check cannot undo a failure of a required one.
+            b"auth requisite pam_sss.so require_cert_auth\nauth sufficient pam_permit.so\n",
         ):
             with self.subTest(text):
                 self.assertEqual(self.reasons(text), [])
