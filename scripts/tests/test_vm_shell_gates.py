@@ -2012,7 +2012,7 @@ def run_world(quirks=(), results=None):
         shell.run(FakeQmp(world), FakeAgent(world), out,
                   lambda name, ok, detail: records.__setitem__(name, (ok, detail)), lambda _path: accent(world))
         steps = json.loads(Path(out, "shell-gates", "steps.json").read_text())
-        result = Path(out, "shell-gates", "settings-users-result.json")
+        result = Path(out, "shell-gates", "settings-printer-add-result.json")
         if results is not None and result.exists():
             results.update(json.loads(result.read_text()))
     return records, world, steps
@@ -2121,7 +2121,7 @@ class EndToEnd(unittest.TestCase):
         for error in (IndexError("boom"), AttributeError("boom")):
             with self.subTest(type(error).__name__):
                 result = {}
-                with mock.patch.object(shell.ShellGates, "settings_users", side_effect=error):
+                with mock.patch.object(shell.ShellGates, "settings_printer_add", side_effect=error):
                     records, _, _ = run_world(results=result)
                 self.assertEqual(records, good)
                 self.assertIs(result["passed"], False)
@@ -2658,25 +2658,30 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("not the saved", evidence["failure"], "the first failure stays in the evidence")
 
     def users_outcome(self, *quirks, real_name=""):
-        """V-SETTINGS-USERS' result and evidence; the blocking gates all pass."""
+        """V-SETTINGS-USERS' result and evidence; the other blocking gates all pass."""
         world, clock, records = World(quirks), Clock(), {}
         world.real_name = real_name
         with tempfile.TemporaryDirectory() as out, mock.patch("time.sleep", clock.sleep), \
                 mock.patch("time.monotonic", clock.monotonic):
             agent = FakeAgent(world)
-            shell.run(FakeQmp(world), agent, out, lambda name, ok, detail: records.__setitem__(name, ok),
+            shell.run(FakeQmp(world), agent, out,
+                      lambda name, ok, detail: records.__setitem__(name, (ok, detail)),
                       lambda _path: accent(world))
-            result, evidence = (json.loads(Path(out, "shell-gates", name).read_text())
-                                for name in ("settings-users-result.json", "settings-users.json"))
-        self.assertEqual(records, dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE}, True))
+            # Gating: the verdict is the lane record, and no result file is written.
+            users_ok, users_detail = records.pop("V-SETTINGS-USERS")
+            result = {"passed": users_ok, "detail": users_detail}
+            evidence = json.loads(Path(out, "shell-gates", "settings-users.json").read_text())
+            self.assertFalse(Path(out, "shell-gates", "settings-users-result.json").exists())
+        self.assertEqual({name: ok for name, (ok, _) in records.items()},
+                         dict.fromkeys(set(shell.GATES) - {shell.RESTART_GATE, "V-SETTINGS-USERS"}, True))
         self.assertFalse(world.qs or world.power_menu or world.end_session or world.auth_dialog, "all closed")
         self.assertNotIn(90, world.windows, "Settings is closed")
         self.assertIsNone(world.users_saved, "the release action ran")
         return world, result, evidence, [(action, *args[:1]) for action, args in agent.calls]
 
     def test_settings_users_renames_by_the_name_row_and_the_log_out_dialog_follows(self):
-        self.assertIn("V-SETTINGS-USERS", shell.REPORT_ONLY_GATES)
-        self.assertNotIn("V-SETTINGS-USERS", shell.GATES)
+        self.assertIn("V-SETTINGS-USERS", shell.GATES)
+        self.assertNotIn("V-SETTINGS-USERS", shell.REPORT_ONLY_GATES)
         for original in ("", "Test User"):
             with self.subTest(original):
                 world, result, evidence, actions = self.users_outcome(real_name=original)
@@ -2820,7 +2825,7 @@ class EndToEnd(unittest.TestCase):
         verdicts = {gate: (passed, detail) for gate, passed, detail in shell.report_only_verdicts()}
         self.assertEqual(tuple(verdicts), shell.REPORT_ONLY_GATES)
         self.assertEqual({gate: passed for gate, (passed, _) in verdicts.items()},
-                         {"V-SETTINGS-USERS": True, "V-SETTINGS-PRINTER-ADD": False})
+                         {"V-SETTINGS-PRINTER-ADD": False})
         self.assertIn("CUPS has no queue", verdicts["V-SETTINGS-PRINTER-ADD"][1])
 
     def test_the_restart_half_never_raises(self):
