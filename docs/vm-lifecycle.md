@@ -1539,12 +1539,24 @@ is recorded and does not fail its boot. `native-reference-context` runs
 
 The step is report-only: its `P-A11Y-05 accessibility preferences pair`
 annotation carries the verdict and each difference, and the job does not fail on
-it. No main run has recorded a comparison yet. Run 51774460971 reported FAIL
-because the GNOME member was incomplete: `the top bar kept the keyboard after
-the overview` stopped the focus and motion parts and the restore. The sequence
-then used the overview to leave the bar. Its Tuna leg also stopped earlier, in
-the switcher step (`overview did not dismiss before prepare`), so there was no
-Tuna member.
+it. Run 51774460971 reported FAIL because the GNOME member was incomplete (`the
+top bar kept the keyboard after the overview` stopped the focus and motion parts
+and the restore; the sequence then used the overview to leave the bar) and its
+Tuna leg stopped earlier in the switcher step (`overview did not dismiss before
+prepare`). On commit `c966be17eea9a9ecfae0e31052965ea8052ef526`, main run
+[52311596546](https://github.com/tuna-os/tuna-desktop/actions/runs/52311596546)
+completed both members: menu and focus passed with only the two documented
+deviations (Color Filter row; GNOME's St panel keeping focus lit while Tuna
+clears it at 2 s), and GNOME's motion was unmeasured under software rendering.
+The pair still reported FAIL on `Tuna: motion reduce open is intermediate` and
+`Tuna: motion reduce close is intermediate` because 7–8 ms QMP grabs caught the
+29–36 ms two-process Wayland surface commit skew (`0.036` s open, `0.029` s
+close) where `tuna-compositor` had already snapped the overview (`0.481–0.511`
+of `0.5116` total pixel change) while `tuna-shell-gtk`'s `search` and `dash`
+surfaces (`1.65%` / `3.06%` of sampled pixels) were still mapping or unmapping.
+`motion_result` in `scripts/lib/vm_a11y_prefs.py` now distinguishes that
+sub-`RESOLVED_SECONDS` surface-sync skew from a multi-frame overview animation
+or slow fade; a post-merge `main` run is still required to confirm.
 
 The fixed route
 `GuestAgent.run("gnome-reference", OP, JSON)` executes only
