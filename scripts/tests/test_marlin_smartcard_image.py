@@ -2,6 +2,7 @@
 import email.message
 import gzip
 import hashlib
+import http.client
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -154,6 +156,8 @@ class PamRules(unittest.TestCase):
             b"auth required pam_sss.so require_cert_authx\n",
             b"auth include pam_sss.so require_cert_auth\n",
             b"auth [success=ok default=ignore] pam_sss.so require_cert_auth\n",
+            # A failing `sufficient` rule falls through to the rules after it.
+            b"auth sufficient pam_sss.so require_cert_auth\nauth required pam_permit.so\n",
         ):
             with self.subTest(text):
                 self.assertEqual(len(self.reasons(text)), 1)
@@ -162,7 +166,7 @@ class PamRules(unittest.TestCase):
         for text in (
             PAM,
             b"auth required pam_sss.so require_cert_auth\n",
-            b"auth sufficient /usr/lib/security/pam_sss.so allow_missing_name require_cert_auth # card\n",
+            b"auth required /usr/lib/security/pam_sss.so allow_missing_name require_cert_auth # card\n",
             b"-auth\t[success=done default=die]  pam_sss.so require_cert_auth\n",
             b"auth requisite pam_sss.so \\\n    require_cert_auth\n",
             b"#comment\n\nauth requisite pam_sss.so require_cert_auth\n",
@@ -331,6 +335,20 @@ class Registry(unittest.TestCase):
         self.assertNotIn("authorization", [key.lower() for key, _ in redirected.header_items()])
 
 
+class BreaksOff(io.BytesIO):
+    """A registry reply that delivers `data` and then fails, as a dropped connection does."""
+
+    def __init__(self, data, error):
+        super().__init__(data)
+        self.error = error
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        if not chunk:
+            raise self.error
+        return chunk
+
+
 def compress(kind, data):
     if kind == "gzip":
         return gzip.compress(data)
@@ -424,6 +442,59 @@ class ReadImage(unittest.TestCase):
         process = spies[0]
         self.assertIsNotNone(process.poll())
         self.assertTrue(process.stdin.closed and process.stdout.closed)
+
+    def test_a_reply_that_breaks_off_in_a_layer_fails_and_reaps_the_decompressor(self):
+        body = compress("gzip", tar_bytes(GOOD) + b"\0" * (1 << 20))
+        for command in (["gzip", "-dc"], ["zstd", "-dc"]):
+            data = body if command[0] == "gzip" else compress("zstd", tar_bytes(GOOD) + b"\0" * (1 << 20))
+            for error in (OSError("connection reset"), http.client.IncompleteRead(b"x", 10)):
+                with self.subTest(command=command[0], error=type(error).__name__):
+                    spies = []
+
+                    class Spy(subprocess.Popen):
+                        def __init__(self, *args, **kwargs):
+                            super().__init__(*args, **kwargs)
+                            spies.append(self)
+                    outcome = []
+
+                    def run():
+                        try:
+                            probe.read_layer(probe.Rootfs(), BreaksOff(data[:len(data) // 2], error), command, "x")
+                        except BaseException as caught:
+                            outcome.append(caught)
+                    with mock.patch.object(probe.subprocess, "Popen", Spy):
+                        thread = threading.Thread(target=run, daemon=True)
+                        thread.start()
+                        thread.join(20)
+                    self.assertFalse(thread.is_alive(), "read_layer hangs on a reply that breaks off")
+                    self.assertEqual(outcome, [error])
+                    self.assertEqual(len(spies), 1)
+                    self.assertIsNotNone(spies[0].poll())
+                    self.assertTrue(spies[0].stdin.closed and spies[0].stdout.closed)
+
+    def test_a_reply_that_breaks_off_in_a_plain_tar_layer_fails(self):
+        error = http.client.IncompleteRead(b"x", 10)
+        with self.assertRaises(http.client.IncompleteRead):
+            probe.read_layer(probe.Rootfs(), BreaksOff(tar_bytes(GOOD)[:600], error), None, "x")
+
+    def test_a_decompressor_that_exits_early_is_the_decompressors_failure(self):
+        with self.assertRaises((OSError, tarfile.TarError)):
+            probe.read_layer(probe.Rootfs(), io.BytesIO(b"not gzip" * (1 << 17)), ["gzip", "-dc"], "x")
+
+    def test_a_reply_that_breaks_off_is_a_failed_image_not_a_crash(self):
+        def reader(ref):
+            raise http.client.IncompleteRead(b"x", 10)
+        stdout, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            self.assertEqual(probe.main(["a:x"], reader), 1)
+            self.assertIn("cannot read the image", sys.stdout.getvalue())
+        finally:
+            sys.stdout = stdout
+
+    def test_a_github_reply_that_breaks_off_is_an_unknown_status(self):
+        def broken(url):
+            raise http.client.IncompleteRead(b"x", 10)
+        self.assertEqual(probe.compare_status("8f4a898", broken), "unknown")
 
     def test_a_corrupt_layer_fails_with_the_decompressors_name(self):
         good = compress("zstd", tar_bytes(GOOD))

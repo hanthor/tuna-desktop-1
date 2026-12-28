@@ -19,6 +19,7 @@ shows what the image ships, not what a login does with it.
 """
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -142,12 +143,13 @@ def compare_status(commit, fetch):
     url = f"https://api.github.com/repos/{TUNAOS_REPO}/compare/{TUNAOS_COMMIT}...{commit}"
     try:
         status = fetch(url).get("status", "")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return "unknown"
     return status if status in ("ahead", "identical", "behind", "diverged") else "unknown"
 
 
-STRONG_CONTROLS = ("required", "requisite", "sufficient")
+# A failing `sufficient` rule falls through to the rules after it, so it does not count.
+STRONG_CONTROLS = ("required", "requisite")
 
 
 def pam_lines(text):
@@ -203,7 +205,7 @@ def judge(rootfs, commit, source, status):
         reasons.append(f"/{path} is a link to {rootfs.links[path]}, which the probe does not follow")
     elif not enforced:
         reasons.append(f"/{path} has no `auth` rule that runs pam_sss.so with require_cert_auth "
-                       "as required, requisite or sufficient")
+                       "as required or requisite (or a bracket control with default=die or default=bad)")
     checks["packages"] = {name: name in rootfs.packages for name in PACKAGES}
     reasons += [f"package {name} is not installed" for name in PACKAGES if name not in rootfs.packages]
     enabled, why = socket_state(rootfs)
@@ -268,7 +270,8 @@ def read_layer(rootfs, blob, command, name):
             rootfs.apply(tar)
         return
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    feeder = threading.Thread(target=feed, args=(blob, process.stdin), daemon=True)
+    failures = []
+    feeder = threading.Thread(target=feed, args=(blob, process.stdin, failures), daemon=True)
     feeder.start()
     code = None
     try:
@@ -277,6 +280,12 @@ def read_layer(rootfs, blob, command, name):
         while process.stdout.read(1 << 20):
             pass
         code = process.wait()
+    except Exception:
+        # `feed` records a broken reply before it closes the pipe, so by now it
+        # is known: say that, not what the cut-off stream made tar say.
+        if failures:
+            raise failures[0] from None
+        raise
     finally:
         if code is None:
             process.kill()
@@ -284,6 +293,8 @@ def read_layer(rootfs, blob, command, name):
         feeder.join()
         process.stdin.close()
         process.wait()
+    if failures:
+        raise failures[0]
     if code:
         raise OSError(f"{command[0]} failed on {name}")
 
@@ -310,14 +321,23 @@ def read_image(ref, arch="amd64", opener=urllib.request.urlopen):
     return digest, rootfs, config, annotations
 
 
-def feed(blob, pipe):
-    """Copy a registry reply into the decompressor."""
+def feed(blob, pipe, failures):
+    """Copy a registry reply into the decompressor, then close its input on
+    every path, so that it ends and `read_layer` is not left waiting on it. A
+    reply that breaks off is added to `failures`. A decompressor that has gone
+    is not one: its exit status says so."""
     try:
         while chunk := blob.read(1 << 20):
             pipe.write(chunk)
-        pipe.close()
-    except (OSError, ValueError):
+    except BrokenPipeError:
         pass
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        failures.append(error)
+    finally:
+        try:
+            pipe.close()
+        except (OSError, ValueError):
+            pass
 
 
 def github(url, opener=urllib.request.urlopen):
@@ -350,7 +370,7 @@ def main(argv=None, reader=read_image, fetch=github):
     for ref in refs:
         try:
             results.append(check(ref, reader, fetch))
-        except (OSError, ValueError, KeyError, tarfile.TarError) as error:
+        except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException) as error:
             results.append({"image": ref, "digest": "", "verdict": "FAIL", "reasons": [f"cannot read the image: {error}"],
                             "checks": {}})
     for result in results:

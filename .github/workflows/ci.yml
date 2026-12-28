@@ -5892,8 +5892,6 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/vm/disk.raw
           sudo podman rmi -a -f >/dev/null 2>&1 || true
           df -h / /mnt
-      # After the assertions, --tour drives a scripted feature tour
-      # through QMP input and records it to tour/tuna-tour.webm.
       # The probe for a published marlin digest that carries tunaOS's smart-card
       # login (#3123), run on unpacked trees: no registry, no VM. The ledger
       # reads its V-MARLIN-SMARTCARD-IMAGE-PROBE from the lifecycle artifact.
@@ -5902,6 +5900,8 @@ jobs:
         run: |
           mkdir -p vm-lane-artifacts/smartcard-image-probe
           scripts/tuna-marlin-smartcard-image-proof --assertions vm-lane-artifacts/smartcard-image-probe/assertions.txt
+      # After the assertions, --tour drives a scripted feature tour
+      # through QMP input and records it to tour/tuna-tour.webm.
       - name: Boot the disk, assert the Tuna Desktop hardware session, record the tour
         if: matrix.profile == 'lifecycle'
         env:
