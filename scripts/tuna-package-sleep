@@ -3,9 +3,11 @@
 
 `measure LABEL` waits, then reads over a fixed window: each package C-state's
 residency (pmc_core), RAPL package watts, i915 interrupts per second, the
-power source, the USB devices and the PCH blocks left powered. A source that
-cannot be read is recorded as "unreadable". It changes nothing but the JSON
-file it saves. Run it as root: pmc_core and RAPL are root-only.
+power source, the USB devices and the PCH blocks left powered, and, to pair a
+depth with the display state (#2924), the i915 FBC and eDP PSR status and the
+format of the primary plane's buffer, read once at the end of the window. A
+source that cannot be read is recorded as "unreadable". It changes nothing but
+the JSON file it saves. Run it as root: pmc_core and RAPL are root-only.
 
 `compare DIR|FILE...` prints saved phases side by side, in the order they were
 measured. Change one thing between phases: a change is called a blocker only
@@ -19,7 +21,13 @@ import sys
 import time
 from pathlib import Path
 
-UNREADABLE = "unreadable"
+# The i915 status files are read by the benchmark's own reader, not a copy.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+from bench_workload import UNREADABLE, display_status  # noqa: E402
+
+# Primary-plane formats with ten and with eight bits per channel.
+TEN_BIT = {"XR30", "AR30", "XB30", "AB30"}
+EIGHT_BIT = {"XR24", "AR24", "XB24", "AB24"}
 # Below this share of the window a state is a blip, not a state that was reached.
 REACHED_PERCENT = 1.0
 
@@ -96,6 +104,54 @@ def usb_devices(root):
     return devices
 
 
+def display_state(root, name):
+    """An i915 debugfs status file (i915_fbc_status, i915_edp_psr_status)."""
+    return display_status(name, root / "sys/kernel/debug")
+
+
+def fbc_summary(text):
+    """"enabled" or "disabled: <reason>" from the first line of the FBC status."""
+    if text == UNREADABLE:
+        return UNREADABLE
+    line = text.splitlines()[0].strip() if text.strip() else UNREADABLE
+    return line[len("FBC "):] if line.startswith("FBC ") else line
+
+
+def psr_summary(text):
+    """The PSR mode and, where the sink reports one, the source state."""
+    if text == UNREADABLE:
+        return UNREADABLE
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    mode = next((line.split(":", 1)[1].strip() for line in lines if line.startswith("PSR mode:")), None)
+    if mode is None:
+        return lines[0] if lines else UNREADABLE
+    status = next((line for line in lines if line.startswith("Source PSR status:")), "")
+    state = status.rpartition("[")[2].rstrip("]").strip() if "[" in status else ""
+    return f"{mode}, status {state}" if state else mode
+
+
+def scanout_format(root):
+    """The pixel format of the visible primary-plane framebuffer(s), with the
+    bits per channel it carries, from i915_display_info; "unreadable" if the
+    file or a visible primary plane is missing."""
+    formats = []
+    for path in sorted((root / "sys/kernel/debug").glob("dri/*/i915_display_info")):
+        primary = False
+        for line in (read(path.parent, path.name) or "").splitlines():
+            line = line.strip()
+            if line.startswith("[PLANE:"):
+                primary = "type=PRIMARY" in line
+            elif primary and line.startswith("uapi: [FB:") and "visible=yes" in line:
+                fourcc = line.split("]", 1)[1].split()[0].rstrip(",")
+                bits = ("ten" if fourcc in TEN_BIT else "eight" if fourcc in EIGHT_BIT else "")
+                text = f"{fourcc} ({bits} bits per channel)" if bits else fourcc
+                if text not in formats:
+                    formats.append(text)
+        if formats:
+            break
+    return ", ".join(formats) or UNREADABLE
+
+
 def measure(root, label, settle, seconds, wait=time.sleep, clock=time.monotonic):
     wait(settle)
     states, energy, irqs, start = cstates(root), rapl_energy(root), i915_irqs(root), clock()
@@ -125,6 +181,9 @@ def measure(root, label, settle, seconds, wait=time.sleep, clock=time.monotonic)
         "i915_irqs_per_s": rate,
         "usb_devices": usb_devices(root),
         "powered_blocks": powered_blocks(root),
+        "i915_fbc_status": display_state(root, "i915_fbc_status"),
+        "i915_edp_psr_status": display_state(root, "i915_edp_psr_status"),
+        "scanout_format": scanout_format(root),
     }
 
 
@@ -166,7 +225,10 @@ def compare(phases):
 
     rows = [["phase"] + [phase["label"] for phase in phases],
             ["power source"] + [phase["power_source"] for phase in phases],
-            ["deepest state"] + [deepest(phase) for phase in phases]]
+            ["deepest state"] + [deepest(phase) for phase in phases],
+            ["FBC"] + [fbc_summary(phase.get("i915_fbc_status", UNREADABLE)) for phase in phases],
+            ["PSR"] + [psr_summary(phase.get("i915_edp_psr_status", UNREADABLE)) for phase in phases],
+            ["scanout format"] + [phase.get("scanout_format", UNREADABLE) for phase in phases]]
     rows += [[name] + [residency(phase, name) for phase in phases]
              for name in sorted(names, key=state_number)]
     rows += [["RAPL package W"] + [str(phase["rapl_watts"]) for phase in phases],
