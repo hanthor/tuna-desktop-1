@@ -83,6 +83,9 @@ and the size of pictures, which it decodes there too.
 The compositor takes all pictures. The tool uses its `ScreenshotOutputs` and `ScreenshotWindows`,
 which answer the supervised shell only and not while the screen is locked; Runa takes their files
 away as it reads them. `disable-save-to-disk` is read for each picture.
+`runa/screenshot-windows` checks that Window mode lists the open windows in both layouts.
+A compositor that answers a reply of another shape than `a(tsbiiiiss)` leaves it empty, so Runa and
+the compositor must come from the same commit.
 
 Show Pointer (P) puts the pointer into the frozen screen, and so into a picture of an area or a
 monitor, where it was when the tool opened. It is off at first and stays as it was left until the
@@ -479,11 +482,10 @@ The GTK shell's own files say when (`runa/src/notify.rs` stands in for its `noti
 - A network with a login page. A click opens GNOME's portal helper, where that is installed.
 - A drive that was mounted, with the apps for what is on it. An encrypted one [asks for its
   password](prompts.md) first.
-- The welcome, once for a user who isn't root and not on a live medium. It offers the whole
-  [tour](#tours), online accounts and setting up an AI agent, each where it is there
-  (`welcome_offers.rs`). Choosing one sets the dialog aside in a window (`runa/src/welcome.rs`),
-  which the tour takes away until it ends. An agent whose app is still to be installed is offered
-  once, when it comes. `runa/welcome` checks this.
+- The welcome, once for a user who isn't root and not on a live medium. It offers the
+  [tour](#tours) (`welcome_offers.rs`), which takes the dialog away until it ends and returns it as
+  a window (`runa/src/welcome.rs`). Online accounts and AI agent setup are GNOME Initial Setup's.
+  `runa/welcome` checks this.
 
 What is louder than 100 % is turned down when the shell starts and when the user doesn't allow it
 any more, and stays muted if it was.

@@ -1753,14 +1753,7 @@ fn start_own_notices(core: &Shared) {
     if let Some(shell) = &shell {
         let core = core.clone();
         let tour = core.borrow().layout_tour.is_some();
-        let changed = {
-            let core = core.clone();
-            move || {
-                let core = core.clone();
-                glib::idle_add_local_once(move || refresh(&core));
-            }
-        };
-        Greeter::start(shell, tour, Rc::new(changed), move |greeter| {
+        Greeter::start(shell, tour, move |greeter| {
             core.borrow_mut().greeter = Some(greeter);
             refresh(&core);
         });
@@ -2613,29 +2606,12 @@ fn execute(core: &Shared, cmd: Cmd) {
     }
     if let Cmd::Welcomed(id, offer) = cmd {
         let greeter = core.borrow().greeter.clone();
-        let was_modal = core
-            .borrow()
-            .session
-            .welcome
-            .as_ref()
-            .is_some_and(|w| w.modal);
-        let Some(offer) = greeter.and_then(|g| g.choose(id, offer)) else {
+        let Some(Offer::Tour) = greeter.and_then(|g| g.choose(id, offer)) else {
             return;
         };
         execute(core, Cmd::CloseOverview);
-        match offer {
-            Offer::Tour => {
-                let whole = layout_guide::Answer::Take(Layout::Windowed);
-                execute(core, Cmd::LayoutTour(whole));
-            }
-            // It comes up over the window that the dialog becomes first.
-            _ if was_modal => {
-                let wait = adw::shell::time(adw::shell::FADE) + 0.25;
-                let open = move || offer.open();
-                glib::timeout_add_local_once(Duration::from_secs_f32(wait), open);
-            }
-            _ => offer.open(),
-        }
+        let whole = layout_guide::Answer::Take(Layout::Windowed);
+        execute(core, Cmd::LayoutTour(whole));
         return;
     }
     if let Cmd::LayoutTour(answer) = cmd {
@@ -4039,10 +4015,18 @@ pub const GNOME_SETTINGS: &str = "org.gnome.Settings";
 
 /// Big enough for search results, and for the dash on a screen of twice the density.
 fn app_icon(name: &str) -> Option<rune::Pixels> {
-    let load = |name: &str| adw::icon::picture(name, 96, 2, adw::shell::overview_text());
+    app_icon_in(name, &app_icons::HicolorSizes::scan(&icon_data_dirs()))
+}
+
+fn icon_data_dirs() -> Vec<std::path::PathBuf> {
     let mut data_dirs = vec![glib::user_data_dir()];
     data_dirs.extend(glib::system_data_dirs());
-    app_icons::find(name, load, &data_dirs)
+    data_dirs
+}
+
+fn app_icon_in(name: &str, sizes: &app_icons::HicolorSizes) -> Option<rune::Pixels> {
+    let load = |name: &str| adw::icon::picture(name, 96, 2, adw::shell::overview_text());
+    app_icons::find(name, load, sizes)
 }
 
 /// Lists the applications now and whenever one is installed or removed.
@@ -4054,13 +4038,14 @@ fn watch_apps(core: &Shared) {
         std::thread::spawn(move || {
             let provider = apps::AppProvider::system();
             let entries = provider.apps().to_vec();
+            let sizes = app_icons::HicolorSizes::scan(&icon_data_dirs());
             let mut shown: Vec<App> = entries
                 .iter()
                 .map(|e| App {
                     id: e.app_id.clone(),
                     name: e.name.clone(),
                     keywords: e.keywords.iter().chain(&e.generic_name).cloned().collect(),
-                    icon: e.icon.as_deref().and_then(app_icon),
+                    icon: e.icon.as_deref().and_then(|name| app_icon_in(name, &sizes)),
                 })
                 .collect();
             // One Settings is enough: the one the shell opens.
@@ -4068,8 +4053,8 @@ fn watch_apps(core: &Shared) {
                 shown.retain(|a| a.id != GNOME_SETTINGS);
             }
             shown.sort_by_key(|a| a.name.to_lowercase());
-            let classes = launcher::read_classes(&entries, &apps::default_app_dirs());
-            let no_icon = app_icon("application-x-executable");
+            let classes = launcher::read_classes(&entries);
+            let no_icon = app_icon_in("application-x-executable", &sizes);
             let _ = found.send_blocking((provider, entries, classes, shown, no_icon));
         });
     };

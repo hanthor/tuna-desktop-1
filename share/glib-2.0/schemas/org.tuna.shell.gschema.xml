@@ -117,15 +117,6 @@
         diagnosis. Compass reads the same key on Tuna.
       </description>
     </key>
-    <key name="agent-offer-pending" type="b">
-      <default>false</default>
-      <summary>The welcome's agent offer is still to be made</summary>
-      <description>
-        Set by the welcome dialog when Flatpak's preinstall lists Agents but
-        it is not installed yet; cleared when the offer is made, or once
-        default-agent is set.
-      </description>
-    </key>
   </schema>
   <schema id="org.tuna.shell.wm" path="/org/tuna/shell/wm/">
     <key name="layout-mode" enum="org.tuna.shell.LayoutMode">
@@ -187,6 +178,18 @@
       <description>
         Dragging a window to a work-area corner tiles it to that quarter.
         Off by default to match GNOME Shell 51.
+      </description>
+    </key>
+    <key name="round-corner-app-ids" type="as">
+      <default>['zen', 'zen-browser', 'app.zen_browser.zen']</default>
+      <summary>Apps whose windows get rounded corners</summary>
+      <description>
+        Application ids (a window's Wayland app id) of apps whose windows
+        draw square corners although the desktop's windows are rounded
+        (Zen Browser). While such a window floats or sits in the scrolling
+        strip, the compositor clips its corners to the 15 px radius of
+        libadwaita windows. Maximized, tiled and fullscreen windows stay
+        square. An empty list turns it off.
       </description>
     </key>
   </schema>

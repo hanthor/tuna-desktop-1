@@ -1556,7 +1556,8 @@ fn an_icon_that_comes_out_empty_is_replaced() {
     };
     let dirs = [dir.path().join("home"), dir.path().join("system")];
     let shown = |name: &str| {
-        let picture = app_icons::find(name, themed, &dirs).expect("a picture");
+        let picture = app_icons::find(name, themed, &app_icons::HicolorSizes::scan(&dirs))
+            .expect("a picture");
         let rgba = picture.rgba();
         assert!(rgba.chunks(4).any(|p| p[3] > 0), "{name} is transparent");
         [rgba[0], rgba[1], rgba[2]]
@@ -1584,7 +1585,7 @@ fn an_icon_that_comes_out_empty_is_replaced() {
             sizes.borrow_mut().push(name.to_owned());
             themed(name)
         },
-        &dirs,
+        &app_icons::HicolorSizes::scan(&dirs),
     );
     assert!(sizes.borrow()[1].contains("128x128"), "{sizes:?}");
     assert!(sizes.borrow()[2].contains("64x64"), "{sizes:?}");

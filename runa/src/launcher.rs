@@ -4,7 +4,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gio::prelude::*;
@@ -165,22 +164,13 @@ pub fn resolver(
 }
 
 /// Every app's `StartupWMClass`. When two have the same, the one of that name gets it.
-pub fn read_classes(entries: &[AppEntry], dirs: &[PathBuf]) -> HashMap<String, String> {
+pub fn read_classes(entries: &[AppEntry]) -> HashMap<String, String> {
     let mut classes = HashMap::new();
     for entry in entries {
-        let file = desktop_id(&entry.app_id);
-        let Some(path) = dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file()) else {
-            continue;
-        };
-        let keys = glib::KeyFile::new();
-        if keys.load_from_file(path, glib::KeyFileFlags::NONE).is_err() {
-            continue;
-        }
-        if let Ok(class) = keys.string("Desktop Entry", "StartupWMClass")
-            && !class.is_empty()
-            && (class == entry.app_id || !classes.contains_key(class.as_str()))
+        if let Some(class) = &entry.startup_wm_class
+            && (*class == entry.app_id || !classes.contains_key(class))
         {
-            classes.insert(class.to_string(), entry.app_id.clone());
+            classes.insert(class.clone(), entry.app_id.clone());
         }
     }
     classes
@@ -687,19 +677,19 @@ pub mod tests {
 
     #[test]
     fn windows_are_found_by_their_class() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |id: &str, class: &str| {
-            let text = format!("[Desktop Entry]\nType=Application\nName={id}\nExec=true\n{class}");
-            std::fs::write(dir.path().join(format!("{id}.desktop")), text).unwrap();
+        let with_class = |id: &str, class: Option<&str>| AppEntry {
+            startup_wm_class: class.map(str::to_owned),
+            ..entry(id, id)
         };
-        write("code", "StartupWMClass=Code\n");
-        write("code-url-handler", "StartupWMClass=Code\n");
-        write("plain", "");
-        write("own", "StartupWMClass=shared\n");
-        write("shared", "StartupWMClass=shared\n");
         let ids = ["code", "code-url-handler", "own", "plain", "shared"];
-        let entries = ids.map(|id| entry(id, id));
-        let classes = read_classes(&entries, &[dir.path().to_owned()]);
+        let entries = [
+            with_class("code", Some("Code")),
+            with_class("code-url-handler", Some("Code")),
+            with_class("own", Some("shared")),
+            with_class("plain", None),
+            with_class("shared", Some("shared")),
+        ];
+        let classes = read_classes(&entries);
         let find = |name| app_of(&classes, name, &ids);
         assert_eq!(find("Code"), Some("code"));
         assert_eq!(find("shared"), Some("shared"));

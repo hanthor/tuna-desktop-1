@@ -2071,6 +2071,31 @@ jobs:
           name: corner-tiling
           path: ${{ runner.temp }}/corner-tiling/
           retention-days: ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && 7 || 14 }}
+      - name: Verify rounded corners of listed apps
+        if: ${{ !cancelled() && steps.desktop-deps.outcome == 'success' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci-grid/fixed
+          # Without surfaceless EGL the drawing tests must fail, not skip.
+          TUNA_REQUIRE_ROUND_CORNER_GL: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/round-corners"
+          if cargo test --locked -p tuna-compositor --lib -- \
+            a_listed_apps only_floating_and_strip_windows_are_rounded \
+            round_corner_app_ids_default_and_update_live \
+            ship_schema_rounds_zen_browser_by_default > "$RUNNER_TEMP/round-corners/test.log" 2>&1 \
+            && grep -q '^test result: ok. 7 passed' "$RUNNER_TEMP/round-corners/test.log"; then
+            cat "$RUNNER_TEMP/round-corners/test.log"
+            printf '%s\n' 'G-ROUND-CORNERS pass A window of an app on round-corner-app-ids (Zen Browser by default) is drawn with clipped round corners at rest, under a tint or modal dim, at a fractional scale, and while it opens, minimizes, restores and changes size, and on a strip window the output cuts; tiled, maximized, fullscreen and unlisted windows stay square' > "$RUNNER_TEMP/round-corners/assertions.txt"
+          else
+            cat "$RUNNER_TEMP/round-corners/test.log"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: round-corners
+          path: ${{ runner.temp }}/round-corners/
+          retention-days: ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && 7 || 14 }}
       # Mosaic (experiment) per output (#2036): the nested session has one
       # output, so real Wayland clients on synthetic outputs prove it. So
       # does the least recently used window shrinking first (#2037).
@@ -6584,6 +6609,10 @@ jobs:
           path: ledger-in/corner-tiling
       - uses: actions/download-artifact@v8.0.2
         with:
+          name: round-corners
+          path: ledger-in/round-corners
+      - uses: actions/download-artifact@v8.0.2
+        with:
           name: mosaic-outputs
           path: ledger-in/mosaic-outputs
       - uses: actions/download-artifact@v8.0.2
@@ -6720,6 +6749,7 @@ jobs:
             --assertions ledger-in/installed/controls/assertions.txt \
             --assertions ledger-in/scroll-layout-settings/assertions.txt \
             --assertions ledger-in/corner-tiling/assertions.txt \
+            --assertions ledger-in/round-corners/assertions.txt \
             --assertions ledger-in/mosaic-outputs/assertions.txt \
             --assertions ledger-in/clouddrive/assertions.txt \
             --assertions ledger-in/clouddrive-mount/assertions.txt \
