@@ -81,7 +81,7 @@ fn prune(directory: &Path, budget: u64) {
             Some((metadata.modified().ok()?, metadata.len(), entry.path()))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     let mut kept = 0;
     for (index, (_, length, path)) in files.into_iter().enumerate() {
         kept += length;

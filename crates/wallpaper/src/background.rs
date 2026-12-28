@@ -147,7 +147,9 @@ impl PlacedImage {
             || Self {
                 physical,
                 pixels: rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|px| {
                         let alpha = f64::from(px[3]) / 255.0;
                         [

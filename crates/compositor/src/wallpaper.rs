@@ -1105,6 +1105,7 @@ type PlacementCache = std::sync::Mutex<
 struct BackgroundCaches {
     images: ImageCache,
     placed: PlacementCache,
+    persistent_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1236,7 +1237,13 @@ impl Wallpaper {
 
     /// Empty wallpaper (solid clear until a drop file appears).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            image_cache: std::sync::Arc::new(BackgroundCaches {
+                persistent_root: crate::placed_cache::root(),
+                ..Default::default()
+            }),
+            ..Self::default()
+        }
     }
 
     /// Mutter's `invalidate_monitor_backgrounds` on `monitors-changed`:
@@ -1440,7 +1447,6 @@ impl Wallpaper {
                             settings,
                             geometry,
                             &image_cache,
-                            crate::placed_cache::root().as_deref(),
                         )
                     } else {
                         load_static_wallpaper(
@@ -2588,7 +2594,6 @@ fn load_animation_wallpaper(
     settings: PictureSettings,
     geometry: Geometry,
     caches: &BackgroundCaches,
-    cache_root: Option<&std::path::Path>,
 ) -> Option<Vec<u8>> {
     let unchanged = || {
         FileIdentity::for_uri(uri) == identity
@@ -2650,7 +2655,9 @@ fn load_animation_wallpaper(
         }) {
             return Keyframe::Placed(found);
         }
-        let stored = cache_root
+        let stored = caches
+            .persistent_root
+            .as_deref()
             .map(|root| crate::placed_cache::path(root, &key.0, settings.placement, geometry));
         let mut raster = false;
         let decodable = std::cell::Cell::new(true);
@@ -5027,8 +5034,7 @@ mod tests {
                 original.references.clone(),
                 PictureSettings::default(),
                 test_geometry(),
-                &BackgroundCaches::default(),
-                None
+                &BackgroundCaches::default()
             )
             .is_none(),
             "stale source worker cannot publish old image identity"
@@ -5048,8 +5054,7 @@ mod tests {
                 changed.references,
                 PictureSettings::default(),
                 test_geometry(),
-                &BackgroundCaches::default(),
-                None
+                &BackgroundCaches::default()
             )
             .is_none(),
             "stale XML worker cannot publish after descriptor replacement"
@@ -5301,7 +5306,6 @@ mod tests {
             PictureSettings::default(),
             test_geometry(),
             &caches,
-            None,
         )
         .is_none());
         assert!(load_animation_wallpaper(
@@ -5312,7 +5316,6 @@ mod tests {
             PictureSettings::default(),
             test_geometry(),
             &caches,
-            None,
         )
         .is_some());
     }
@@ -5351,17 +5354,20 @@ mod tests {
                 PictureSettings::default(),
                 test_geometry(),
                 caches,
-                Some(&cache),
             )
             .unwrap()
         };
-        let first = render(&BackgroundCaches::default());
+        let persistent = || BackgroundCaches {
+            persistent_root: Some(cache.clone()),
+            ..Default::default()
+        };
+        let first = render(&persistent());
         let stored: Vec<_> = std::fs::read_dir(&cache).unwrap().flatten().collect();
         assert_eq!(stored.len(), 1);
-        assert_eq!(render(&BackgroundCaches::default()), first);
+        assert_eq!(render(&persistent()), first);
 
         std::fs::write(stored[0].path(), vec![0u8; 8 * 8 * 4]).unwrap();
-        let from_disk = render(&BackgroundCaches::default());
+        let from_disk = render(&persistent());
         assert_ne!(
             from_disk, first,
             "the second session read the cache file, not the picture"
