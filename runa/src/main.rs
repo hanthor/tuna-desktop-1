@@ -206,6 +206,7 @@ mod keyboard_aids;
 mod keyboard_shortcuts;
 mod keynav;
 mod keysyms;
+mod last_appearance;
 mod labels;
 mod launcher;
 mod layout_guide;
@@ -373,6 +374,7 @@ fn main() {
     tuna_shell_agents::set_program(NAME);
     words::start();
     guard::start();
+    last_appearance::start();
     motion::start();
     adw::icon::add(include!(concat!(env!("OUT_DIR"), "/icons.rs")));
     surfaces::run();
