@@ -82,6 +82,10 @@
 - proof:G-SCROLL-OVERVIEW-ORDER
 - cargo:scroll_mode_previews_keep_the_strips_horizontal_order
 - cargo:a_vertical_scroll_steps_the_column_one_workspace_at_a_time
+- cargo:a_vertical_scroll_steps_the_open_overviews_column_one_workspace_at_a_time
+- cargo:a_scroll_outside_the_scroll_mode_overview_is_left_alone
+- cargo:a_scroll_over_a_layer_surface_is_the_surfaces_own
+- cargo:a_scroll_over_a_popup_is_the_popups_own
 - proof:G-SCROLL-OVERVIEW-SWIPE
 - cargo:touchpad_swipe::tests::the_window_picker_takes_only_the_vertical_workspace_swipe
 - cargo:a_vertical_overview_swipe_takes_300_units_a_workspace

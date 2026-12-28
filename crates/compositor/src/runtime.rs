@@ -5046,43 +5046,22 @@ impl Runtime {
         }
     }
 
-    /// A vertical scroll over the window picker of scroll mode moves its
-    /// column of workspaces one at a time, the windows staying where they
-    /// are in each card. Not over the dash, a menu or other shell surface
-    /// (they scroll themselves), the app grid or the search results.
-    /// Whether the scroll was consumed.
+    /// [`overview_wheel_step`] for the state the runtime holds. Whether the
+    /// scroll was consumed.
     fn overview_wheel_input(&mut self, input: &ManagerInput) -> bool {
-        let ManagerInput::Axis {
-            vertical,
-            source,
-            stop,
-            time,
-            ..
-        } = *input
-        else {
-            return false;
+        let gate = OverviewWheelGate {
+            overview_open: self.control.overview_open(),
+            app_grid: self.overview_app_grid,
+            search: self.overview_search,
+            secondary: self.swipe_over_secondary(),
         };
-        if !self.control.overview_open()
-            || self.manager.session_mode() != crate::windows::SessionMode::Scroll
-            || self.overview_app_grid
-            || self.overview_search
-            || self.swipe_over_secondary()
-        {
-            return false;
-        }
-        let pos = self.manager.pointer_pos();
-        if crate::layer::topmost_layer_at(&self.state, pos.x as i32, pos.y as i32).is_some()
-            || self.manager.popup_at(&self.state, pos).is_some()
-        {
-            return false;
-        }
-        let step = self
-            .overview_wheel
-            .feed(vertical, source, stop.vertical, time);
-        if step != 0 {
-            self.manager.switch_relative(&mut self.state, step);
-        }
-        true
+        overview_wheel_step(
+            &mut self.overview_wheel,
+            &mut self.manager,
+            &mut self.state,
+            gate,
+            input,
+        )
     }
 
     /// Whether a key waits for the search entry of an overview that opens
@@ -16096,6 +16075,62 @@ fn input_time(input: &ManagerInput) -> u64 {
         | ManagerInput::TouchCancel { time } => u64::from(time),
         ManagerInput::RelativeMotion { utime, .. } => utime / 1000,
     }
+}
+
+/// What the runtime knows of the overview when a scroll arrives
+/// ([`overview_wheel_step`]).
+#[derive(Debug, Clone, Copy)]
+struct OverviewWheelGate {
+    overview_open: bool,
+    /// The overview shows the app grid.
+    app_grid: bool,
+    /// The overview shows search results.
+    search: bool,
+    /// The pointer is over a secondary monitor the workspaces leave alone.
+    secondary: bool,
+}
+
+/// A vertical scroll over the window picker of scroll mode moves its
+/// column of workspaces one at a time, the windows staying where they
+/// are in each card. Not over the dash, a menu or other shell surface
+/// (they scroll themselves), the app grid or the search results.
+/// Whether the scroll was consumed.
+fn overview_wheel_step(
+    wheel: &mut crate::overview::WheelSteps,
+    manager: &mut WindowManager,
+    state: &mut State,
+    gate: OverviewWheelGate,
+    input: &ManagerInput,
+) -> bool {
+    let ManagerInput::Axis {
+        vertical,
+        source,
+        stop,
+        time,
+        ..
+    } = *input
+    else {
+        return false;
+    };
+    if !gate.overview_open
+        || manager.session_mode() != crate::windows::SessionMode::Scroll
+        || gate.app_grid
+        || gate.search
+        || gate.secondary
+    {
+        return false;
+    }
+    let pos = manager.pointer_pos();
+    if crate::layer::topmost_layer_at(state, pos.x as i32, pos.y as i32).is_some()
+        || manager.popup_at(state, pos).is_some()
+    {
+        return false;
+    }
+    let step = wheel.feed(vertical, source, stop.vertical, time);
+    if step != 0 {
+        manager.switch_relative(state, step);
+    }
+    true
 }
 
 #[cfg(test)]
