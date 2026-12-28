@@ -2231,6 +2231,8 @@ impl OverviewMotion {
 
     /// A preview drag began: start GNOME's shrink.
     pub fn drag_begin(&mut self, motion: MotionPolicy) {
+        // An earlier drop's revert ends with the new drag.
+        self.revert = None;
         self.dragging = true;
         self.drag_shrink = Tween::settled(0.0);
         self.drag_shrink.retarget(
@@ -2261,8 +2263,25 @@ impl OverviewMotion {
         }
     }
 
+    /// Whether a revert's 750 ms fade is still running. GNOME's window
+    /// drag ends (`_onWindowDragEnd`, so the dash fades back) only once
+    /// that transition completes.
+    pub fn reverting(&self) -> bool {
+        self.revert.as_ref().is_some_and(|(_, t)| !t.done())
+    }
+
+    /// Whether GNOME's window drag is on, which dims the dash: a preview
+    /// is held (`dragged`), or a drop that changed nothing is still
+    /// fading back in. Every other drop ends it at once.
+    pub fn window_drag(&self, dragged: bool) -> bool {
+        dragged || self.reverting()
+    }
+
     /// A drop that moved the window: the scene's own change animates it.
     pub fn drag_released(&mut self) {
+        // The drag is over, and so is any earlier drop's revert: only
+        // `drag_revert` starts one, after this.
+        self.revert = None;
         self.dragging = false;
         self.drag_shrink = Tween::settled(0.0);
     }
@@ -8075,6 +8094,127 @@ mod tests {
                 "{what}: opacity {opacity}, GNOME {alpha}"
             );
         }
+    }
+
+    /// GNOME 51.2's accepted drop that changes nothing (run 52192615687,
+    /// artifact gnome51-overview-drag, image `b8a58560…`, the
+    /// `drag-revert` direction): the dragged preview is back in its slot
+    /// at once and its opacity eases from 0 to 255 over 750 ms
+    /// `EASE_OUT_QUAD`, sampled at these times. The dash fades back only
+    /// when that ends, so the window drag lasts as long as the revert.
+    #[test]
+    fn the_window_drag_revert_matches_the_gnome_51_capture() {
+        const TIMES: [f64; 11] = [
+            0.0, 125.0, 250.0, 375.0, 500.0, 625.0, 750.0, 813.0, 875.0, 900.0, 950.0,
+        ];
+        const OPACITY: [f64; 11] = [
+            0.0, 77.0, 141.0, 191.0, 226.0, 247.0, 255.0, 255.0, 255.0, 255.0, 255.0,
+        ];
+        const REST: [f64; 4] = [195.0, 256.3984, 428.5, 299.9531];
+        assert_eq!(REVERT_MS, 750.0);
+        let windows = [win(1, 0, 320, 182, 640, 448)];
+        let mut base = layout(output(), 32, &[0], 0, &windows);
+        let [x, y, w, h] = REST;
+        base.previews[0].rect = Rectangle::new((195, 256).into(), (429, 300).into());
+        base.previews[0].exact = Rectangle::new((x, y).into(), (w, h).into());
+        let start = Point::from((x + w / 2.0, y + h / 2.0));
+        let held = Point::from((start.x + 60.0, start.y + 60.0));
+        let drag = Some((1, start));
+        let mut motion = OverviewMotion::default();
+        opened(&mut motion);
+        motion.step_scene(0.0, &base, cues(false, false), None, start);
+        motion.drag_begin(FULL);
+        motion.step_scene(DRAG_SCALE_MS, &base, cues(false, false), drag, held);
+        assert!(!motion.reverting());
+        // The capture's pointer is off the preview, so it takes no hover.
+        motion.drag_revert(1, FULL);
+        let mut at = 0.0;
+        for (t, alpha) in TIMES.into_iter().zip(OPACITY) {
+            motion.step_scene(t - at, &base, cues(false, false), None, AWAY);
+            at = t;
+            let scene = motion.scene(&base, None, AWAY, output(), 32, &windows);
+            let p = *scene.previews.iter().find(|p| p.id == 1).unwrap();
+            let what = format!("drag-revert {t} ms {:?}", p.exact);
+            // GNOME sets the actor back at once: the slot, from the start.
+            for (ours, gnome) in [
+                (p.exact.loc.x, x),
+                (p.exact.loc.y, y),
+                (p.exact.size.w, w),
+                (p.exact.size.h, h),
+            ] {
+                assert!(
+                    (ours - gnome).abs() <= 0.15,
+                    "{what}: {ours}, GNOME {gnome}"
+                );
+            }
+            let opacity = (f64::from(p.alpha) * 255.0).floor();
+            assert!(
+                (opacity - alpha).abs() <= 1.0,
+                "{what}: opacity {opacity}, GNOME {alpha}"
+            );
+            // The window drag, and so the dimmed dash, ends with the fade.
+            assert_eq!(motion.reverting(), t < REVERT_MS, "{what}");
+        }
+    }
+
+    /// The window drag the shell dims the dash for (`_onWindowDragBegin`
+    /// to `_onWindowDragEnd`): on while a preview is held, and for a drop
+    /// that changes nothing until its 750 ms revert completes. A drop
+    /// that does anything else ends it at once, also during an earlier
+    /// drop's revert.
+    #[test]
+    fn the_window_drag_lasts_through_a_revert_and_every_other_drop_ends_it() {
+        let windows = [win(1, 0, 320, 182, 640, 420)];
+        let base = layout(output(), 32, &[0], 0, &windows);
+        let rest = base.previews[0];
+        let start = Point::from((
+            f64::from(rest.rect.loc.x + 10),
+            f64::from(rest.rect.loc.y + 10),
+        ));
+        let held = Some((1, start));
+        let mut motion = OverviewMotion::default();
+        opened(&mut motion);
+        motion.step_scene(0.0, &base, cues(false, false), None, AWAY);
+        assert!(!motion.window_drag(false));
+        // A held preview is a window drag.
+        motion.drag_begin(FULL);
+        motion.step_scene(1.0, &base, cues(false, false), held, AWAY);
+        assert!(motion.window_drag(true));
+        // The revert keeps it on to the end of its 750 ms, and not past.
+        motion.drag_revert(1, FULL);
+        for (ms, on) in [(0.0, true), (749.0, true), (1.0, false)] {
+            motion.step_scene(ms, &base, cues(false, false), None, AWAY);
+            assert_eq!(motion.window_drag(false), on, "revert, +{ms} ms");
+        }
+        // A new drag during a revert, dropped on nothing or on another
+        // workspace, ends the window drag at once: the old fade must not
+        // hold the dash.
+        for release in [0, 1] {
+            motion.drag_revert(1, FULL);
+            motion.step_scene(100.0, &base, cues(false, false), None, AWAY);
+            assert!(motion.window_drag(false));
+            motion.drag_begin(FULL);
+            assert!(!motion.reverting(), "a new drag drops the old revert");
+            motion.step_scene(1.0, &base, cues(false, false), held, AWAY);
+            assert!(motion.window_drag(true));
+            if release == 0 {
+                motion.drag_snap_back(FULL);
+            } else {
+                motion.drag_released();
+            }
+            assert!(!motion.window_drag(false), "release {release}");
+            motion.step_scene(1.0, &base, cues(false, false), None, AWAY);
+            assert!(!motion.window_drag(false), "release {release} later");
+        }
+        // A revert with no fade to run (animations off) is no window drag.
+        motion.drag_revert(1, FULL);
+        motion.step_scene(100.0, &base, cues(false, false), None, AWAY);
+        motion.drag_revert(1, OFF);
+        assert!(!motion.window_drag(false));
+        // Closing the overview ends it too.
+        motion.drag_revert(1, FULL);
+        motion.reset_scene();
+        assert!(!motion.window_drag(false));
     }
 
     #[test]
