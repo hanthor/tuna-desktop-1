@@ -69,8 +69,8 @@ pub(crate) struct Candidate {
 pub(crate) enum Reason {
     /// The frame, or this element, is one that [`Fallback`] names.
     Fallback(Fallback),
-    /// Every plane that reads its format is taken, or lies below a plane
-    /// that a nearer element has, or the CRTC has no overlay plane.
+    /// Every plane that reads its format is taken, or lies above the plane a
+    /// nearer element has, or the CRTC has no overlay plane.
     NoFreePlane,
     /// The CRTC has overlay planes, but none lists the buffer's format and
     /// modifier. The kernel was not asked.
