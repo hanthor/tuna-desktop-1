@@ -1638,12 +1638,6 @@ fn keep_banner(core: &Shared, c: &mut Core, then: Option<Duration>) {
 }
 
 /// Changes the user's toggles as they are stored now.
-fn edit_tiles(c: &Core, edit: impl Fn(&mut Tiles)) {
-    let mut tiles = Tiles::read(c.tiles.as_ref());
-    edit(&mut tiles);
-    c.tiles.iter().for_each(|s| report(tiles.write(s)));
-}
-
 fn read_dates(calendar: Option<&gio::Settings>) -> Dates {
     const KEY: &str = "week-start-day";
     let start = calendar.filter(|s| has(s, KEY)).map(|s| s.string(KEY));
@@ -2725,13 +2719,8 @@ fn execute(core: &Shared, cmd: Cmd) {
                 .for_each(|s| report(s.set_boolean("show-banners", !on)));
             Ok(())
         }
-        (Cmd::HideTile(id, hide), _) => {
-            edit_tiles(c, |t| t.hide(&id, hide));
-            Ok(())
-        }
-        (Cmd::MoveTile(id, way), _) => {
-            let extensions = c.session.extensions.clone();
-            edit_tiles(c, |t| t.shift(&id, way, &extensions));
+        (Cmd::ArrangeTiles(tiles), _) => {
+            c.tiles.iter().for_each(|s| report(tiles.write(s)));
             Ok(())
         }
         (Cmd::QuickOpened, _) => {

@@ -2343,10 +2343,11 @@
   <schema id="org.tuna.shell.quick-settings" path="/org/tuna/shell/quick-settings/">
     <key name="editable" type="b">
       <default>false</default>
-      <summary>Show the Quick Settings editor</summary>
+      <summary>Edit Quick Settings in place</summary>
       <description>
-        When true, Quick Settings offers an editor for adding, removing and
-        ordering toggles. False keeps GNOME 51's fixed grid.
+        When true, Quick Settings toggles are reordered by dragging them, and
+        hidden or shown again through the tray that opens below them. False
+        keeps GNOME 51's fixed grid.
       </description>
     </key>
     <key name="layout" type="as">
