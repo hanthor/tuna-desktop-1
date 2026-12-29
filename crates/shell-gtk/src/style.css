@@ -141,6 +141,12 @@ window.tuna-panel {
   margin: 0 3px;
 }
 
+.tuna-panel .ws-rows:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
 .tuna-panel .ws-pill {
   background-color: #ffffff;
   border-radius: 999px;

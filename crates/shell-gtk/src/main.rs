@@ -300,6 +300,7 @@ mod workspace_label;
 mod workspace_names;
 mod world_clocks;
 mod ws_dots;
+mod ws_grid;
 mod ws_popup;
 mod wwan;
 mod wwan_menu;
@@ -1253,7 +1254,16 @@ fn activities_span(activities: &gtk::Button) -> Option<(u32, u32)> {
     if !activities.is_mapped() || panel <= 0.0 || bounds.width() <= 0.0 {
         return None;
     }
-    let (x, w) = (f64::from(bounds.x()), f64::from(bounds.width()));
+    let before_rows = activities
+        .child()
+        .and_then(|row| row.last_child())
+        .filter(|rows| rows.is_visible() && rows.has_css_class("ws-rows"))
+        .and_then(|rows| rows.compute_bounds(activities))
+        .map(|rows| f64::from(rows.x()));
+    let (x, w) = (
+        f64::from(bounds.x()),
+        before_rows.unwrap_or(f64::from(bounds.width())),
+    );
     let lead = if activities.direction() == gtk::TextDirection::Rtl {
         panel - (x + w)
     } else {
@@ -4210,6 +4220,53 @@ fn build(app: &adw::Application) {
     // Scroll mode's position bar (#2010).
     let strip_view_bar = strip_view_bar::Bar::new();
     panel_left.append(strip_view_bar.widget());
+    {
+        let layout = layout_mode::settings();
+        let pills = shell.borrow().pills.clone();
+        let strip_view_bar = strip_view_bar.clone();
+        let follow = {
+            let pills = pills.clone();
+            move || {
+                let scrolling = layout.as_ref().is_some_and(layout_mode::scrolling);
+                pills.set_scrolling(scrolling);
+                strip_view_bar.fold(scrolling);
+            }
+        };
+        follow();
+        let requests = shell.clone();
+        let (panel, held) = (window.clone(), panel_held.clone());
+        pills.connect_request(move |request| {
+            if request == ws_grid::Request::KeepKeyboard {
+                if held.get() {
+                    release_panel_focus(&panel, &held);
+                    let (panel, held) = (panel.clone(), held.clone());
+                    glib::idle_add_local_once(move || assert_panel_hold(&panel, &held));
+                }
+                return;
+            }
+            let Ok(mut shell) = requests.try_borrow_mut() else {
+                return;
+            };
+            let Some(control) = shell.control.as_mut() else {
+                return;
+            };
+            let _ = match request {
+                ws_grid::Request::KeepKeyboard => Ok(()),
+                ws_grid::Request::Scroll(scroll) => control.send_feature(&scroll).map(drop),
+                ws_grid::Request::Column(step) => control.focus_strip_column(step).map(drop),
+                ws_grid::Request::Workspace(index) => {
+                    match control.model().workspaces().get(index).copied() {
+                        Some(workspace) => control.focus_workspace(workspace).map(drop),
+                        None => Ok(()),
+                    }
+                }
+            };
+        });
+        if let Some(layout) = layout_mode::settings() {
+            layout.connect_changed(Some(layout_mode::KEY), move |_, _| follow());
+            std::mem::forget(layout);
+        }
+    }
     // The wheel over the top bar moves between scroll mode's columns, as in
     // PaperWM (#2010). It bubbles, so items with a scroll of their own (the
     // tray's) keep it.
@@ -5115,13 +5172,7 @@ fn build(app: &adw::Application) {
     });
     if layout_tour.available() {
         let layout_tour = layout_tour.clone();
-        shortcuts_overlay.set_tour({
-            let layout_tour = layout_tour.clone();
-            move |layout| layout_tour.start(layout)
-        });
-        overview_ui
-            .borrow()
-            .attach_tours(move |layout| layout_tour.start(layout));
+        shortcuts_overlay.set_tour(move |layout| layout_tour.start(layout));
     }
 
     // GNOME's on-screen keyboard (#349): typed through the compositor,
@@ -6283,6 +6334,7 @@ fn build(app: &adw::Application) {
                 workspace_names.set_active(active_workspace_position(&shell));
                 if let Some(view) = strip_view {
                     strip_view_bar.set(view);
+                    shell.pills.set_view(strip_view::shown(view));
                 }
                 strip_minimap_ui.sync(
                     strip_minimap,
