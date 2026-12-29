@@ -1116,8 +1116,6 @@
 #                    Window Layout menu through all 5 steps (#2015)
 #   G-SCROLL-TOUR-POINTER the pointer alone takes the Scrolling tour from
 #                    the Window Layout menu through all 12 steps (#2015)
-#   G-TOUR-SEARCH typing scrolling tour in the overview lists that tour; Return
-#                    starts it
 #   G-SCROLL-WS-NAME the panel shows the active workspace's GNOME
 #                    workspace-names entry after Activities, in scroll
 #                    mode only, and follows a workspace switch (#2006)
@@ -1164,10 +1162,6 @@
 #                    vertical switches workspaces, sliding vertically
 #                    300 units each (#1669); four fingers still open the
 #                    overview (#1648)
-#   G-SCROLL-SWIPE-SPRING vertical workspace swipe releases on the
-#                    workspace-switch-animation spring from finger
-#                    velocity and keeps GNOME's release under easing
-#                    (#3540)
 #   G-SCROLL-SWIPE-FINGERS strip-swipe-fingers gives the strip four-finger
 #                    sideways swipes, or none, live (#2028); the other
 #                    sideways swipes, the default's four-finger one among

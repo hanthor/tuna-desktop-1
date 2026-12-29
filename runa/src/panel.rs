@@ -64,7 +64,8 @@ pub struct Panel {
     /// The bar itself, to ask for the keyboard. `None` in tests.
     pub bar: Option<OverlayHandle<Panel>>,
     open: Option<(Menu, PopupId)>,
-    dots: Dots,
+    pub dots: Dots,
+    pub rows_held: Option<crate::ws_grid::Drag>,
     /// The menu gets smaller, which its surface does last.
     shrinking: Leaving,
     /// The menu open in quick settings, by the key of its button.
@@ -106,6 +107,7 @@ impl Panel {
             bar: None,
             open: None,
             dots: Dots::default(),
+            rows_held: None,
             shrinking: Leaving::default(),
             unfolded: None,
             editing: false,
@@ -675,7 +677,10 @@ pub fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
             p.leave(tx);
             p.cmds.send(Cmd::ToggleOverview);
         })
-        .child(p.dots.view(s.workspaces.len()))
+        .child(match s.strip.stacked {
+            true => el().size(crate::ws_grid::GUTTER as f32, 8.0).a11y_hidden(),
+            false => p.dots.view(s.workspaces.len()),
+        })
         .child(
             // The compositor opens and closes the overview itself when a pointer or finger comes
             // down here, so what such a press does as it ends mustn't do it again.
@@ -820,7 +825,15 @@ pub fn view(p: &Panel, cx: &mut Cx<Panel>) -> El {
         // What an extension counts as one, as in the GTK shell.
         (
             "activities",
-            [activities].into_iter().chain(strip::in_bar(s)).collect(),
+            [activities]
+                .into_iter()
+                .chain(
+                    s.strip
+                        .stacked
+                        .then(|| crate::ws_rows::view(p, p.dots.at(), p.dots.motion())),
+                )
+                .chain(strip::in_bar(s))
+                .collect(),
         ),
         ("clock", vec![clock]),
         ("recording", record.into_iter().collect()),

@@ -2643,6 +2643,10 @@ fn execute(core: &Shared, cmd: Cmd) {
         }
         (Cmd::ToggleOverview, Some(control)) => control.toggle_overview().map(drop),
         (Cmd::Column(step), Some(control)) => control.focus_strip_column(step).map(drop),
+        (Cmd::StripScroll(scroll), Some(control)) => control.send_feature(&scroll).map(drop),
+        (Cmd::FocusWorkspace(workspace), Some(control)) => {
+            control.focus_workspace(workspace).map(drop)
+        }
         (Cmd::CloseOverview, Some(control)) if open => control.toggle_overview().map(drop),
         (Cmd::AppGrid(show), Some(control)) => {
             let opened = if show && !open {

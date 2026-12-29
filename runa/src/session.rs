@@ -886,6 +886,8 @@ pub enum Cmd {
     CloseOverview,
     /// Goes to the column on the right of the strip, or with -1 to the one on the left.
     Column(i32),
+    StripScroll(tuna_shell_control::features::strip_scroll::StripScroll),
+    FocusWorkspace(u32),
     LayoutTour(crate::layout_guide::Answer),
     CloseShortcuts,
     /// The same, and takes a layout's tour once the list is gone.
