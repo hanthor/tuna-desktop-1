@@ -12777,7 +12777,8 @@ fn super_f_toggles_full_width_and_super_c_centers_like_niri() {
     assert_eq!((a.size.w, c.size.w), (616, 616));
     assert!(f.manager.is_maximized(f.id_b));
     sync_three(&mut f);
-    assert!(has_state(f.client_b.configure_states.last().unwrap(), 1));
+    assert!(!has_state(f.client_b.configure_states.last().unwrap(), 1));
+    assert!(!has_state(f.client_b.configure_states.last().unwrap(), 2));
     assert!(!f.client_b.keys.contains(&(F_KEYCODE, true)));
     chord3(&mut f, &[SUPER_LEFT_KEYCODE, F_KEYCODE]);
     assert_eq!(f.manager.geometry(f.id_b).unwrap().size.w, 616);
@@ -12788,6 +12789,8 @@ fn super_f_toggles_full_width_and_super_c_centers_like_niri() {
     // A client maximize and Super+F share the same full-width state.
     assert!(f.manager.set_maximized(&mut f.comp.state, f.id_b, true));
     assert!(f.manager.is_maximized(f.id_b));
+    sync_three(&mut f);
+    assert!(has_state(f.client_b.configure_states.last().unwrap(), 1));
     chord3(&mut f, &[SUPER_LEFT_KEYCODE, F_KEYCODE]);
     assert_eq!(f.manager.geometry(f.id_b).unwrap().size.w, 616);
     assert!(!f.manager.is_maximized(f.id_b));
@@ -18436,17 +18439,15 @@ mod client_resize {
         assert_eq!(f.manager.window_layout(big), Some(WindowLayout::Strip));
         assert_eq!(size(&f, big), (1248, 736));
         assert_eq!(client.configure_sizes.last(), Some(&(1248, 736)));
-        assert_eq!(told(&client), (true, false));
+        assert_eq!(told(&client), (false, false), "niri: a full-width column");
         let (_conn_d, _queue_d, client_d, other) = open_app(&mut f, "delta", "org.tuna.Other");
         assert_eq!(size(&f, other).0, 616, "no rule matches: the default");
         assert_eq!(told(&client_d), (false, false));
         let (_conn_e, _queue_e, _client_e, plain) = open_app(&mut f, "eps", "org.tuna.Plain");
         assert_eq!(size(&f, plain).0, 1248);
 
-        // The client's own unmaximize gives the width under it.
-        client.toplevel.as_ref().unwrap().unset_maximized();
-        sync_client(&mut f.comp, &conn, &mut queue, &mut client);
-        f.manager.reconcile(&mut f.comp.state);
+        // Unmaximizing gives the width under it.
+        assert!(f.manager.set_maximized(&mut f.comp.state, big, false));
         sync_client(&mut f.comp, &conn, &mut queue, &mut client);
         assert_eq!(size(&f, big).0, 932, "the width its other rule sets");
         assert_eq!(told(&client), (false, false));
@@ -18485,7 +18486,7 @@ mod client_resize {
             let layout = f.manager.window_layout(id);
             assert_eq!(layout, Some(WindowLayout::Strip), "{title}");
             assert_eq!(size(&f, id), (back, 736), "{title}");
-            assert_eq!(told(&client), (back == 1248, false), "{title}");
+            assert_eq!(told(&client), (false, false), "{title}");
         }
     }
 
@@ -18552,7 +18553,7 @@ mod client_resize {
         });
         let big = id_of(&f, "gamma");
         assert_eq!(size(&f, big), (1248, 736));
-        assert_eq!(told(&client), (true, false));
+        assert_eq!(told(&client), (false, false));
         let (_conn_d, _queue_d, client_d) = open_late(&mut f, |toplevel| {
             toplevel.set_title("delta".to_owned());
             toplevel.set_app_id("org.tuna.Film".to_owned());

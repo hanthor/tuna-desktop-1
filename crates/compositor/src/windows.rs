@@ -1678,6 +1678,7 @@ pub struct WindowManager {
     /// Floating windows `maximize-vertically` / `maximize-horizontally`
     /// stretched, with the extent each axis goes back to.
     partial_maximized: HashMap<u64, PartialMaximize>,
+    maximize_requested: HashSet<u64>,
     /// The shell's text direction: mutter mirrors automatic placement.
     right_to_left: bool,
     workspace_outputs: Vec<crate::workspace_policy::OutputBounds>,
@@ -2372,6 +2373,7 @@ impl WindowManager {
             auto_maximize: true,
             showing_desktop: HashMap::new(),
             partial_maximized: HashMap::new(),
+            maximize_requested: HashSet::new(),
             right_to_left: false,
             workspace_outputs: Vec::new(),
             floating_workareas: Vec::new(),
@@ -6304,6 +6306,7 @@ impl WindowManager {
                         .is_some_and(|window| window.surface.alive())
             });
         self.partial_maximized.remove(&id);
+        self.maximize_requested.remove(&id);
         for hidden in self.showing_desktop.values_mut() {
             hidden.retain(|w| *w != id);
         }
@@ -6928,8 +6931,7 @@ impl WindowManager {
             return;
         };
         let layout = window.layout;
-        let maximized = layout == WindowLayout::Maximized
-            || (layout == WindowLayout::Strip && self.strip_column_width(id).full);
+        let maximized = layout == WindowLayout::Maximized || self.maximize_requested_column(id);
         let fullscreen = window.windowed_fullscreen
             || matches!(
                 layout,
@@ -7783,7 +7785,7 @@ impl WindowManager {
     }
 
     /// The full-width strip column whose resize edges `pos` is just outside
-    /// of, and those edges. Its windows are told they are maximized, and a
+    /// of, and those edges. Windows maximized by request are told so, and a
     /// maximized client draws no resize border and ignores its edges, so the
     /// compositor resizes from the gap itself.
     fn full_column_edge_at(&self, state: &State, pos: Point<f64, Logical>) -> Option<(u64, u32)> {
@@ -10954,6 +10956,18 @@ impl WindowManager {
     /// Whether `id` is hidden (minimized).
     pub fn is_minimized(&self, id: u64) -> bool {
         self.windows.get(&id).is_some_and(|w| w.minimized)
+    }
+
+    /// A full-width column is told it is maximized only when its client or a
+    /// window action asked for maximize; Super+F (niri `maximize-column`)
+    /// sends no state, so the client keeps its rounded corners.
+    fn maximize_requested_column(&self, id: u64) -> bool {
+        self.maximize_requested.contains(&id)
+            && self
+                .windows
+                .get(&id)
+                .is_some_and(|window| window.layout == WindowLayout::Strip)
+            && self.strip_column_width(id).full
     }
 
     /// Whether `id` is maximized.
@@ -15148,6 +15162,7 @@ impl WindowManager {
             return false;
         };
         let full = !self.strip_column_width(focused).full;
+        self.maximize_requested.remove(&focused);
         self.set_strip_column_full_width(state, focused, full)
     }
 
@@ -16410,6 +16425,11 @@ impl WindowManager {
         let scroll_column = self.takes_column(id);
         if scroll_column {
             let already_strip = self.window_layout(id) == Some(WindowLayout::Strip);
+            if maximized {
+                self.maximize_requested.insert(id);
+            } else {
+                self.maximize_requested.remove(&id);
+            }
             if !already_strip {
                 self.apply_layout(state, id, WindowLayout::Strip);
             }
